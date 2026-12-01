@@ -547,6 +547,10 @@ impl WebFetcher {
             self.follow_wanted();
         }
         match action {
+            // The browser asks the hub for directions and never sets a
+            // plan, so the coordinator returns no reads here (reads without
+            // directions come to the browser in a later wave).
+            Action::Read { .. } => {}
             Action::Directions(keys) => {
                 let t = directions_time(
                     self.wanted_utc_ms,

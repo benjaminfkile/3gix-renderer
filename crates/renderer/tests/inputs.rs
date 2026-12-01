@@ -122,6 +122,7 @@ fn connect(rt: &tokio::runtime::Runtime, hub: &MockHub, threads: usize) -> Fetch
             None,
         ))
         .expect("the mock hub answers");
+    client.set_read_hint(hub.read_hint());
     let mut fetcher = Fetcher::new(
         rt.handle().clone(),
         Arc::new(client),
@@ -230,8 +231,14 @@ fn a_409_is_counted_and_not_retried() {
 /// 2.6 and 10.3), and the report names its inputs (10.4).
 #[test]
 fn checks_of_a_layer_with_inputs_resolve_their_inputs() {
+    // Random checks need `checkRate`, which only directions carry: a hub
+    // whose clock reports no origin keeps the client on directions.
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let hub = rt.block_on(MockHub::start(space(1))).unwrap();
+    let options = MockHubOptions {
+        legacy_origin: true,
+        ..space(1)
+    };
+    let hub = rt.block_on(MockHub::start(options)).unwrap();
     let mut a = connect(&rt, &hub, 2);
     fetch(&mut a, &cells());
     let before = hub.counts();

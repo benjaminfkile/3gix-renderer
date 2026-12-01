@@ -47,8 +47,9 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 |---|---|---|
 | `config` | Environment, `.env`, and command line flags, flags winning | |
 | `protocol` | The hub protocol without I/O: clock and its sync, builds and layer configs, directions, upload headers, statuses, URLs, the frame system from the union of the layers' registries | `client-compute.md` 2.2 to 2.5, `matter-format.md` 5 and 6 |
-| `hub` | The native hub client v2: clock, active build, build, directions, edge reads (sections by address and `sha256`), uploads with the section 2.5 headers | `client-compute.md` 2.3 to 2.5 |
-| `directions` | The client loop as a state machine without I/O: batches of at most 512 keys, deduplication in flight, `ready`/`missing`/`local`/`empty` per layer, retries with backoff | `client-compute.md` 1, 2.4 |
+| `hub` | The native hub client v2: client config, clock, active build, build, kept on disk and refreshed in the background; reads from storage through the CDN (sections by address, corrections, modules, frame records, sources, manifests, epoch indexes); directions for the old loop; uploads with the section 2.5 headers; hub requests counted by route | `client-compute.md` 2.3 to 2.7, 7 |
+| `plan` | Reads without directions, no I/O: the client config and storage URLs, `corrections.json`, and every key's layers decided from the build (the empty rule, unshared layers, addresses, epoch manifests, corrections) | `client-compute.md` 2.3, 2.4, 2.7, 5.4, 7 |
+| `directions` | The client loop as a state machine without I/O: keys decided from a `plan::Plan` (reads by address, a `404` computed) or, in the browser, directions batches of at most 512 keys; deduplication in flight, retries with backoff | `client-compute.md` 1, 2.4, 2.8 |
 | `mock_hub` | A small v2 hub for tests and `gx-mock-hub` | `client-compute.md` 2 |
 | `sim` | `SimClock` between the origin and now, the relativistic integration of every frame with checkpoints (a coarse history every 65 536 simulated seconds, a fine one around the simulation time for light time) | `space-model.md` 6.1, 6.2, 7 |
 | `seen` | Every frame at its retarded state for the camera (position and orientation), the camera re-expressed among them, the emitter shift per lit frame, the frame nearest the crosshair | `space-model.md` 6.4 |
@@ -97,8 +98,11 @@ the time runs out; without it the run renders whatever has settled within
 (`app::HeadlessStats`), including the request totals of the fetcher
 (`stream::FetchTally`): cells requested, cells decoded, bytes, and the
 round trips of the first and the latest cell; and the counts of
-`directions` and the worker: directions requests, sections streamed from
-the edge and read from the local cache, sections computed here, module
+`directions` and the worker: directions requests (0 for a native client,
+which decides from the build), sections streamed from the edge, read from
+storage (`sections_from_storage`), and read from the local cache,
+`corrections_applied`, `hub_requests` (every request sent to the hub, by
+route), sections computed here, module
 runs, modules loaded, and uploads pending, offered, stored, matched,
 disputed, dropped, and failed, and checks queued, run, skipped, matched,
 and disputed. `--no-overlay`
@@ -356,34 +360,83 @@ need.
 
 ## Hub client and the client loop
 
-At start (`hub::HubClient::connect`, and `web::hub::WebHub::open` in the
-browser) the client reads `GET /space/{s}/clock`, `GET
-/space/{s}/build/active` unless `GX_BUILD_ID` names a build, and `GET
-/space/{s}/build/{b}`. The layer configs drive the depth limit of each
+Native reads come without directions (`client-compute.md` sections 1, 2.3,
+2.4, 2.7, 6, and 7, approved 2026-12-01). The browser still asks the hub
+for directions until it moves too; the coordinator serves both.
+
+**Startup, kept on disk** (`hub::HubClient::connect`, `hub::Kept`). The
+client config (`GET /space/{s}/client-config`: `storageUrl` and
+`sourceStorageUrl`), the clock origin, the active build id, every build
+description read, and `corrections.json` are kept in `kept/{spaceId}/`
+under the cache directory, outside the size-evicted cache. With a whole
+kept copy the client starts at once without asking the hub; without one it
+reads the client config (unless `--edge-url`/`GX_EDGE_URL` and
+`--source-storage-url` override both URLs), `GET /space/{s}/clock` (which
+sets the origin), `GET /space/{s}/build/active` unless `GX_BUILD_ID` names
+a build, and `GET /space/{s}/build/{b}`, and keeps each. In the background
+(`HubClient::keep_up`) it measures the clock every minute, reads the client
+config once after a kept start, and every 5 minutes reads the corrections
+and the active build. A newer build's description is read and kept, then
+switched to at the fetcher's next pump (`stream::Fetcher::switch_build`):
+work in flight finishes, keys decided from then on take the new build's
+addresses, and what is drawn stays drawn. A build with another number of
+layers is used after a restart. With the hub down and a kept copy, the
+client draws from its cache, storage, and computes, and keeps retrying the
+hub in the background. The layer configs drive the depth limit of each
 frame: the deepest of the registry's `max_depth` and every attached
 layer's `maxDepth` (`protocol::frame_system_from_registries`).
 
-Every key, the registry included, goes through `directions::Coordinator`:
+**Deciding from the build** (`plan::Plan`, no I/O). For each key and layer:
+`empty` when the layer is not attached to the key's frame, when an
+exclusive layer of another id owns the frame and this layer is not an
+overlay, or when the depth (a surface tile's level) exceeds the layer's max
+depth for the frame (the registry key is never `empty`); an unshared layer
+is computed and kept; otherwise the address of
+`protocol::BuildDescription::layer_job` at the span of the drawn moment
+(clamped between the origin and the hub's now). An epoch layer's manifest
+is the one of its span by the core's epoch rule
+(`gx_core::epochs::manifest_for_span`) over the epoch index, read by hash
+from `{sourceStorageUrl}epochs/` before the registry is asked for. A
+correction listed with a later version is read from its `object` and
+checked against its `sha256`; a gone one is computed.
 
-1. Keys are asked about in `POST .../directions` batches of at most 512
-   keys, at most two batches in flight; a key already in flight is not
-   asked about again. The time asked for is the drawn moment, clamped to
-   the hub's now and the space's origin.
-2. Per layer: `empty` contributes nothing. `ready` carries the stored
-   bytes' `sha256`: it is streamed from `GET
-   /section/{address}?sha256={hex}` (through the edge when `GX_EDGE_URL`
-   is set), or read from the local cache; the bytes are checked against
-   the hash (a cached copy of another version is discarded and fetched
-   again), validated, then cached. `missing` and `local` go to the worker.
+Every key, the registry included, goes through `directions::Coordinator`
+with that plan (`Coordinator::set_plan`); a hub whose clock reports no
+origin keeps the directions loop of the browser:
+
+1. Per layer: `empty` contributes nothing; an unshared layer goes to the
+   worker; a shared one is read in this order: memory (the worker's
+   in-flight and remembered sections), the local cache by address, then
+   `{storageUrl}sections/{address}` through the CDN (at most 16 reads in
+   flight, largest projected size first). A section from storage passes
+   the library validator against its key before it is drawn and cached by
+   address. A `404`, or bytes the validator refuses, is computed; the
+   computed section is cached by address exactly like a downloaded one.
    There is no readiness socket: nothing waits on another client.
-3. A failed directions request, a failed stream (bytes of another hash
-   included), a `404` for a stored
-   address, or a transient worker failure is retried after a backoff of
-   0.25 s doubling to at most 8 s. A permanent worker failure (the module
-   failed, or its output fails validation) fails the key, which becomes
-   `Gone`.
-4. Once every layer has its section, the key completes with the sections
+2. Any other storage answer, a network failure, or a transient worker
+   failure is retried after a backoff of 0.25 s doubling to at most 8 s. A
+   permanent worker failure (the module failed, or its output fails
+   validation) fails the key, which becomes `Gone`.
+3. Once every layer has its section, the key completes with the sections
    in the build's layer order and is composited (`matter-format.md` 3.5).
+
+Modules and frame records are read from `{storageUrl}modules/` and
+`{storageUrl}frame-records/`, source tiles, manifests, and epoch indexes
+from `{sourceStorageUrl}sources/`, `manifests/`, and `epochs/`: the local
+cache first, then the CDN, every byte checked against its hash. No hub
+`GET` route for blobs is used. Storage reads carry no API key.
+
+Corrections (`client-compute.md` 2.7): `{storageUrl}corrections.json` is
+read at startup (the kept copy first, else once before the registry) and
+every 5 minutes, and kept; a `404` is no corrections yet. When they
+change, every cached copy of a listed address whose hash differs is
+deleted.
+
+The directions loop (the browser, and a native client on a hub whose clock
+reports no origin): keys are asked about in `POST .../directions` batches
+of at most 512, at most two in flight; `ready` sections are streamed by
+address and checked against the answer's `sha256`; `missing` and `local`
+go to the worker.
 
 The registry is just another key. The renderer waits for the union of all
 layers' registries before starting the integrator; the registry load gives
@@ -430,7 +483,10 @@ and a finished request sends the next. Uploads used to wait until no
 compute waited; a burst of computes then overflowed the lane and most
 offers were dropped, so the hub never filled.
 
-Checks (`client-compute.md` 2.6 and 2.8, `gx_worker::check`): when a
+Checks (`client-compute.md` 2.6 and 2.8, `gx_worker::check`): random
+checks need the `checkRate` that only directions carried, so a client
+deciding from the build makes none; check tasks from the hub replace them
+in a later wave. In the directions loop, when a
 `ready` section of a cell or a surface tile arrives from the edge or the
 local cache, the coordinator chooses it for a check with probability
 `checkRate`, from its own random source seeded once per run (never from

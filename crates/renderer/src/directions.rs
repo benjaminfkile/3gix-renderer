@@ -8,6 +8,21 @@
 //! returns. Everything here is deterministic in its inputs, so the whole
 //! protocol is tested without a network.
 //!
+//! # Reads without directions (`client-compute.md` sections 1 and 2.4)
+//!
+//! Given a [`Plan`] ([`Coordinator::set_plan`], the native client), the
+//! coordinator asks the hub nothing: every wanted key that is due is
+//! decided from the build at the next [`Coordinator::poll`] (`empty`, an
+//! unshared layer to compute, or an address), and a shared layer's
+//! section is read ([`Action::Read`]: memory, the local cache, then
+//! storage through the CDN, or a correction's object). A `404` from
+//! storage starts the compute ([`Coordinator::read_done`]); other failures
+//! back off as streams do. A key the plan cannot decide yet (an epoch index
+//! not read) is held for a backoff. Without a plan (the browser) the
+//! coordinator asks the hub for directions as described below. Random
+//! checks need the `checkRate` only directions carry, so a client with a
+//! plan makes none.
+//!
 //! # The work list (`client-compute.md` section 2.8)
 //!
 //! The coordinator follows a wanted set: on every selection the cells
@@ -94,6 +109,7 @@
 //! whatever the hub answers. The random source only chooses what to check;
 //! it never touches bytes.
 
+use crate::plan::Plan;
 use crate::protocol::{Direction, DirectionsResponse, MAX_DIRECTION_KEYS};
 use gx_core::key::{CellKey, ChunkKey, SurfaceKey};
 use gx_core::matter::Section;
@@ -119,7 +135,7 @@ pub fn backoff_seconds(attempt: u32) -> f64 {
 /// Where a section's bytes came from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// Streamed from the edge.
+    /// Streamed from the edge, or read from storage through the CDN.
     Edge,
     /// Read from the local cache.
     Cache,
@@ -238,6 +254,25 @@ pub enum Action {
         /// through [`Coordinator::compute_priority`].
         priority: f64,
     },
+    /// Read a section decided from the build ([`Direction::Stored`] or
+    /// [`Direction::Corrected`]): the local cache by address, else
+    /// `{storageUrl}sections/{address}`, or for a correction its `object`
+    /// checked against `sha256` (a cached copy that differs is deleted).
+    /// A section from storage passes the library validator against the
+    /// key before it is cached. Then call [`Coordinator::read_done`]:
+    /// [`StreamResult::NotFound`] for a `404` makes the coordinator
+    /// compute the section.
+    Read {
+        /// The key.
+        key: ChunkKey,
+        /// The layer's index in the build.
+        layer: usize,
+        /// The address.
+        address: [u8; 32],
+        /// For a correction: the object's path under `storageUrl` and the
+        /// SHA-256 of its bytes.
+        correction: Option<(String, [u8; 32])>,
+    },
     /// Recompute the `ready` section at `address`, whose drawn bytes hash
     /// to `sha256`, in the check lane, report the hash to the hub, and if
     /// it differs call [`Coordinator::replace`].
@@ -269,6 +304,9 @@ enum Slot {
     Empty,
     StreamQueued([u8; 32], [u8; 32]),
     Streaming([u8; 32], [u8; 32]),
+    /// A read decided from the build, by address, waiting or running.
+    ReadQueued([u8; 32]),
+    Reading([u8; 32]),
     Computing([u8; 32]),
     /// `missing` or `local` while computing is off
     /// ([`Coordinator::set_compute`]): stays missing until computing is
@@ -316,10 +354,12 @@ impl Entry {
     /// is running.
     fn busy(&self) -> bool {
         self.asking
-            || self
-                .slots
-                .iter()
-                .any(|s| matches!(s, Slot::Streaming(..) | Slot::Computing(_)))
+            || self.slots.iter().any(|s| {
+                matches!(
+                    s,
+                    Slot::Streaming(..) | Slot::Reading(_) | Slot::Computing(_)
+                )
+            })
     }
 
     /// When the key is due for directions, if at all.
@@ -356,6 +396,13 @@ pub struct DirectionStats {
     pub directions_failures: u64,
     /// Sections streamed from the edge.
     pub sections_streamed: u64,
+    /// Sections read from storage through the CDN (`client-compute.md`
+    /// section 2.4), corrected objects included.
+    pub sections_from_storage: u64,
+    /// Layers of keys whose section the corrections decided
+    /// (`client-compute.md` section 2.7): read from a later version's
+    /// object, or computed because it is gone.
+    pub corrections_applied: u64,
     /// Sections read from the local cache.
     pub sections_cached: u64,
     /// Sections computed here.
@@ -365,6 +412,10 @@ pub struct DirectionStats {
     /// Keys failed.
     pub keys_failed: u64,
 }
+
+/// A read's job, computed on a `404`, and for a correction its object and
+/// hash.
+type ReadWork = (ComputeJob, Option<(String, [u8; 32])>);
 
 /// Priority of a key wanted through [`Coordinator::request`]: above every
 /// projected size.
@@ -403,6 +454,14 @@ pub struct Coordinator {
     /// `true` while `missing` and `local` answers are held instead of
     /// computed (a compute budget of 0, `docs/api.md` section 7).
     compute_off: bool,
+    /// The plan every key's layers are decided from, in place of
+    /// directions (`client-compute.md` section 2.4); `None` asks the hub.
+    plan: Option<Plan>,
+    /// Reads waiting to start, by key and layer.
+    read_queue: Vec<(ChunkKey, usize)>,
+    /// The job and the correction of every read queued or running, by key
+    /// and layer: the job is computed on a `404`.
+    reads: BTreeMap<(ChunkKey, usize), ReadWork>,
 }
 
 impl Coordinator {
@@ -451,6 +510,32 @@ impl Coordinator {
         }
     }
 
+    /// Decides every key's layers from `plan` from now on instead of
+    /// asking the hub (`client-compute.md` sections 1 and 2.4): no
+    /// [`Action::Directions`] is returned again. Keys whose answer is not
+    /// known yet are decided at the next [`Coordinator::poll`].
+    pub fn set_plan(&mut self, plan: Plan) {
+        self.plan = Some(plan);
+    }
+
+    /// The plan, once set ([`Coordinator::set_plan`]): the fetcher keeps
+    /// its time, records, epoch indexes, and corrections current.
+    pub fn plan_mut(&mut self) -> Option<&mut Plan> {
+        self.plan.as_mut()
+    }
+
+    /// The plan, once set.
+    pub fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+
+    /// Forgets every kept directions answer, after a build change: keys
+    /// asked about from now on are answered for the new build. Work in
+    /// flight finishes.
+    pub fn forget_answers(&mut self) {
+        self.answers.clear();
+    }
+
     /// Seeds the random source that chooses which downloads to check.
     /// Called once per client run; the seed never affects any bytes.
     pub fn set_check_seed(&mut self, seed: u64) {
@@ -495,9 +580,11 @@ impl Coordinator {
         out
     }
 
-    /// The universe's origin, once a directions response has carried it.
+    /// The universe's origin, once a directions response or the plan has
+    /// carried it.
     pub fn origin_utc_ms(&self) -> Option<i64> {
         self.origin_utc_ms
+            .or_else(|| self.plan.as_ref().map(|p| p.origin_utc_ms))
     }
 
     /// The running counts.
@@ -670,6 +757,11 @@ impl Coordinator {
     /// The actions due at `now`: directions batches and streams.
     pub fn poll(&mut self, now: f64) -> Vec<Action> {
         let mut out = Vec::new();
+        if self.plan.is_some() {
+            self.decide(now, &mut out);
+            self.start_reads(&mut out);
+            return out;
+        }
         // A wanted key with a kept answer and no slots yet takes it
         // instead of asking again.
         let reuse: Vec<ChunkKey> = self
@@ -745,6 +837,133 @@ impl Coordinator {
             });
         }
         self.stream_queue.extend(queue);
+        out
+    }
+
+    /// Decides every wanted key that is due from the plan
+    /// (`client-compute.md` section 2.4). A plan that cannot decide a key
+    /// yet (an epoch index not read) holds it for a backoff.
+    fn decide(&mut self, now: f64, out: &mut Vec<Action>) {
+        let mut due: Vec<(f64, ChunkKey)> = self
+            .keys
+            .iter()
+            .filter(|(k, e)| self.wanted.contains_key(k) && e.due_at().is_some_and(|t| t <= now))
+            .map(|(k, _)| (self.priority(k), *k))
+            .collect();
+        due.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, k) in due {
+            let decided = self.plan.as_ref().expect("plan mode").directions(k);
+            match decided {
+                Ok(d) => self.apply(&k, d, out),
+                Err(e) => {
+                    tracing::debug!(key = %k, "cannot decide the key yet: {e:#}");
+                    self.hold(&k, now);
+                }
+            }
+        }
+    }
+
+    /// Starts queued reads of keys still wanted, highest priority first,
+    /// sharing [`MAX_STREAMS_IN_FLIGHT`] with streams.
+    fn start_reads(&mut self, out: &mut Vec<Action>) {
+        let mut queue = std::mem::take(&mut self.read_queue);
+        queue.retain(|(key, layer)| {
+            self.keys
+                .get(key)
+                .and_then(|e| e.slots.get(*layer))
+                .is_some_and(|s| matches!(s, Slot::ReadQueued(_)))
+        });
+        queue.sort_by(|a, b| {
+            self.priority(&b.0)
+                .total_cmp(&self.priority(&a.0))
+                .then(a.0.cmp(&b.0))
+                .then(a.1.cmp(&b.1))
+        });
+        queue.dedup();
+        let mut queue = queue.into_iter();
+        while self.streams_in_flight < MAX_STREAMS_IN_FLIGHT {
+            let Some((key, layer)) = queue.next() else {
+                break;
+            };
+            if !self.wanted.contains_key(&key) {
+                self.read_queue.push((key, layer));
+                continue;
+            }
+            let slot = self.slot_mut(&key, layer).expect("kept above");
+            let Slot::ReadQueued(address) = *slot else {
+                unreachable!("kept above");
+            };
+            *slot = Slot::Reading(address);
+            self.streams_in_flight += 1;
+            let correction = self.reads.get(&(key, layer)).and_then(|(_, c)| c.clone());
+            out.push(Action::Read {
+                key,
+                layer,
+                address,
+                correction,
+            });
+        }
+        self.read_queue.extend(queue);
+    }
+
+    /// Applies the outcome of a read ([`Action::Read`]): the section, a
+    /// `404` (the section is computed, `client-compute.md` section 2.4),
+    /// or a failure, read again after a backoff.
+    pub fn read_done(
+        &mut self,
+        key: &ChunkKey,
+        layer: usize,
+        address: [u8; 32],
+        result: StreamResult,
+        now: f64,
+    ) -> Vec<Action> {
+        self.streams_in_flight = self.streams_in_flight.saturating_sub(1);
+        let mut out = Vec::new();
+        let work = self.reads.remove(&(*key, layer));
+        let priority = self.compute_priority(key).unwrap_or(f64::NEG_INFINITY);
+        let compute_off = self.compute_off;
+        let Some(entry) = self.keys.get_mut(key) else {
+            return out;
+        };
+        let Some(slot) = entry.slots.get_mut(layer) else {
+            return out;
+        };
+        if *slot != Slot::Reading(address) {
+            return out;
+        }
+        match result {
+            StreamResult::Bytes(bytes, origin) => {
+                *slot = Slot::Done(bytes);
+                match origin {
+                    Origin::Edge => self.stats.sections_from_storage += 1,
+                    Origin::Cache => self.stats.sections_cached += 1,
+                    Origin::Computed => self.stats.sections_computed += 1,
+                }
+            }
+            StreamResult::NotFound => match work {
+                Some(_) if compute_off => *slot = Slot::Held,
+                Some((job, _)) => {
+                    self.stats.missing_answers += 1;
+                    *slot = Slot::Computing(address);
+                    out.push(Action::Compute {
+                        key: *key,
+                        layer,
+                        job: Box::new(job),
+                        priority,
+                    });
+                }
+                None => *slot = Slot::Unknown,
+            },
+            StreamResult::Failed(reason) => {
+                tracing::debug!(key = %key, "section read failed: {reason}");
+                entry.failures += 1;
+                *slot = Slot::Retry {
+                    retry_at: now + backoff_seconds(entry.failures),
+                };
+            }
+        }
+        self.finish_if_done(key, &mut out);
+        self.drop_if_unwanted(key);
         out
     }
 
@@ -846,6 +1065,8 @@ impl Coordinator {
             entry.slots = vec![Slot::Unknown; directions.len()];
         }
         let mut streams = Vec::new();
+        let mut reads = Vec::new();
+        let planned = self.plan.is_some();
         let priority = drawn_first(
             self.wanted.get(key).copied().unwrap_or(f64::NEG_INFINITY),
             entry.emitted > 0,
@@ -878,8 +1099,30 @@ impl Coordinator {
                         Slot::StreamQueued(address, sha256)
                     }
                 }
+                Direction::Stored(job) => {
+                    let address = job.address;
+                    self.reads.insert((*key, layer), (job, None));
+                    reads.push((*key, layer));
+                    Slot::ReadQueued(address)
+                }
+                Direction::Corrected {
+                    job,
+                    object,
+                    sha256,
+                } => {
+                    self.stats.corrections_applied += 1;
+                    let address = job.address;
+                    self.reads
+                        .insert((*key, layer), (job, Some((object, sha256))));
+                    reads.push((*key, layer));
+                    Slot::ReadQueued(address)
+                }
                 Direction::Missing(_) | Direction::Local(_) if self.compute_off => Slot::Held,
                 Direction::Missing(job) | Direction::Local(job) => {
+                    if planned && job.share {
+                        // From the plan, `missing` is a gone correction.
+                        self.stats.corrections_applied += 1;
+                    }
                     if job.share {
                         self.stats.missing_answers += 1;
                     } else {
@@ -897,6 +1140,7 @@ impl Coordinator {
             };
         }
         self.stream_queue.extend(streams);
+        self.read_queue.extend(reads);
         self.finish_if_done(key, out);
         self.drop_if_unwanted(key);
     }

@@ -11,9 +11,12 @@
 //! `fetch:chunks` capability), `GX_SPACE_ID`, and the optional
 //! `GX_BUILD_ID` and `GX_EDGE_URL`. When no build id is given, the hub
 //! client resolves the active build through `GET
-//! /space/{spaceId}/build/active` (see [`crate::hub`]). The edge URL, when
-//! set, serves the immutable reads (sections, modules, source tiles, and
-//! manifests); otherwise the hub serves them.
+//! /space/{spaceId}/build/active` (see [`crate::hub`]). Immutable reads
+//! (sections, modules, frame records, source tiles, manifests, epoch
+//! indexes) come from storage through the CDN at the URLs the space's
+//! client config names (`client-compute.md` sections 2.3 and 7); the edge
+//! URL (`GX_EDGE_URL`, `--edge-url`), when set, overrides its `storageUrl`
+//! and `--source-storage-url` its `sourceStorageUrl`.
 //!
 //! The local cache (`client-compute.md` section 6) defaults to a directory
 //! under the platform cache directory ([`gx_worker::cache::default_dir`]
@@ -83,8 +86,8 @@ ENVIRONMENT (also read from .env):
     GX_API_KEY      API key with the fetch:chunks capability
     GX_SPACE_ID     space id
     GX_BUILD_ID     build id (optional; defaults to the active build)
-    GX_EDGE_URL     base URL for sections, modules, and source tiles (optional;
-                    defaults to the hub URL)
+    GX_EDGE_URL     overrides the client config's storageUrl, the base URL of the
+                    space's sections, modules, and frame records (optional)
     GX_ADAPTER      graphics adapter to render with, by a part of its name (optional;
                     defaults to the high performance adapter, so the discrete GPU)
 
@@ -126,6 +129,8 @@ FLAGS:
     --build-id <id>                overrides GX_BUILD_ID
     --adapter <name>               overrides GX_ADAPTER
     --edge-url <url>               overrides GX_EDGE_URL
+    --source-storage-url <url>     overrides the client config's sourceStorageUrl, the base
+                                   URL of source tiles, manifests, and epoch indexes
     --cache-dir <path>             local cache directory (default: gx-renderer under the
                                    platform cache directory)
     --cache-max-bytes <u64>        local cache size limit in bytes (default 20000000000)
@@ -259,9 +264,13 @@ pub struct Config {
     /// Window frame rate cap, frames per second; 0 means one frame per
     /// display refresh (the present mode already limits it to that).
     pub max_fps: u32,
-    /// Edge base URL for immutable reads, without a trailing slash; `None`
-    /// reads them from the hub.
+    /// Overrides `storageUrl` of the client config (`client-compute.md`
+    /// section 2.3), without a trailing slash; `None` takes the client
+    /// config's.
     pub edge_url: Option<String>,
+    /// Overrides `sourceStorageUrl` of the client config, without a
+    /// trailing slash; `None` takes the client config's.
+    pub source_storage_url: Option<String>,
     /// The local cache directory; `None` keeps no cache.
     pub cache_dir: Option<PathBuf>,
     /// Local cache size limit, bytes.
@@ -403,6 +412,8 @@ pub struct Flags {
     pub max_fps: Option<u32>,
     /// `--edge-url`.
     pub edge_url: Option<String>,
+    /// `--source-storage-url`.
+    pub source_storage_url: Option<String>,
     /// `--cache-dir`.
     pub cache_dir: Option<PathBuf>,
     /// `--cache-max-bytes`.
@@ -482,6 +493,7 @@ where
             "--adapter" => flags.adapter = Some(value(&name)?),
             "--max-fps" => flags.max_fps = Some(parse_u32(&name, &value(&name)?)?),
             "--edge-url" => flags.edge_url = Some(value(&name)?),
+            "--source-storage-url" => flags.source_storage_url = Some(value(&name)?),
             "--cache-dir" => flags.cache_dir = Some(PathBuf::from(value(&name)?)),
             "--cache-max-bytes" => {
                 let v = value(&name)?;
@@ -579,6 +591,16 @@ impl Config {
                 )));
             }
         }
+        let source_storage_url = (flags.source_storage_url.as_deref())
+            .map(|e| e.trim().trim_end_matches('/').to_string())
+            .filter(|e| !e.is_empty());
+        if let Some(e) = &source_storage_url {
+            if !(e.starts_with("http://") || e.starts_with("https://")) {
+                return Err(err(
+                    "--source-storage-url must start with http:// or https://",
+                ));
+            }
+        }
         if flags.no_cache && flags.cache_dir.is_some() {
             return Err(err("--no-cache and --cache-dir contradict each other"));
         }
@@ -603,6 +625,7 @@ impl Config {
             adapter: pick(&flags.adapter, ENV_ADAPTER).filter(|a| !a.trim().is_empty()),
             max_fps: flags.max_fps.unwrap_or(0),
             edge_url,
+            source_storage_url,
             cache_dir,
             cache_max_bytes: flags.cache_max_bytes.unwrap_or(DEFAULT_CACHE_MAX_BYTES),
             workers: flags.workers.map(|w| w as usize),

@@ -1,24 +1,37 @@
-//! The client against the v2 mock hub, with the core library's example
-//! module as the only compiler (`client-compute.md` sections 1 to 6,
-//! `space-model.md` section 11's first two acceptance points):
+//! The client against the v2 mock hub and its storage, with the core
+//! library's example module as the only compiler (`client-compute.md`
+//! sections 1 to 8, `space-model.md` section 11's first two acceptance
+//! points). The client decides every address from the build and asks the
+//! hub no directions:
 //!
-//! - a first client with an empty cache computes and uploads the registry
-//!   and every section it needs;
-//! - a second client with a fresh cache streams every one of them and runs
-//!   the module zero times, ending with the same matter;
-//! - a third client reusing that cache reads everything locally;
-//! - a `missing` section is computed and offered once with the section
-//!   2.5 headers, and stored; a `local` one is computed and never offered;
-//! - a cached copy whose hash differs from the `sha256` of a `ready`
-//!   answer is discarded and the new version streamed;
+//! - a first client with an empty cache finds nothing in storage (`404`),
+//!   computes, caches, and uploads the registry and every section it needs;
+//! - a second client with a fresh cache reads every one of them from
+//!   storage and runs the module zero times, ending with the same matter;
+//! - a third client reusing that cache, restarted from its kept startup,
+//!   reads everything locally: no section read from storage, no compute,
+//!   and no hub request but the background startup ones;
+//! - a section storage does not have is computed and offered once with
+//!   the section 2.5 headers, and stored; an unshared one is computed and
+//!   never offered;
+//! - a corrupted storage object is refused by the validator and computed
+//!   instead;
+//! - corrections (section 2.7): a corrected address is read from its
+//!   object, a gone one is computed, and a stale cached copy is deleted;
+//! - an epoch layer's sections take the manifest of their span (5.4);
+//! - with a kept startup and the hub down, a view still completes;
+//! - a newer active build is switched to once its description arrives;
 //! - a revoked key's offers are counted as failed and never retried;
 //! - with a hub that never answers uploads, every wanted compute still
 //!   runs on the pool and finishes, and at most four uploads are in
 //!   flight at once;
 //! - two clients at once both compute what they need; the hub stores the
-//!   first copy and matches the second; directions go out in batches of
-//!   at most 512 keys;
-//! - checks (section 2.6): at rate 0 nothing is checked, at rate 1 every
+//!   first copy and matches the second; cells every layer is empty for
+//!   need no request at all;
+//! - checks (section 2.6), against a hub that still sends directions and
+//!   `checkRate` ([`MockHubOptions::legacy_origin`]; a client deciding from
+//!   the build makes no random checks until check tasks arrive): at rate 0
+//!   nothing is checked, at rate 1 every
 //!   downloaded section is recomputed once the view's computes are done
 //!   and reported `match`; a section the hub stores wrongly is replaced
 //!   by the computed one and reported `disputed`; while wanted computes
@@ -41,7 +54,7 @@ use renderer::app::{matter_step, render_headless_view, HeadlessRun};
 use renderer::camera::Camera;
 use renderer::config::{ApiKey, View};
 use renderer::extract::default_threads;
-use renderer::hub::HubClient;
+use renderer::hub::{HubClient, Kept};
 use renderer::mock_hub::{
     example_matter_layer, registry_layer, MockHub, MockHubOptions, MOCK_API_KEY, MOCK_SPACE_ID,
 };
@@ -85,6 +98,16 @@ fn space_with_registry(registry: Vec<u8>) -> MockHubOptions {
     MockHubOptions::new(vec![registry_layer("frames", &registry), matter], tiles)
 }
 
+/// [`space`] on a hub whose clock reports no origin: the client cannot
+/// decide addresses from the build and keeps the directions loop, whose
+/// `ready` answers carry `checkRate`.
+fn legacy_space() -> MockHubOptions {
+    MockHubOptions {
+        legacy_origin: true,
+        ..space()
+    }
+}
+
 fn cache_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("gx-renderer-cache-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -99,13 +122,18 @@ struct Client {
 /// Connects a client to `hub`, with a cache in `cache` (or none), and
 /// loads the registry.
 fn connect(rt: &tokio::runtime::Runtime, hub: &MockHub, cache: Option<&PathBuf>) -> Client {
+    // With a cache, the startup answers are kept under it and a client on
+    // the same cache starts from them (`client-compute.md` section 2.3).
+    let kept = cache.and_then(|d| Kept::new(d, MOCK_SPACE_ID));
     let client = rt
-        .block_on(HubClient::open(
+        .block_on(HubClient::open_kept(
             Routes::new(&hub.url(), None, MOCK_SPACE_ID),
             ApiKey::new(MOCK_API_KEY),
             None,
+            kept,
         ))
         .expect("the mock hub answers");
+    client.set_read_hint(hub.read_hint());
     let cache = cache.map(|d| Arc::new(gx_worker::DiskCache::open(d, 1 << 30).unwrap()));
     let mut fetcher = Fetcher::new(
         rt.handle().clone(),
@@ -184,7 +212,7 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     let mut a = connect(&rt, &hub, Some(&dir_a));
     assert!(
         hub.origin_utc_ms().is_some(),
-        "the first directions set the origin"
+        "the first clock request sets the origin"
     );
     assert_eq!(a.system.tree().frames().len(), 2);
     // The matter layer's config raises both frames to its depth.
@@ -196,25 +224,26 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     let after_a = hub.counts();
     let cells_a = matter(&world_a);
     assert!(!cells_a.is_empty(), "the view has matter");
-    // Every address the hub directed this client to compute was computed
-    // here, uploaded, and stored; nothing was streamed.
-    assert!(after_a.missing_answers >= 3, "{after_a:?}");
-    assert_eq!(
-        after_a.uploads_stored, after_a.missing_answers,
-        "{after_a:?}"
-    );
+    // Every address storage did not have was computed here, uploaded, and
+    // stored; nothing was read from storage, and no directions were asked.
+    let misses = after_a.section_misses;
+    assert!(misses >= 3, "{after_a:?}");
+    assert_eq!(after_a.directions_requests, 0);
+    assert_eq!(hub.hub_requests().get("directions"), None);
+    assert_eq!(sa.directions.directions_requests, 0);
+    assert_eq!(after_a.uploads_stored, misses, "{after_a:?}");
     assert_eq!(after_a.uploads_refused, 0);
-    assert_eq!(sa.worker.sections_computed, after_a.missing_answers);
-    assert_eq!(sa.worker.uploads_offered, after_a.missing_answers);
-    assert_eq!(sa.worker.uploads_stored, after_a.missing_answers);
+    assert_eq!(sa.worker.sections_computed, misses);
+    assert_eq!(sa.worker.uploads_offered, misses);
+    assert_eq!(sa.worker.uploads_stored, misses);
     assert_eq!(sa.worker.uploads_failed + sa.worker.uploads_dropped, 0);
     assert_eq!(
         sa.worker.modules_loaded, 2,
         "the registry module and the example module"
     );
-    assert_eq!(sa.worker.module_runs, 2 * after_a.missing_answers);
+    assert_eq!(sa.worker.module_runs, 2 * misses);
     assert_eq!(
-        sa.directions.sections_streamed + sa.directions.sections_cached,
+        sa.directions.sections_from_storage + sa.directions.sections_cached,
         0
     );
     assert_eq!(after_a.section_reads, 0);
@@ -227,9 +256,8 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     assert_eq!(stored.len() as u64, after_a.uploads_stored);
     drop(a);
 
-    // Second client, fresh cache: everything streams, the module never runs
-    // (no download is chosen for a check at rate 0).
-    hub.set_check_rate(Some(0.0));
+    // Second client, fresh cache: everything comes from storage, the
+    // module never runs.
     let dir_b = cache_dir("b");
     let mut b = connect(&rt, &hub, Some(&dir_b));
     let world_b = stream_home(&mut b);
@@ -238,8 +266,8 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     assert_eq!(sb.worker.module_runs, 0, "{sb:?}");
     assert_eq!(sb.worker.modules_loaded, 0);
     assert_eq!(sb.worker.sections_computed, 0);
-    assert_eq!(sb.directions.sections_streamed, stored.len() as u64);
-    assert_eq!(after_b.missing_answers, after_a.missing_answers);
+    assert_eq!(sb.directions.sections_from_storage, stored.len() as u64);
+    assert_eq!(after_b.section_misses, after_a.section_misses);
     assert_eq!(after_b.uploads_stored, after_a.uploads_stored);
     assert_eq!(
         after_b.module_reads, after_a.module_reads,
@@ -249,15 +277,37 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     assert_eq!(matter(&world_b), cells_a, "the same matter either way");
     drop(b);
 
-    // Third client on the second's cache: nothing leaves the machine but
-    // directions.
+    // Third client on the second's cache, restarted from its kept startup:
+    // nothing leaves the machine but the background startup requests.
+    let requests = hub.hub_requests();
+    let started = Instant::now();
     let mut c = connect(&rt, &hub, Some(&dir_b));
+    assert!(c.fetcher.client().started_from_kept());
     let world_c = stream_home(&mut c);
+    let ready = started.elapsed();
     let sc = c.fetcher.stats();
     assert_eq!(sc.directions.sections_cached, stored.len() as u64);
-    assert_eq!(sc.directions.sections_streamed, 0);
+    assert_eq!(sc.directions.sections_from_storage, 0);
+    assert_eq!(sc.worker.sections_computed, 0);
     assert_eq!(hub.counts().section_reads, after_b.section_reads);
+    assert_eq!(hub.counts().section_misses, after_b.section_misses);
     assert_eq!(matter(&world_c), cells_a);
+    let background = ["clock", "client-config", "build/active", "build"];
+    let mut sent = BTreeMap::new();
+    for (route, n) in hub.hub_requests() {
+        let more = n - requests.get(&route).copied().unwrap_or(0);
+        if more > 0 {
+            assert!(background.contains(&route.as_str()), "{route}: {more}");
+            sent.insert(route, more);
+        }
+    }
+    println!(
+        "restart over a full cache: ready in {:.3} s, hub requests {sent:?}, computes {}, \
+         storage section reads {}",
+        ready.as_secs_f64(),
+        sc.worker.sections_computed,
+        sc.directions.sections_from_storage
+    );
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
@@ -272,13 +322,13 @@ fn missing_is_computed_and_offered_with_the_section_headers() {
     assert!(!matter(&world).is_empty());
     let n = hub.counts();
     let s = a.fetcher.stats().worker;
-    assert!(n.missing_answers > 0);
+    assert!(n.section_misses > 0);
     // The mock recomputes each address from `X-Layer`, `X-Key`, and
     // `X-Span-Index` and checks the body against `X-Content-Sha256`; any
     // wrong header is a refusal.
     assert_eq!(n.uploads_refused, 0, "{n:?}");
-    assert_eq!(n.uploads_stored, n.missing_answers, "{n:?}");
-    assert_eq!(s.uploads_offered, n.missing_answers);
+    assert_eq!(n.uploads_stored, n.section_misses, "{n:?}");
+    assert_eq!(s.uploads_offered, n.section_misses);
     assert_eq!(
         (s.uploads_stored, s.uploads_failed, s.uploads_pending),
         (n.uploads_stored, 0, 0)
@@ -300,17 +350,15 @@ fn local_is_computed_and_never_offered() {
     assert!(!matter(&world).is_empty());
     let n = hub.counts();
     let s = a.fetcher.stats();
-    assert!(n.local_answers > 0, "{n:?}");
-    assert_eq!(s.directions.local_answers, n.local_answers);
-    // Only the shared registry layer's section was offered and stored.
-    assert_eq!(n.missing_answers, 1, "{n:?}");
+    let local = s.directions.local_answers;
+    assert!(local > 0, "{s:?}");
+    // Only the shared registry layer's section was read from storage,
+    // offered, and stored; the unshared layer is never read from storage.
+    assert_eq!(n.section_misses, 1, "{n:?}");
     assert_eq!(s.worker.uploads_offered, 1);
     assert_eq!(n.uploads_stored, 1);
     assert_eq!(hub.sections().len(), 1);
-    assert_eq!(
-        s.worker.sections_computed,
-        n.local_answers + n.missing_answers
-    );
+    assert_eq!(s.worker.sections_computed, local + n.section_misses);
     drop(a);
     // A second client computes the local layer again.
     let mut b = connect(&rt, &hub, None);
@@ -320,42 +368,200 @@ fn local_is_computed_and_never_offered() {
     assert_eq!(sb.worker.uploads_offered, 0);
 }
 
-#[test]
-fn a_stale_cached_copy_is_discarded_on_a_hash_change() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let hub = rt.block_on(MockHub::start(space())).unwrap();
-    let dir = cache_dir("stale");
-    drop(connect(&rt, &hub, Some(&dir)));
-    let first = hub.counts();
-    // The hub replaces the frames layer's registry after a dispute: same
-    // address, other bytes, so a new hash in the directions.
-    let registry = common::registry_bytes();
-    let frames = registry_layer("frames", &registry);
-    let address = gx_core::sha256::to_hex(&gx_core::address::section_address(
+/// The address of the frames layer's registry section.
+fn registry_address() -> String {
+    let frames = registry_layer("frames", &common::registry_bytes());
+    gx_core::sha256::to_hex(&gx_core::address::section_address(
         &gx_core::sha256::sha256(&frames.module),
         None,
         0,
         0,
         0,
         &gx_core::key::ChunkKey::Registry,
-    ));
+    ))
+}
+
+/// A stored cell section of `hub`: its address and bytes.
+fn a_stored_cell(hub: &MockHub, cells: &BTreeMap<CellKey, Vec<f64>>) -> (String, Vec<u8>) {
+    hub.sections()
+        .into_iter()
+        .find(|(_, bytes)| {
+            cells
+                .keys()
+                .any(|k| gx_core::matter::decode(k, bytes).is_ok())
+        })
+        .expect("a stored cell section")
+}
+
+#[test]
+fn a_corrected_address_reads_its_object_a_gone_one_computes_and_stale_copies_go() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let dir = cache_dir("corrected");
+    let cells = matter(&stream_home(&mut connect(&rt, &hub, Some(&dir))));
+    // The hub settled two disputes (section 2.7): the frames layer's
+    // registry has a later version at `sections/{address}.{sha256}`, and a
+    // cell section is gone. Stored bytes are never overwritten.
+    let address = registry_address();
     assert!(hub.sections().contains_key(&address));
     let replaced = gx_core::registry::encode(&common::registry_with_child_mass(2.0e3));
-    assert_ne!(replaced, registry);
-    hub.replace_section(&address, replaced.clone());
-    let b = connect(&rt, &hub, Some(&dir));
+    assert_ne!(replaced, common::registry_bytes());
+    let h = gx_core::sha256::to_hex(&gx_core::sha256::sha256(&replaced));
+    hub.put_object(&format!("sections/{address}.{h}"), replaced.clone());
+    let (gone, _) = a_stored_cell(&hub, &cells);
+    hub.set_corrections(&format!(
+        r#"{{"updatedUtcMs": 1, "sections": [
+            {{"address": "{address}", "sha256": "{h}", "object": "sections/{address}.{h}"}},
+            {{"address": "{gone}", "sha256": null, "object": null}}]}}"#
+    ));
+    let mut b = connect(&rt, &hub, Some(&dir));
+    let world = stream_home(&mut b);
     let s = b.fetcher.stats();
-    // The matter layer's registry section is still read from the cache;
-    // the replaced one is streamed again from the edge.
-    assert_eq!(s.directions.sections_streamed, 1, "{s:?}");
-    assert_eq!(s.directions.sections_cached, 1, "{s:?}");
-    assert_eq!(hub.counts().section_reads, first.section_reads + 1);
+    // The registry came from its object, the gone cell was computed, and
+    // everything else from the cache.
+    assert_eq!(s.directions.corrections_applied, 2, "{s:?}");
+    assert_eq!(s.directions.sections_from_storage, 1, "{s:?}");
+    assert_eq!(s.worker.sections_computed, 1, "{s:?}");
+    assert_eq!(matter(&world), cells);
     let cache = gx_worker::DiskCache::open(&dir, 1 << 30).unwrap();
     assert_eq!(
         cache.get(gx_worker::BlobKind::Section, &address).as_deref(),
-        Some(&replaced[..])
+        Some(&replaced[..]),
+        "the stale cached copy was deleted and the later version cached"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_corrupted_storage_object_is_refused_and_computed() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let cells = matter(&stream_home(&mut connect(&rt, &hub, None)));
+    let stored = hub.sections().len() as u64;
+    let (address, bytes) = a_stored_cell(&hub, &cells);
+    let mut broken = bytes.clone();
+    let n = broken.len();
+    broken.truncate(n / 2);
+    hub.replace_section(&address, broken);
+    let dir = cache_dir("corrupted");
+    let mut b = connect(&rt, &hub, Some(&dir));
+    let world = stream_home(&mut b);
+    let s = b.fetcher.stats();
+    assert_eq!(s.directions.sections_from_storage, stored - 1, "{s:?}");
+    assert_eq!(s.worker.sections_computed, 1, "{s:?}");
+    assert_eq!(matter(&world), cells, "the computed section is drawn");
+    let cache = gx_worker::DiskCache::open(&dir, 1 << 30).unwrap();
+    assert_eq!(
+        cache.get(gx_worker::BlobKind::Section, &address).as_deref(),
+        Some(&bytes[..]),
+        "the computed section is cached by address"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_a_kept_startup_and_the_hub_down_a_view_completes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let cells = matter(&stream_home(&mut connect(&rt, &hub, None)));
+    // A second client keeps its startup on a cache of its own, then the
+    // hub goes down; storage keeps serving.
+    let dir = cache_dir("down");
+    drop(connect(&rt, &hub, Some(&dir)));
+    let _ = std::fs::remove_dir_all(dir.join("section"));
+    hub.set_hub_down(true);
+    let mut c = connect(&rt, &hub, Some(&dir));
+    assert!(c.fetcher.client().started_from_kept());
+    let world = stream_home(&mut c);
+    assert_eq!(matter(&world), cells);
+    let s = c.fetcher.stats();
+    assert!(s.directions.sections_from_storage > 0, "{s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_newer_active_build_is_switched_to_once_its_description_arrives() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let dir = cache_dir("switch");
+    let mut c = connect(&rt, &hub, Some(&dir));
+    let mut world = stream_home(&mut c);
+    let cells = matter(&world);
+    let mut next = hub.build();
+    next.build_id = "00000000-0000-0000-0000-0000000000b2".into();
+    hub.publish_build(next.clone());
+    rt.block_on(c.fetcher.client().check_active_build())
+        .expect("the active build is read");
+    // Taken at the next pump, and kept for the next start; what is drawn
+    // stays drawn.
+    let mut camera = Camera::home(&c.system);
+    camera.update_parent(&c.system);
+    let seen = Seen::instant(&c.system, &camera);
+    let start = Instant::now();
+    while c.fetcher.build().build_id != next.build_id {
+        assert!(start.elapsed() < Duration::from_secs(30), "no switch");
+        matter_step(
+            &mut world,
+            &mut c.fetcher,
+            &seen,
+            (WIDTH, HEIGHT),
+            start.elapsed().as_secs_f64(),
+        );
+        c.fetcher.wait_for_events(Duration::from_millis(20));
+    }
+    assert_eq!(matter(&world), cells);
+    assert_eq!(c.fetcher.stats().worker.jobs_failed, 0);
+    let kept = Kept::new(&dir, MOCK_SPACE_ID).unwrap();
+    assert_eq!(kept.active_build().as_deref(), Some(next.build_id.as_str()));
+    assert_eq!(kept.build(&next.build_id), Some(next));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_epoch_layer_reads_the_manifest_of_its_span() {
+    // The matter layer, 60 s spans, names an epoch index of 600 s epochs:
+    // the current epoch lists the layer's manifest, epoch 0 another one
+    // no client could compute with. The mock checks each upload's address
+    // against the layer's manifest, so a client that took the wrong one
+    // would be refused, and could not compute at all.
+    let mut options = space();
+    let matter_layer = options
+        .layers
+        .iter_mut()
+        .find(|l| l.id == "matter")
+        .unwrap();
+    matter_layer.span_seconds = 60;
+    let manifest = gx_core::sha256::sha256(matter_layer.manifest.as_ref().unwrap());
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let index = gx_core::epochs::EpochIndex::new(
+        600,
+        vec![
+            gx_core::epochs::Entry {
+                epoch: 0,
+                manifest: [0x5a; 32],
+            },
+            gx_core::epochs::Entry {
+                epoch: now_s / 600,
+                manifest,
+            },
+        ],
+    )
+    .unwrap();
+    options
+        .epochs
+        .insert("matter".into(), gx_core::epochs::encode(&index));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(options)).unwrap();
+    assert!(hub.build().layers[1].source_epochs.is_some());
+    let mut c = connect(&rt, &hub, None);
+    let world = stream_home(&mut c);
+    assert!(!matter(&world).is_empty());
+    let n = hub.counts();
+    assert!(n.uploads_stored > 1, "{n:?}");
+    assert_eq!(n.uploads_refused, 0, "{n:?}");
 }
 
 #[test]
@@ -368,7 +574,7 @@ fn a_revoked_key_counts_failures_and_never_retries() {
     assert!(!matter(&world).is_empty(), "drawing never waits on uploads");
     let n = hub.counts();
     let s = a.fetcher.stats().worker;
-    assert_eq!(s.uploads_offered, n.missing_answers);
+    assert_eq!(s.uploads_offered, n.section_misses);
     assert_eq!(s.uploads_failed, s.uploads_offered, "{s:?}");
     assert_eq!(n.uploads_refused, s.uploads_offered, "one try each");
     assert!(hub.sections().is_empty());
@@ -388,12 +594,12 @@ fn a_hub_that_never_answers_uploads_holds_no_compute_thread() {
     let n = hub.counts();
     let s = a.fetcher.stats().worker;
     assert!(
-        n.missing_answers > MAX_UPLOADS_IN_FLIGHT as u64,
+        n.section_misses > MAX_UPLOADS_IN_FLIGHT as u64,
         "enough sections to fill the upload slots: {n:?}"
     );
-    assert!(s.sections_computed >= n.missing_answers, "{s:?}");
+    assert!(s.sections_computed >= n.section_misses, "{s:?}");
     assert_eq!(s.jobs_failed, 0, "{s:?}");
-    assert_eq!(s.uploads_offered, n.missing_answers, "{s:?}");
+    assert_eq!(s.uploads_offered, n.section_misses, "{s:?}");
     // The first four reach the hub and hang there; the rest wait in the
     // lane.
     let start = Instant::now();
@@ -437,8 +643,8 @@ fn two_clients_at_once_both_compute_and_the_hub_keeps_the_first() {
     assert_eq!(results[0].0, results[1].0, "both see the same matter");
     let computed: u64 = results.iter().map(|r| r.1.worker.sections_computed).sum();
     let offered: u64 = results.iter().map(|r| r.1.worker.uploads_offered).sum();
-    assert_eq!(computed, n.missing_answers, "{n:?}");
-    assert_eq!(offered, n.missing_answers);
+    assert_eq!(computed, n.section_misses, "{n:?}");
+    assert_eq!(offered, n.section_misses);
     assert_eq!(n.uploads_stored, hub.sections().len() as u64);
     // Deterministic modules: a second copy always matches the first.
     assert_eq!(n.uploads_stored + n.uploads_matched, offered, "{n:?}");
@@ -446,12 +652,15 @@ fn two_clients_at_once_both_compute_and_the_hub_keeps_the_first() {
 }
 
 #[test]
-fn directions_are_batched_and_empty_cells_need_nothing() {
+fn empty_cells_need_no_request() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let hub = rt.block_on(MockHub::start(space())).unwrap();
     let mut c = connect(&rt, &hub, None);
     let before = hub.counts();
-    // 600 cells deeper than any layer fills: every layer is empty there.
+    let requests = hub.hub_request_total();
+    let reads = hub.storage_reads();
+    // 600 cells deeper than any layer fills: every layer is empty there,
+    // decided from the build alone.
     let extent = c.system.tree().get(common::ROOT).unwrap().root_extent;
     let keys: Vec<CellKey> = (0..600)
         .map(|i| CellKey::new(common::ROOT, 5, i % 32, (i / 32) % 32, i / 1024).unwrap())
@@ -459,7 +668,7 @@ fn directions_are_batched_and_empty_cells_need_nothing() {
     for k in &keys {
         c.fetcher.request(*k, extent);
     }
-    // Asking twice for a key in flight sends nothing more.
+    // Asking twice for a key in flight does nothing more.
     c.fetcher.request(keys[0], extent);
     let mut done = 0;
     let start = Instant::now();
@@ -472,15 +681,15 @@ fn directions_are_batched_and_empty_cells_need_nothing() {
         }
         assert!(start.elapsed() < Duration::from_secs(30));
     }
-    let after = hub.counts();
-    assert_eq!(after.directions_requests - before.directions_requests, 2);
-    assert_eq!(after.largest_batch, 512);
-    assert_eq!(after.missing_answers, before.missing_answers);
-    assert_eq!(
-        c.fetcher.stats().directions.keys_asked,
-        601,
-        "600 cells and the registry"
-    );
+    assert_eq!(hub.storage_reads(), reads, "no storage read");
+    assert_eq!(hub.counts().section_misses, before.section_misses);
+    let after = hub.hub_request_total();
+    let background = hub.hub_requests();
+    // Only background startup requests (the clock, the active build) may
+    // have gone out meanwhile, never directions.
+    assert_eq!(background.get("directions"), None, "{background:?}");
+    assert!(after - requests <= 3, "{background:?}");
+    assert_eq!(c.fetcher.stats().directions.directions_requests, 0);
 }
 
 #[test]
@@ -542,7 +751,8 @@ fn headless_render_at_now_and_at_the_origin() {
         let json = frame.stats.to_json();
         assert_eq!(json["modules_loaded"], 2);
         assert_eq!(json["at_now"], !at_origin);
-        assert!(m.directions_requests > 0);
+        assert_eq!(m.directions_requests, 0, "addresses come from the build");
+        assert!(json["hub_requests"].get("directions").is_none());
         // The budget statistics (`rendering.md` section 5.3): the view
         // settled, and the frame steps and selections were counted.
         let settle = json["settle_seconds"].as_f64().expect("settled");
@@ -578,7 +788,7 @@ fn wait_for_checks(c: &mut Client) {
 #[test]
 fn rate_zero_never_checks_and_rate_one_checks_every_download() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let hub = rt.block_on(MockHub::start(legacy_space())).unwrap();
     drop(stream_home(&mut connect(&rt, &hub, None)));
     let stored = hub.sections().len() as u64;
 
@@ -610,7 +820,7 @@ fn rate_zero_never_checks_and_rate_one_checks_every_download() {
 #[test]
 fn a_lying_section_is_replaced_by_the_computed_one_and_disputed() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let hub = rt.block_on(MockHub::start(legacy_space())).unwrap();
     let truth = matter(&stream_home(&mut connect(&rt, &hub, None)));
     // Replace one stored cell section with valid bytes that differ: the
     // same section with every density doubled.
@@ -695,6 +905,7 @@ fn load(
             None,
         ))
         .expect("the mock hub answers");
+    client.set_read_hint(hub.read_hint());
     let cache = cache.map(|d| Arc::new(gx_worker::DiskCache::open(d, 1 << 30).unwrap()));
     let mut fetcher = Fetcher::new(
         rt.handle().clone(),

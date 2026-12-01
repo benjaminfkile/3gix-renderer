@@ -13,7 +13,7 @@ Nothing in this repository knows what any piece of matter is. There is no code p
 - Fetches the frame registry for a build and integrates every frame from the origin with first post-Newtonian gravity, oblateness, and rotation under torques, keeping checkpoints so any moment between the origin and now is one checkpoint interval away.
 - Enters at the hub's now and can go back to the origin and replay forward at any rate, never past now.
 - Draws every frame where it was when the light now reaching the camera left it, and lights every frame from where each emitter was one light-travel time earlier.
-- Asks the hub for directions for the cells near the camera, at a depth chosen by distance. For each layer the hub answers `ready`, `missing`, `local`, or `empty` (`client-compute.md` section 2.4). A `ready` section is streamed as `GET /section/{address}?sha256={hex}` from the edge or the local cache and checked against that hash; a cached copy of another version is discarded and fetched again. A `missing` or `local` section is computed here: the worker runs the layer's compiler module (WebAssembly, by hash) on its source tiles and hands the section to the renderer at once. A computed `missing` section is then offered to the hub once from a bounded upload lane (64 offers, oldest dropped when full, a failure counted and never retried); a `local` one never leaves the client. Nothing waits on an upload or on another client. The registry is just another key.
+- Decides from the build, with no request to the hub, every layer of every cell near the camera, at a depth chosen by distance: `empty`, an unshared layer computed and kept, or an address (`client-compute.md` sections 1 and 2.4). A section is read from memory, the local cache, then storage through the CDN (`{storageUrl}sections/{address}`), validated against its key; when storage has none (`404`) it is computed here: the worker runs the layer's compiler module (WebAssembly, by hash, read from storage) on its source tiles and hands the section to the renderer at once, and caches it by address. A computed section of a shared layer is then offered to the hub once from a bounded upload lane (64 offers, oldest dropped when full, a failure counted and never retried). The client config, clock origin, build, and corrections are kept on disk, so a restarted client draws at once and with the hub down. The browser still asks the hub for directions. Nothing waits on an upload or on another client. The registry is just another key.
 - Composites overlapping sections, relaxes fluid matter toward the local equipotential, derives emission from temperature.
 - Extracts surfaces from solid and fluid matter, ray marches gas and plasma as volumes, and draws with camera-relative single precision over a floating origin.
 - Draws frames too far away for cells as point sprites of the right brightness, so hot matter is visible from anywhere.
@@ -74,8 +74,12 @@ on that view's distance from its frame origin), `--wait-ready-seconds <f64>`
 longer), `--stats-json <path.json>` (the overlay statistics: cells selected
 and fetched, bytes, the first and last round trip), and `--no-overlay`
 (matter only: no overlay text, frame markers, or lines).
-`GX_EDGE_URL` or `--edge-url` reads sections, modules, and tiles from an
-edge instead of the hub. The local cache is a directory under the platform
+Sections, modules, and frame records come from the space's `storageUrl`,
+and source tiles, manifests, and epoch indexes from its `sourceStorageUrl`
+(the hub's client config); `GX_EDGE_URL` or `--edge-url` overrides
+`storageUrl` and `--source-storage-url` overrides `sourceStorageUrl`. The
+`--stats-json` file also carries `sections_from_storage`,
+`corrections_applied`, and `hub_requests` (by route). The local cache is a directory under the platform
 cache directory by default; `--cache-dir <path>` moves it,
 `--cache-max-bytes <u64>` limits it (default 20 GB), and `--no-cache` turns
 it off. `--workers <u32>` sets the threads that run modules (default: cores

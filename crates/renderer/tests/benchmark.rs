@@ -120,6 +120,7 @@ fn pick(bodies: &[Body]) -> anyhow::Result<String> {
             None,
         ))
         .expect("the mock hub answers");
+    client.set_read_hint(hub.read_hint());
     let mut fetcher = Fetcher::new(
         rt.handle().clone(),
         Arc::new(client),

@@ -337,6 +337,9 @@ pub struct HeadlessStats {
     pub extractions: u64,
     /// Selections made during the run ([`World::selection_rounds`]).
     pub selection_rounds: u64,
+    /// Every request sent to the hub, by route
+    /// ([`crate::hub::HubClient::hub_requests`]).
+    pub hub_requests: std::collections::BTreeMap<String, u64>,
     /// Cells requested before their parent had arrived
     /// ([`crate::stream::CellCache::requested_ahead`]).
     pub cells_requested_ahead: u64,
@@ -461,7 +464,12 @@ impl HeadlessStats {
             "checks_matched": m.checks_matched,
             "checks_disputed": m.checks_disputed,
         });
-        for more in [time, budget, checks] {
+        let storage = serde_json::json!({
+            "sections_from_storage": m.sections_from_storage,
+            "corrections_applied": m.corrections_applied,
+            "hub_requests": self.hub_requests,
+        });
+        for more in [time, budget, checks, storage] {
             if let (Some(all), serde_json::Value::Object(more)) = (out.as_object_mut(), more) {
                 all.extend(more);
             }
@@ -652,6 +660,10 @@ pub fn render_headless_view(
             ),
             extractions: world.extraction_times().count(),
             selection_rounds: world.selection_rounds(),
+            hub_requests: fetcher
+                .as_deref()
+                .map(|f| f.client().hub_requests())
+                .unwrap_or_default(),
             cells_requested_ahead: world.cache().requested_ahead(),
             sprites: sprite_stats(&scene, width, height),
             #[cfg(feature = "memory-report")]
