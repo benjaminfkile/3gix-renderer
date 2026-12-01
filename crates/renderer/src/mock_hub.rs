@@ -48,7 +48,8 @@
 //!
 //! Every hub request is counted by route ([`MockHub::hub_requests`]).
 //! [`MockHub::set_hub_down`] answers every hub route `503` while storage
-//! keeps serving, and [`MockHub::publish_build`] makes another build active.
+//! keeps serving, [`MockHub::fail_section_reads`] answers every
+//! `storage/sections/` read `502` while the rest of storage serves, and [`MockHub::publish_build`] makes another build active.
 //!
 //! There is no readiness socket. Every hub request must carry the configured
 //! key in `X-API-Key`, or the mock answers `401`. It speaks just enough
@@ -382,6 +383,8 @@ struct State {
     storage_missing: AtomicU64,
     /// Hub routes answer `503`.
     hub_down: std::sync::atomic::AtomicBool,
+    /// Section reads from storage answer `502`.
+    sections_failing: std::sync::atomic::AtomicBool,
     /// Builds published after the first, by id, and the active build id.
     builds: Mutex<(BTreeMap<String, BuildDescription>, String)>,
     /// Layers ordered by id, as the hub lists them.
@@ -453,6 +456,7 @@ impl MockHub {
             storage_found: AtomicU64::new(0),
             storage_missing: AtomicU64::new(0),
             hub_down: std::sync::atomic::AtomicBool::new(false),
+            sections_failing: std::sync::atomic::AtomicBool::new(false),
             builds: Mutex::new((BTreeMap::new(), options.build_id.clone())),
             sources: options
                 .sources
@@ -635,6 +639,12 @@ impl MockHub {
     /// Answers every hub route `503` while `down`; storage keeps serving.
     pub fn set_hub_down(&self, down: bool) {
         self.state.hub_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Answers every read under `storage/sections/` `502` while `failing`;
+    /// the rest of storage keeps serving.
+    pub fn fail_section_reads(&self, failing: bool) {
+        self.state.sections_failing.store(failing, Ordering::SeqCst);
     }
 
     /// Serves `bytes` at `storage/{path}`, such as a correction's later
@@ -837,6 +847,9 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
     stream.read_exact(&mut body).await?;
     let path = head.path.split('?').next().unwrap_or("").to_string();
     if head.method == "GET" {
+        if path.starts_with("/storage/sections/") && state.sections_failing.load(Ordering::SeqCst) {
+            return respond(&mut stream, "502 Bad Gateway", &[NO_STORE], b"").await;
+        }
         if let Some(found) = storage(&state, &path) {
             return match found {
                 Some(bytes) => {

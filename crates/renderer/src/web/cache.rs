@@ -294,3 +294,66 @@ impl WebCache {
         }
     }
 }
+
+/// The Cache API cache of the kept startup answers (`client-compute.md`
+/// sections 2.3 and 6), apart from [`CACHE_NAME`] so the size eviction
+/// never touches it.
+pub const KEPT_CACHE_NAME: &str = "gx-renderer-kept";
+
+/// The startup answers kept in the browser, as the native
+/// [`crate::hub::Kept`] keeps them on disk: the client config, the clock
+/// origin, the active build id, every build description read, and the
+/// corrections, under `/gx-kept/{spaceId}/{name}` in [`KEPT_CACHE_NAME`].
+/// Each is written whole by one `put`.
+pub struct WebKept {
+    cache: web_sys::Cache,
+    prefix: String,
+}
+
+impl WebKept {
+    /// The kept answers of `space_id`, or `None` when the page has no
+    /// Cache API or the space id is not a plain name (letters, digits,
+    /// `-`, `_`).
+    pub async fn open(space_id: &str) -> Option<WebKept> {
+        let plain = !space_id.is_empty()
+            && space_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !plain {
+            return None;
+        }
+        let storage = web_sys::window()?.caches().ok()?;
+        let cache: web_sys::Cache = JsFuture::from(storage.open(KEPT_CACHE_NAME))
+            .await
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        Some(WebKept {
+            cache,
+            prefix: format!("/gx-kept/{space_id}/"),
+        })
+    }
+
+    /// The bytes kept under `name`, or `None`.
+    pub async fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let url = format!("{}{name}", self.prefix);
+        match JsFuture::from(self.cache.match_with_str(&url)).await {
+            Ok(v) if !v.is_undefined() => response_bytes(v).await,
+            _ => None,
+        }
+    }
+
+    /// Keeps `bytes` under `name`; a refused write is logged.
+    pub async fn write(&self, name: &str, bytes: &[u8]) {
+        let url = format!("{}{name}", self.prefix);
+        let mut body = bytes.to_vec();
+        let Ok(resp) = web_sys::Response::new_with_opt_u8_array(Some(&mut body)) else {
+            return;
+        };
+        if let Err(e) = JsFuture::from(self.cache.put_with_str(&url, &resp)).await {
+            web_sys::console::warn_1(
+                &format!("gx-renderer: keeping {name}: {}", js_text(e)).into(),
+            );
+        }
+    }
+}

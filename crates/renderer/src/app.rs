@@ -141,6 +141,9 @@ pub fn api_stats(world: &World, fetcher: &Fetcher, scene: &Scene, fps: f64) -> a
         streaming: m.cells_pending,
         computing: m.module_runs,
         uploading: m.uploads_pending,
+        from_storage: fetcher.stats().directions.sections_from_storage,
+        corrections_applied: fetcher.stats().directions.corrections_applied,
+        reads_failed: fetcher.stats().directions.reads_failed,
     }
 }
 

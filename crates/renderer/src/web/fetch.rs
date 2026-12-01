@@ -3,11 +3,19 @@
 //!
 //! Drives one [`crate::directions::Coordinator`], exactly as the native
 //! [`crate::stream::Fetcher`] does, and carries out its actions with
-//! futures on the page: directions through [`WebHub`], sections from the
-//! Cache API ([`WebCache`]) or the edge (`GET
-//! /section/{address}?sha256={hex}`), checked against the hash the
-//! directions carried (a cached copy that differs is discarded and fetched
-//! again), and `missing` and `local` jobs on the Web Worker
+//! futures on the page. Once the origin is known
+//! ([`WebFetcher::load_registry`]: frame records and epoch indexes read by
+//! hash, the corrections at startup) every key is decided from the build
+//! ([`crate::plan::Plan`], `client-compute.md` sections 1 and 2.4), kept
+//! current on every pump with the drawn moment, the corrections (every 5
+//! minutes, [`WebHub::keep_up`]), and a newer active build. Its reads go to
+//! memory, the Cache API ([`WebCache`]), then `{storageUrl}sections/{address}`
+//! ([`crate::read_order`]: validated before drawing, cached by address); a
+//! `404`, and any other failed read, is computed. An old hub whose clock
+//! reports no origin keeps the directions loop: directions through
+//! [`WebHub`], `ready` sections from the Cache API or `GET
+//! /section/{address}?sha256={hex}`, checked against the hash the
+//! directions carried. `missing` and `local` jobs on the Web Worker
 //! ([`ModuleWorker`], one at a time so a queued call never runs into
 //! another's time limit, the highest priority waiting job first, see
 //! [`gx_worker::queue`]; a waiting job whose key left the wanted set is
@@ -30,7 +38,9 @@ use super::cache::WebCache;
 use super::hub::{now_seconds, sleep, WebHub};
 use super::worker::{ModuleWorker, WebPlatform};
 use crate::directions::{Action, Arrived, Completion, Coordinator, Origin, StreamResult};
+use crate::plan::Plan;
 use crate::protocol::DirectionsResponse;
+use crate::read_order::{self, ReadStore};
 use crate::stream::{
     cell_from_arrived, directions_time, FetchEvent, FetchOutcome, FetchTally, FetcherStats,
 };
@@ -81,6 +91,17 @@ enum Internal {
         address: [u8; 32],
         result: Result<Computed, WorkerError>,
     },
+    Read {
+        key: ChunkKey,
+        layer: usize,
+        address: [u8; 32],
+        result: StreamResult,
+    },
+    /// A newer active build with its epoch indexes read.
+    NewBuild(
+        Box<crate::protocol::BuildDescription>,
+        BTreeMap<[u8; 32], gx_core::epochs::EpochIndex>,
+    ),
 }
 
 /// Fetches cells in the browser.
@@ -112,6 +133,15 @@ pub struct WebFetcher {
     started: f64,
     wanted_utc_ms: Option<i64>,
     tally: FetchTally,
+    /// The corrections generation the plan holds.
+    corrections_seen: u64,
+    /// The build in use: the hub's, until a newer active build is
+    /// switched to.
+    build: Rc<crate::protocol::BuildDescription>,
+    /// The plan as input work sees it, once set.
+    plan: Option<Rc<Plan>>,
+    /// `true` while a newer build's epoch indexes are being read.
+    switching: Rc<Cell<bool>>,
 }
 
 /// The browser's module workers: one Web Worker, the most a compute
@@ -151,9 +181,10 @@ impl WebFetcher {
     }
 
     /// A fetcher over `hub`, caching in `cache` when the page has one.
-    /// Keeps the hub's clock measured ([`WebHub::keep_clock`]).
+    /// Keeps the hub's answers current ([`WebHub::keep_up`]).
     pub fn new(hub: Rc<WebHub>, cache: Option<WebCache>) -> WebFetcher {
-        hub.keep_clock();
+        hub.keep_up();
+        let build = Rc::new(hub.build().clone());
         let stats = WorkerStats::new();
         let overlay_layers = hub.build().overlay_layers();
         let hidden_layers = hub.build().initially_hidden_layers();
@@ -189,7 +220,116 @@ impl WebFetcher {
             started: now_seconds(),
             wanted_utc_ms: None,
             tally: FetchTally::default(),
+            corrections_seen: 0,
+            build,
+            plan: None,
+            switching: Rc::default(),
         }
+    }
+
+    /// The build this fetcher reads: the hub's, until a newer active build
+    /// is switched to.
+    pub fn build(&self) -> &crate::protocol::BuildDescription {
+        &self.build
+    }
+
+    /// Keeps the plan current before it decides anything, as the native
+    /// fetcher does: the moment drawn, the corrections (cached copies of
+    /// listed addresses whose hash differs are deleted), and a newer
+    /// active build, whose epoch indexes are read first.
+    fn refresh_plan(&mut self) {
+        if self.coordinator.plan().is_none() {
+            return;
+        }
+        if !self.switching.get() {
+            if let Some(build) = self.hub.take_new_build() {
+                self.start_switch(build);
+            }
+        }
+        let t = directions_time(
+            self.wanted_utc_ms,
+            self.coordinator.origin_utc_ms(),
+            self.hub.now_utc_ms(),
+        );
+        let (corrections, seen) = self.hub.corrections();
+        let changed = seen != self.corrections_seen;
+        let Some(plan) = self.coordinator.plan_mut() else {
+            return;
+        };
+        plan.t_utc_ms = t;
+        if !changed {
+            return;
+        }
+        self.corrections_seen = seen;
+        plan.corrections = (*corrections).clone();
+        self.plan = Some(Rc::new(plan.clone()));
+        if let Some(cache) = self.cache.clone() {
+            // A cached copy of a listed address whose hash differs is
+            // deleted (`client-compute.md` section 2.7).
+            wasm_bindgen_futures::spawn_local(async move {
+                for (address, later) in &corrections.sections {
+                    let name = to_hex(address);
+                    let Some(bytes) = cache.get(BlobKind::Section, &name).await else {
+                        continue;
+                    };
+                    if later.as_ref().is_none_or(|c| sha256(&bytes) != c.sha256) {
+                        cache.remove(BlobKind::Section, &name).await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Reads the epoch indexes of `build`, a newer active build, then
+    /// switches to it ([`Internal::NewBuild`]). A build with another
+    /// number of layers is used after a reload.
+    fn start_switch(&mut self, build: crate::protocol::BuildDescription) {
+        if build.layers.len() != self.build.layers.len() {
+            web_sys::console::warn_1(
+                &format!(
+                    "gx-renderer: build {} has another number of layers; it is used after a reload",
+                    build.build_id
+                )
+                .into(),
+            );
+            return;
+        }
+        self.switching.set(true);
+        let (hub, cache, inbox, switching) = (
+            self.hub.clone(),
+            self.cache.clone(),
+            self.inbox.clone(),
+            self.switching.clone(),
+        );
+        wasm_bindgen_futures::spawn_local(async move {
+            match epoch_indexes(&hub, cache.as_deref(), &build).await {
+                Ok(epochs) => inbox
+                    .borrow_mut()
+                    .push_back(Internal::NewBuild(Box::new(build), epochs)),
+                Err(e) => web_sys::console::warn_1(
+                    &format!("gx-renderer: cannot switch builds yet: {e:#}").into(),
+                ),
+            }
+            switching.set(false);
+        });
+    }
+
+    /// Switches to `build` with its epoch indexes: work in flight
+    /// finishes, keys decided from then on take the new build's
+    /// addresses.
+    fn switch_build(
+        &mut self,
+        build: crate::protocol::BuildDescription,
+        epochs: BTreeMap<[u8; 32], gx_core::epochs::EpochIndex>,
+    ) {
+        self.build = Rc::new(build.clone());
+        self.coordinator.set_overlay_layers(build.overlay_layers());
+        if let Some(plan) = self.coordinator.plan_mut() {
+            plan.build = build;
+            plan.epochs = epochs;
+            self.plan = Some(Rc::new(plan.clone()));
+        }
+        self.coordinator.forget_answers();
     }
 
     fn now(&self) -> f64 {
@@ -340,6 +480,18 @@ impl WebFetcher {
             } => self
                 .coordinator
                 .compute_done(&key, layer, address, result, now),
+            Internal::Read {
+                key,
+                layer,
+                address,
+                result,
+            } => self
+                .coordinator
+                .read_done(&key, layer, address, result, now),
+            Internal::NewBuild(build, epochs) => {
+                self.switch_build(*build, epochs);
+                Vec::new()
+            }
         }
     }
 
@@ -349,6 +501,7 @@ impl WebFetcher {
         for msg in inbox {
             actions.extend(self.apply(msg));
         }
+        self.refresh_plan();
         actions.extend(self.coordinator.poll(self.now()));
         while !actions.is_empty() {
             for a in std::mem::take(&mut actions) {
@@ -381,10 +534,12 @@ impl WebFetcher {
             self.stats.clone(),
             self.lane.clone(),
         );
-        let (resolver, records, origin) = (
+        let (resolver, records, origin, plan, build) = (
             self.resolver.clone(),
             self.records.clone(),
             self.coordinator.origin_utc_ms(),
+            self.plan.clone(),
+            self.build.clone(),
         );
         let (inbox, running) = (self.inbox.clone(), self.job_running.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -398,6 +553,8 @@ impl WebFetcher {
                 records: &records,
                 origin,
                 lane: &lane,
+                plan: plan.as_deref(),
+                build: &build,
             };
             // One flight per address (section 10.3): a section already
             // resolved as another job's input is handed over, neither
@@ -492,10 +649,12 @@ impl WebFetcher {
             self.stats.clone(),
             self.lane.clone(),
         );
-        let (resolver, records, origin) = (
+        let (resolver, records, origin, plan, build) = (
             self.resolver.clone(),
             self.records.clone(),
             self.coordinator.origin_utc_ms(),
+            self.plan.clone(),
+            self.build.clone(),
         );
         let (inbox, running) = (self.inbox.clone(), self.job_running.clone());
         wasm_bindgen_futures::spawn_local(async move {
@@ -508,6 +667,8 @@ impl WebFetcher {
                 records: &records,
                 origin,
                 lane: &lane,
+                plan: plan.as_deref(),
+                build: &build,
             };
             // A layer with inputs resolves them like a compute (section
             // 10.3); its report carries `X-Inputs-Sha256` (10.4).
@@ -547,10 +708,33 @@ impl WebFetcher {
             self.follow_wanted();
         }
         match action {
-            // The browser asks the hub for directions and never sets a
-            // plan, so the coordinator returns no reads here (reads without
-            // directions come to the browser in a later wave).
-            Action::Read { .. } => {}
+            Action::Read {
+                key,
+                layer,
+                address,
+                correction,
+            } => {
+                let (hub, cache, inbox, resolver) = (
+                    self.hub.clone(),
+                    self.cache.clone(),
+                    self.inbox.clone(),
+                    self.resolver.clone(),
+                );
+                wasm_bindgen_futures::spawn_local(async move {
+                    let store = WebStore {
+                        hub: &hub,
+                        cache: cache.as_deref(),
+                    };
+                    let result =
+                        shared_read(&resolver, &store, key, address, correction.as_ref()).await;
+                    inbox.borrow_mut().push_back(Internal::Read {
+                        key,
+                        layer,
+                        address,
+                        result,
+                    });
+                });
+            }
             Action::Directions(keys) => {
                 let t = directions_time(
                     self.wanted_utc_ms,
@@ -602,11 +786,7 @@ impl WebFetcher {
                 // client does before it submits the job.
                 let mut job = *job;
                 let origin = self.coordinator.origin_utc_ms().unwrap_or(0);
-                if let Err(e) = self
-                    .hub
-                    .build()
-                    .complete_job(&mut job, origin, &self.records)
-                {
+                if let Err(e) = self.build.complete_job(&mut job, origin, &self.records) {
                     let address = job.address;
                     self.inbox.borrow_mut().push_back(Internal::Compute {
                         key,
@@ -626,7 +806,7 @@ impl WebFetcher {
             } => {
                 let job = match (self.asked_at.get(&key), self.coordinator.origin_utc_ms()) {
                     (Some(&t), Some(origin)) => crate::protocol::check_job(
-                        self.hub.build(),
+                        &self.build,
                         layer,
                         key,
                         address,
@@ -670,7 +850,7 @@ impl WebFetcher {
                     let bytes = done.sections.iter().map(|s| s.bytes.len() as u64).sum();
                     let sections: Vec<Arc<[u8]>> =
                         done.sections.iter().map(|a| a.bytes.clone()).collect();
-                    let overlays = self.hub.build().overlay_layers();
+                    let overlays = self.build.overlay_layers();
                     self.out.push(FetchEvent::Surface {
                         key,
                         outcome: crate::tiles::decode_tile_timed(
@@ -764,7 +944,7 @@ impl WebFetcher {
 
     /// Every frame record the build lists (`client-compute.md` section
     /// 10.2), as `(frame id, bytes)`: the page's cache if it holds bytes
-    /// with the right hash, else `GET /frame-record/{hash}` from the edge,
+    /// with the right hash, else `{storageUrl}frame-records/{hash}`,
     /// checked against the hash and cached like sections. Fails for a
     /// record that is missing or does not hash to its name.
     pub async fn frame_records(&self) -> Result<Vec<(u64, Arc<[u8]>)>> {
@@ -808,12 +988,31 @@ impl WebFetcher {
         // registry section the hub does not store is computed here, and its
         // job takes these records (section 10.2).
         let records = self.frame_records().await?;
-        self.records = Rc::new(
-            records
-                .iter()
-                .map(|(_, b)| (sha256(b), Arc::clone(b)))
-                .collect(),
-        );
+        let by_hash: crate::protocol::FrameRecords = records
+            .iter()
+            .map(|(_, b)| (sha256(b), Arc::clone(b)))
+            .collect();
+        self.records = Rc::new(by_hash.clone());
+        // With the origin known, every key is decided from the build
+        // (`client-compute.md` section 2.4), as natively: the corrections
+        // at startup (the kept copy, else read once now; a failure is
+        // logged and read again in the background), then the epoch
+        // indexes by hash. A hub whose clock reports no origin keeps the
+        // directions loop.
+        if let Some(origin) = self.hub.origin_utc_ms() {
+            if self.hub.corrections().1 == 0 {
+                if let Err(e) = self.hub.refresh_corrections().await {
+                    web_sys::console::warn_1(&format!("gx-renderer: {e:#}").into());
+                }
+            }
+            let epochs = epoch_indexes(&self.hub, self.cache.as_deref(), &self.build).await?;
+            let mut plan = Plan::new((*self.build).clone(), origin);
+            plan.records = by_hash;
+            plan.epochs = epochs;
+            self.coordinator.set_plan(plan);
+            self.corrections_seen = u64::MAX;
+            self.refresh_plan();
+        }
         self.request_registry();
         let start = now_seconds();
         loop {
@@ -824,10 +1023,7 @@ impl WebFetcher {
                         tracing::error!("refusing the build: {e}");
                         return Err(anyhow!("refusing the build: {e}"));
                     }
-                    return crate::protocol::frame_system_from_registries(
-                        &sections,
-                        self.hub.build(),
-                    );
+                    return crate::protocol::frame_system_from_registries(&sections, &self.build);
                 }
             }
             if now_seconds() - start > REGISTRY_DEADLINE_SECONDS {
@@ -931,4 +1127,91 @@ async fn stream_section(
         Ok(None) => StreamResult::NotFound,
         Err(e) => StreamResult::Failed(format!("{e:#}")),
     }
+}
+
+/// The browser's [`ReadStore`]: the Cache API and storage through `fetch`.
+struct WebStore<'a> {
+    hub: &'a WebHub,
+    cache: Option<&'a WebCache>,
+}
+
+impl ReadStore for WebStore<'_> {
+    async fn cache_get(&self, address: &str) -> Option<Vec<u8>> {
+        self.cache?.get(BlobKind::Section, address).await
+    }
+
+    async fn cache_put(&self, address: &str, bytes: &[u8]) {
+        if let Some(c) = self.cache {
+            if let Err(e) = c.put(BlobKind::Section, address, bytes).await {
+                web_sys::console::warn_1(
+                    &format!("gx-renderer: caching section {address}: {e}").into(),
+                );
+            }
+        }
+    }
+
+    async fn cache_remove(&self, address: &str) {
+        if let Some(c) = self.cache {
+            c.remove(BlobKind::Section, address).await;
+        }
+    }
+
+    async fn fetch(&self, url: &str) -> Result<Option<Vec<u8>>, String> {
+        self.hub
+            .get_storage(url, "section")
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// A section decided from the build ([`Action::Read`]) under the address's
+/// flight in the shared resolver: memory first (bytes another job
+/// resolved, unless a correction says they are stale), then
+/// [`read_order::read_section`] (the Cache API, then storage, validated
+/// before it is drawn or cached). One read here is remembered for input
+/// work.
+async fn shared_read(
+    resolver: &InputResolver,
+    store: &WebStore<'_>,
+    key: ChunkKey,
+    address: [u8; 32],
+    correction: Option<&(String, [u8; 32])>,
+) -> StreamResult {
+    let _flight = resolver.flights().acquire(&address, 0.0, &|_| {}).await;
+    if let Some(bytes) = resolver.remembered(&address) {
+        let current = correction.is_none_or(|(_, h)| sha256(&bytes) == *h);
+        if current {
+            if let Ok(a) = read_order::validate(key, bytes.to_vec()) {
+                return StreamResult::Bytes(a, Origin::Cache);
+            }
+        }
+    }
+    let storage = store.hub.storage();
+    let result = read_order::read_section(store, &storage, key, address, correction).await;
+    if let StreamResult::Bytes(a, _) = &result {
+        resolver.remember(&address, a.bytes.clone());
+    }
+    result
+}
+
+/// The epoch index of every epoch layer of `build` (`client-compute.md`
+/// section 5.4), by hash: the Cache API or `{sourceStorageUrl}epochs/{hash}`,
+/// checked against the hash and cached ([`super::worker::get_blob`]), then
+/// decoded by the core library.
+async fn epoch_indexes(
+    hub: &WebHub,
+    cache: Option<&WebCache>,
+    build: &crate::protocol::BuildDescription,
+) -> Result<BTreeMap<[u8; 32], gx_core::epochs::EpochIndex>> {
+    let mut out = BTreeMap::new();
+    for hash in Plan::epoch_hashes(build)? {
+        let name = to_hex(&hash);
+        let bytes = super::worker::get_blob(hub, cache, BlobKind::Epochs, &hash)
+            .await
+            .map_err(|e| anyhow!("epoch index {name}: {}", e.message))?;
+        let index =
+            gx_core::epochs::decode(&bytes).map_err(|e| anyhow!("epoch index {name}: {e}"))?;
+        out.insert(hash, index);
+    }
+    Ok(out)
 }

@@ -162,6 +162,15 @@ pub struct Stats {
     pub computing: u64,
     /// Uploads waiting to be offered to the hub.
     pub uploading: u64,
+    /// Sections read from storage through the CDN so far
+    /// (`client-compute.md` section 2.4), corrected objects included.
+    pub from_storage: u64,
+    /// Layers of keys whose section the corrections decided so far
+    /// (`client-compute.md` section 2.7).
+    pub corrections_applied: u64,
+    /// Reads from storage that failed with anything but `404` so far; each
+    /// started the compute at once.
+    pub reads_failed: u64,
 }
 
 /// The free camera's input from the application (`setFlightInput`,

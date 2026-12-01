@@ -258,7 +258,7 @@ pub fn projected_to_js(p: Option<Projected>, scale: f64) -> JsValue {
 }
 
 /// The stats as `{ fps, tilesDrawn, triangles, cellsDrawn, streaming,
-/// computing, uploading }`.
+/// computing, uploading, fromStorage, correctionsApplied, readsFailed }`.
 pub fn stats_to_js(s: &Stats) -> JsValue {
     let o = Object::new();
     set(&o, "fps", s.fps);
@@ -268,6 +268,9 @@ pub fn stats_to_js(s: &Stats) -> JsValue {
     set(&o, "streaming", s.streaming as f64);
     set(&o, "computing", s.computing as f64);
     set(&o, "uploading", s.uploading as f64);
+    set(&o, "fromStorage", s.from_storage as f64);
+    set(&o, "correctionsApplied", s.corrections_applied as f64);
+    set(&o, "readsFailed", s.reads_failed as f64);
     o.into()
 }
 
