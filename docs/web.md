@@ -206,12 +206,14 @@ open both type digits instead.
 
 ## What the hub must allow
 
-- **CORS.** The page sends `GET`, `POST` (directions), and `PUT`
-  (uploads) requests with the `X-API-Key`, `X-Layer`, `X-Key`,
-  `X-Span-Index`, and `X-Content-Sha256` headers from its own origin, so
-  the hub must answer the preflight and allow that origin, those methods,
-  and those headers. A page cannot send `Expect: 100-continue`, so a
-  browser upload always carries its body.
+- **CORS.** The page sends `GET` and `POST` (directions, upload links,
+  check reports) requests to the hub with the `X-API-Key`, `X-Layer`,
+  `X-Key`, `X-Span-Index`, and `X-Inputs-Sha256` headers from its own
+  origin, so the hub must answer the preflight and allow that origin,
+  those methods, and those headers. Uploads are `PUT`s straight to
+  storage with the link's headers (`x-amz-checksum-sha256`), so the space
+  bucket's CORS rule must allow `PUT` and that header from the page's
+  origin.
 - **Storage.** Reads from `storageUrl` and `sourceStorageUrl` are
   cross-origin `GET` requests with no custom header: storage (or the CDN
   in front of it) must allow the page's origin by CORS.

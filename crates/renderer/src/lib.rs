@@ -62,6 +62,8 @@
 //! subtracted with [`gx_core::frames::FrameSystem::relative`].
 
 #![warn(missing_docs)]
+// The headless stats object (`app.rs`) is one `serde_json::json!` call.
+#![recursion_limit = "256"]
 
 /// Runs `$e`, timed into `crate::memory::$timer` with the `memory-report`
 /// feature; without it, just `$e`.

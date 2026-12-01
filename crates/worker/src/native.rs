@@ -82,12 +82,12 @@ pub trait Blobs: Send + Sync {
     fn fetch(&self, kind: BlobKind, hash: &[u8; 32]) -> Result<Vec<u8>, WorkerError>;
 }
 
-/// Takes a computed `missing` section into the upload lane
+/// Takes a computed section of a shared layer into the upload queue
 /// (`client-compute.md` sections 2.5 and 2.8, [`crate::upload`]). Must
-/// not block: queue the offer and return. The section has already been
-/// handed to the renderer.
+/// not wait on the network: queue the section and return. The section has
+/// already been handed to the renderer.
 pub trait Uploader: Send + Sync {
-    /// Offers `section` for `job`, once.
+    /// Queues `section` for `job`.
     fn offer(&self, job: &ComputeJob, section: Arc<[u8]>);
 }
 
@@ -698,7 +698,7 @@ impl WorkerPool {
     }
 
     /// [`WorkerPool::new`], counting into `stats`, which an upload lane
-    /// ([`crate::UploadLane`]) may share.
+    /// ([`crate::UploadQueue`]) may share.
     pub fn with_stats(
         threads: usize,
         config: HostConfig,

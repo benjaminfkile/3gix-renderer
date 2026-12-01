@@ -75,6 +75,96 @@ pub fn upload_headers(job: &ComputeJob, bytes: &[u8]) -> Vec<(&'static str, Stri
     h
 }
 
+/// One section of a `POST .../upload-links` body (`client-compute.md`
+/// section 2.5).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRequest {
+    /// The section's address, lowercase hex.
+    pub address: String,
+    /// The layer id.
+    pub layer: String,
+    /// The chunk key.
+    pub key: String,
+    /// The span index.
+    pub span_index: u64,
+    /// SHA-256 of the section bytes, lowercase hex.
+    pub sha256: String,
+    /// The inputs hash, only for a layer with inputs (section 10.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_sha256: Option<String>,
+}
+
+impl LinkRequest {
+    /// The request for a queued section.
+    pub fn of(meta: &gx_worker::EntryMeta) -> LinkRequest {
+        LinkRequest {
+            address: to_hex(&meta.address),
+            layer: meta.layer.clone(),
+            key: meta.key.clone(),
+            span_index: meta.span_index,
+            sha256: to_hex(&meta.sha256),
+            inputs_sha256: meta.inputs_sha256.map(|h| to_hex(&h)),
+        }
+    }
+}
+
+/// `POST .../upload-links` body.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinksRequest {
+    /// At most [`gx_worker::LINK_BATCH`] sections.
+    pub sections: Vec<LinkRequest>,
+}
+
+/// `POST .../upload-links` answer: one result per section, in order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinksResponse {
+    /// The results.
+    pub results: Vec<LinkResult>,
+}
+
+/// The hub's answer for one section: `link`, `stored`, or `refused`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkResult {
+    /// The section's address, lowercase hex.
+    pub address: String,
+    /// `link`, `stored`, or `refused`.
+    pub result: String,
+    /// `stored`: the stored section's SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// `refused`: the status (`400`, `403`, `409`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// `refused`: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `link`: where to `PUT` the bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `link`: exactly the headers to send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+    /// `link`: when the link stops working, UTC milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_utc_ms: Option<i64>,
+}
+
+/// The check headers (`client-compute.md` section 2.6) of a queued
+/// section, for reporting a hash that differs from a `stored` answer.
+pub fn queued_check_headers(meta: &gx_worker::EntryMeta) -> Vec<(&'static str, String)> {
+    let mut h = vec![
+        (LAYER_HEADER, meta.layer.clone()),
+        (KEY_HEADER, meta.key.clone()),
+        (SPAN_INDEX_HEADER, meta.span_index.to_string()),
+    ];
+    if let Some(i) = &meta.inputs_sha256 {
+        h.push((INPUTS_SHA256_HEADER, to_hex(i)));
+    }
+    h
+}
+
 /// Most keys one directions request may carry (`client-compute.md`
 /// section 2.3).
 pub const MAX_DIRECTION_KEYS: usize = 512;
@@ -957,6 +1047,12 @@ impl Routes {
     /// `PUT /space/{spaceId}/build/{buildId}/section/{address}`.
     pub fn upload(&self, build_id: &str, address: &str) -> String {
         format!("{}/build/{build_id}/section/{address}", self.space())
+    }
+
+    /// `POST /space/{spaceId}/build/{buildId}/upload-links`
+    /// (`client-compute.md` section 2.5).
+    pub fn upload_links(&self, build_id: &str) -> String {
+        format!("{}/build/{build_id}/upload-links", self.space())
     }
 
     /// `POST /space/{spaceId}/build/{buildId}/section/{address}/check`

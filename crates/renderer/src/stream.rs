@@ -106,13 +106,19 @@
 //! directions carried (a cached copy that differs is discarded and fetched
 //! again) and decoded on a blocking task; `missing` and `local` jobs on the
 //! worker pool ([`gx_worker::WorkerPool`]), which hands each section over
-//! decoded at once. A computed `missing` section then enters the upload
-//! lane ([`gx_worker::UploadLane`], `client-compute.md` sections 2.5 and
-//! 2.8): bounded at 64, oldest dropped when full, and offered once with
-//! the section 2.5 headers on the runtime as soon as it arrives, never on
-//! a pool thread and never waiting for computes, with at most four in flight
-//! ([`gx_worker::MAX_UPLOADS_IN_FLIGHT`]), a failure counted and never
-//! retried. Compute jobs start highest priority first, and on every new
+//! decoded at once. A computed section of a shared layer then enters the
+//! upload queue ([`gx_worker::UploadQueue`], `client-compute.md` sections
+//! 2.5 and 2.8), kept on disk beside the cache directory
+//! ([`gx_worker::queue_dir`]) so it survives restarts, capped at 1 GB with
+//! the oldest dropped when full. One task on the runtime sends it: links
+//! from `POST .../upload-links` in batches of up to 64 entries due now,
+//! then `PUT url` with exactly the link's headers, at most four in flight
+//! ([`gx_worker::MAX_UPLOADS_IN_FLIGHT`]), never on a pool thread and never
+//! waiting for computes. Storage's `200` and the hub's `stored` and
+//! `refused` (`400`, `403`, `409`) end an entry; anything else tries it
+//! again after 2, 4, 8 seconds and so on up to 5 minutes. Entries of a
+//! build that is no longer active are dropped, and nothing is sent at a
+//! compute budget of 0. Compute jobs start highest priority first, and on every new
 //! wanted set the waiting ones are reprioritized and those whose key left
 //! it dropped before they start. A `local` section is never offered. Uploads never delay a
 //! result reaching the renderer. The frame loop hands the fetcher the
@@ -2194,11 +2200,12 @@ mod native {
     use gx_worker::job::check_blob;
     use gx_worker::{
         BlobKind, Blobs, CheckJob, CheckLane, CheckOutcome, CheckRunner, ComputeJob, Computed,
-        DiskCache, Lane, LaneSource, UploadLane, UploadOffer, UploadOutcome, Uploader, WorkerError,
-        WorkerPool, WorkerStats, MAX_UPLOADS_IN_FLIGHT,
+        DiskCache, Lane, LaneSource, UploadOutcome, UploadQueue, Uploader, WorkerError, WorkerPool,
+        WorkerStats, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, NATIVE_QUEUE_BYTES,
     };
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -2347,94 +2354,174 @@ mod native {
         }
     }
 
-    /// Puts computed `missing` sections into the upload lane and starts
-    /// sending ([`UploadSender::pump`]). Never blocks the worker.
+    /// Puts computed sections of shared layers into the upload queue and
+    /// wakes the sender. Never waits on the network.
     struct HubUploader {
-        lane: Arc<UploadLane>,
         sender: Arc<UploadSender>,
     }
 
     impl Uploader for HubUploader {
         fn offer(&self, job: &ComputeJob, section: Arc<[u8]>) {
-            self.lane.offer(UploadOffer {
-                job: job.clone(),
-                bytes: section,
-            });
-            self.sender.pump();
+            let build = self.sender.active_build.lock().expect("build").clone();
+            (self.sender.queue).push(job, &section, &build, wall_utc_ms());
+            self.sender.wake.notify_one();
         }
     }
 
-    /// Sends the upload lane (`client-compute.md` section 2.8): each offer
-    /// sent once, at most [`MAX_UPLOADS_IN_FLIGHT`] at a time, on the async
-    /// runtime. An upload is network I/O and never takes a pool thread, so
-    /// it does not wait for computes: waiting let a burst of computes
-    /// overflow the bounded lane and drop most offers, and the hub never
-    /// filled. [`UploadSender::pump`] runs when an offer arrives and when a
-    /// request ends.
+    /// The local wall clock, UTC milliseconds: the upload queue's next
+    /// try times, which outlive the process.
+    fn wall_utc_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// Sends the upload queue (`client-compute.md` sections 2.5 and 2.8)
+    /// from one task on the async runtime ([`UploadSender::run`]): links
+    /// in batches of up to [`LINK_BATCH`] entries due now, then each
+    /// section straight to storage, at most [`MAX_UPLOADS_IN_FLIGHT`] at
+    /// a time. Never takes a pool thread and never waits for computes.
     struct UploadSender {
-        handle: tokio::runtime::Handle,
         client: Arc<HubClient>,
-        lane: Arc<UploadLane>,
-        in_flight: AtomicUsize,
-        /// `false` at a compute budget of 0: offers wait in the lane and
-        /// none is sent ([`Fetcher::set_compute_budget`]).
-        sending: std::sync::atomic::AtomicBool,
-    }
-
-    /// Frees an upload slot when the request ends, however it ends
-    /// (answered, failed, or cancelled with the runtime), and sends the
-    /// next offer.
-    struct UploadSlot {
-        sender: Arc<UploadSender>,
-    }
-
-    impl Drop for UploadSlot {
-        fn drop(&mut self) {
-            self.sender.in_flight.fetch_sub(1, Ordering::SeqCst);
-            UploadSender::pump(&self.sender);
-        }
+        queue: Arc<UploadQueue>,
+        stats: Arc<WorkerStats>,
+        /// `false` at a compute budget of 0: nothing is asked or sent
+        /// ([`Fetcher::set_compute_budget`]).
+        sending: AtomicBool,
+        /// Set when the fetcher is dropped: the task ends.
+        stopped: AtomicBool,
+        /// The active build: entries of any other are dropped.
+        active_build: Mutex<String>,
+        /// Wakes the task: a new entry, a finished upload, a budget or
+        /// build change, or the end.
+        wake: tokio::sync::Notify,
+        /// Upload slots, [`MAX_UPLOADS_IN_FLIGHT`].
+        slots: Arc<tokio::sync::Semaphore>,
     }
 
     impl UploadSender {
-        /// Starts offers until [`MAX_UPLOADS_IN_FLIGHT`] are in flight or
-        /// the lane is empty.
-        fn pump(self: &Arc<Self>) {
-            loop {
+        fn active(&self) -> bool {
+            self.sending.load(Ordering::SeqCst) && !self.stopped.load(Ordering::SeqCst)
+        }
+
+        /// The sending loop: waits for work, asks for links, and starts
+        /// uploads, until the fetcher is dropped.
+        async fn run(self: Arc<Self>) {
+            while !self.stopped.load(Ordering::SeqCst) {
                 if !self.sending.load(Ordering::SeqCst) {
-                    return;
+                    self.wake.notified().await;
+                    continue;
                 }
-                let reserved = self
-                    .in_flight
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                        (n < MAX_UPLOADS_IN_FLIGHT).then_some(n + 1)
-                    })
-                    .is_ok();
-                if !reserved {
-                    return;
+                let build = self.active_build.lock().expect("build").clone();
+                self.queue.drop_other_builds(&build);
+                let now = wall_utc_ms();
+                let batch = self.queue.take_due(now, LINK_BATCH);
+                if batch.is_empty() {
+                    let wait =
+                        (self.queue.next_due()).map_or(60_000, |t| (t - now).clamp(10, 60_000));
+                    tokio::select! {
+                        _ = self.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(wait as u64)) => {}
+                    }
+                    continue;
                 }
-                let Some((offer, ticket)) = self.lane.take() else {
-                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                    return;
-                };
-                let slot = UploadSlot {
-                    sender: Arc::clone(self),
-                };
-                let client = self.client.clone();
-                self.handle.spawn(async move {
-                    let _slot = slot;
-                    let key = offer.job.key();
-                    let outcome = match client.upload(&offer.job, offer.bytes.to_vec()).await {
-                        Ok(status) => {
-                            tracing::debug!(key = %key, status, "section offered");
-                            UploadOutcome::from_status(status)
+                self.send_batch(&build, batch).await;
+            }
+        }
+
+        /// Asks for links for `batch` and starts each upload as a slot
+        /// frees.
+        async fn send_batch(self: &Arc<Self>, build: &str, batch: Vec<gx_worker::EntryMeta>) {
+            self.stats.link_requested();
+            let results = match self.client.upload_links(build, &batch).await {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    tracing::debug!("upload links: over the limit (429); waiting");
+                    return self.retry_all(&batch);
+                }
+                Err(e) => {
+                    tracing::debug!("upload links failed, tried again later: {e:#}");
+                    return self.retry_all(&batch);
+                }
+            };
+            for (meta, r) in batch.into_iter().zip(results) {
+                match (r.result.as_str(), r.url, r.headers) {
+                    ("stored", ..) => {
+                        if r.sha256.as_deref() != Some(to_hex(&meta.sha256).as_str()) {
+                            // A check of its own bytes (section 2.5).
+                            let (client, build) = (self.client.clone(), build.to_string());
+                            let report = meta.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = client.report_queued(&build, &report).await {
+                                    tracing::debug!("reporting a different hash failed: {e:#}");
+                                }
+                            });
                         }
-                        Err(e) => {
-                            tracing::debug!(key = %key, "upload failed, not retried: {e:#}");
-                            UploadOutcome::Failed
+                        self.queue.finish(meta.seq, UploadOutcome::AlreadyStored, 0);
+                    }
+                    ("refused", ..) => {
+                        let outcome = match r.status {
+                            Some(s @ (400 | 403 | 409)) => {
+                                tracing::debug!(
+                                    key = meta.key,
+                                    status = s,
+                                    reason = r.reason.as_deref().unwrap_or(""),
+                                    "upload refused"
+                                );
+                                UploadOutcome::Refused(s)
+                            }
+                            _ => UploadOutcome::Retry,
+                        };
+                        self.queue.finish(meta.seq, outcome, wall_utc_ms());
+                    }
+                    ("link", Some(url), Some(headers)) => {
+                        let Ok(slot) = Arc::clone(&self.slots).acquire_owned().await else {
+                            return;
+                        };
+                        if !self.active() {
+                            self.queue.release(meta.seq);
+                            continue;
                         }
-                    };
-                    ticket.finish(outcome);
-                });
+                        let Some(bytes) = self.queue.bytes(meta.seq) else {
+                            continue;
+                        };
+                        let sender = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            let outcome = match sender.client.put_link(&url, &headers, bytes).await
+                            {
+                                Ok(200..=299) => UploadOutcome::Sent,
+                                Ok(status) => {
+                                    tracing::debug!(
+                                        key = meta.key,
+                                        status,
+                                        "storage refused an upload; tried again later"
+                                    );
+                                    UploadOutcome::Retry
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        key = meta.key,
+                                        "upload failed; tried again later: {e:#}"
+                                    );
+                                    UploadOutcome::Retry
+                                }
+                            };
+                            sender.queue.finish(meta.seq, outcome, wall_utc_ms());
+                            sender.wake.notify_one();
+                        });
+                    }
+                    _ => self
+                        .queue
+                        .finish(meta.seq, UploadOutcome::Retry, wall_utc_ms()),
+                }
+            }
+        }
+
+        fn retry_all(&self, batch: &[gx_worker::EntryMeta]) {
+            let now = wall_utc_ms();
+            for m in batch {
+                self.queue.finish(m.seq, UploadOutcome::Retry, now);
             }
         }
     }
@@ -2563,6 +2650,15 @@ mod native {
         build: Arc<crate::protocol::BuildDescription>,
     }
 
+    impl Drop for Fetcher {
+        /// Ends the upload task; whatever waits stays in the queue on disk
+        /// for the next start.
+        fn drop(&mut self) {
+            self.uploads.stopped.store(true, Ordering::SeqCst);
+            self.uploads.wake.notify_one();
+        }
+    }
+
     impl Fetcher {
         /// Starts a fetcher on `handle`: the worker pool, the upload lane
         /// and its task, and the task that keeps the hub's clock measured
@@ -2573,15 +2669,27 @@ mod native {
             options: FetcherOptions,
         ) -> Result<Fetcher> {
             let stats = WorkerStats::new();
-            let lane = Arc::new(UploadLane::new(Arc::clone(&stats)));
             let checks = Arc::new(CheckLane::new(Arc::clone(&stats)));
+            let queue = match &options.cache {
+                Some(cache) => {
+                    let dir = gx_worker::queue_dir(cache.root(), &client.routes().space_id);
+                    let store = gx_worker::DiskQueueStore::open(&dir)
+                        .map_err(|e| anyhow!("opening the upload queue: {e}"))?;
+                    UploadQueue::open(Box::new(store), NATIVE_QUEUE_BYTES, Arc::clone(&stats))
+                }
+                None => UploadQueue::in_memory(NATIVE_QUEUE_BYTES, Arc::clone(&stats)),
+            };
             let uploads = Arc::new(UploadSender {
-                handle: handle.clone(),
                 client: client.clone(),
-                lane: Arc::clone(&lane),
-                in_flight: AtomicUsize::new(0),
-                sending: std::sync::atomic::AtomicBool::new(true),
+                queue: Arc::new(queue),
+                stats: Arc::clone(&stats),
+                sending: AtomicBool::new(true),
+                stopped: AtomicBool::new(false),
+                active_build: Mutex::new(client.build_id().to_string()),
+                wake: tokio::sync::Notify::new(),
+                slots: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS_IN_FLIGHT)),
             });
+            handle.spawn(Arc::clone(&uploads).run());
             let pool = WorkerPool::with_stats(
                 options.worker_threads,
                 options.host,
@@ -2591,7 +2699,6 @@ mod native {
                 }),
                 options.cache.clone(),
                 Arc::new(HubUploader {
-                    lane: Arc::clone(&lane),
                     sender: Arc::clone(&uploads),
                 }),
                 stats,
@@ -2730,6 +2837,8 @@ mod native {
                 }
             };
             tracing::info!(build = %build.build_id, "switching builds");
+            *self.uploads.active_build.lock().expect("build") = build.build_id.clone();
+            self.uploads.wake.notify_one();
             self.build = Arc::new(build.clone());
             self.coordinator.set_overlay_layers(build.overlay_layers());
             if let Some(plan) = self.coordinator.plan_mut() {
@@ -2809,13 +2918,25 @@ mod native {
             let workers = self.pool.set_budget(workers);
             self.coordinator.set_compute(workers > 0);
             self.uploads.sending.store(workers > 0, Ordering::SeqCst);
+            self.uploads.wake.notify_one();
             if workers == 0 {
                 self.pool.reprioritize(|_| None);
-            } else {
-                self.uploads.pump();
             }
             self.pump();
             workers
+        }
+
+        /// The upload queue (`client-compute.md` section 2.5).
+        pub fn upload_queue(&self) -> &Arc<UploadQueue> {
+            &self.uploads.queue
+        }
+
+        /// Queues a computed section of `job` for upload under the active
+        /// build and wakes the sender, as the worker does after a compute.
+        pub fn offer_upload(&self, job: &ComputeJob, section: &[u8]) {
+            let build = self.uploads.active_build.lock().expect("build").clone();
+            (self.uploads.queue).push(job, section, &build, wall_utc_ms());
+            self.uploads.wake.notify_one();
         }
 
         /// The module workers this client may run now

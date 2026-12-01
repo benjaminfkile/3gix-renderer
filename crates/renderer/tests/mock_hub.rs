@@ -154,7 +154,7 @@ fn connect(rt: &tokio::runtime::Runtime, hub: &MockHub, cache: Option<&PathBuf>)
 fn stream_home(c: &mut Client) -> World {
     let world = settle_home(c);
     let start = Instant::now();
-    while c.fetcher.stats().worker.uploads_pending > 0 {
+    while c.fetcher.stats().worker.uploads_queued > 0 {
         assert!(start.elapsed() < Duration::from_secs(30), "uploads hang");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -235,8 +235,12 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     assert_eq!(after_a.uploads_refused, 0);
     assert_eq!(sa.worker.sections_computed, misses);
     assert_eq!(sa.worker.uploads_offered, misses);
-    assert_eq!(sa.worker.uploads_stored, misses);
-    assert_eq!(sa.worker.uploads_failed + sa.worker.uploads_dropped, 0);
+    assert_eq!(sa.worker.uploads_sent, misses);
+    assert_eq!(
+        sa.worker.uploads_retried + sa.worker.uploads_dropped_full,
+        0
+    );
+    assert!(sa.worker.link_requests >= 1, "{sa:?}");
     assert_eq!(
         sa.worker.modules_loaded, 2,
         "the registry module and the example module"
@@ -330,7 +334,7 @@ fn missing_is_computed_and_offered_with_the_section_headers() {
     assert_eq!(n.uploads_stored, n.section_misses, "{n:?}");
     assert_eq!(s.uploads_offered, n.section_misses);
     assert_eq!(
-        (s.uploads_stored, s.uploads_failed, s.uploads_pending),
+        (s.uploads_sent, s.uploads_retried, s.uploads_queued),
         (n.uploads_stored, 0, 0)
     );
 }
@@ -581,7 +585,7 @@ fn an_epoch_layer_reads_the_manifest_of_its_span() {
 }
 
 #[test]
-fn a_revoked_key_counts_failures_and_never_retries() {
+fn a_revoked_key_is_refused_and_never_retried() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let hub = rt.block_on(MockHub::start(space())).unwrap();
     hub.revoke();
@@ -591,8 +595,9 @@ fn a_revoked_key_counts_failures_and_never_retries() {
     let n = hub.counts();
     let s = a.fetcher.stats().worker;
     assert_eq!(s.uploads_offered, n.section_misses);
-    assert_eq!(s.uploads_failed, s.uploads_offered, "{s:?}");
+    assert_eq!(s.uploads_refused, s.uploads_offered, "{s:?}");
     assert_eq!(n.uploads_refused, s.uploads_offered, "one try each");
+    assert_eq!((s.uploads_queued, s.uploads_sent), (0, 0), "{s:?}");
     assert!(hub.sections().is_empty());
 }
 
@@ -632,11 +637,11 @@ fn a_hub_that_never_answers_uploads_holds_no_compute_thread() {
     assert_eq!(n.uploads_stored + n.uploads_refused, 0, "{n:?}");
     let s = a.fetcher.stats().worker;
     assert_eq!(
-        s.uploads_pending,
-        s.uploads_offered - s.uploads_dropped,
+        s.uploads_queued,
+        s.uploads_offered - s.uploads_dropped_full,
         "{s:?}"
     );
-    assert_eq!(s.uploads_stored + s.uploads_failed, 0, "{s:?}");
+    assert_eq!(s.uploads_sent + s.uploads_retried, 0, "{s:?}");
 }
 
 #[test]
@@ -663,7 +668,11 @@ fn two_clients_at_once_both_compute_and_the_hub_keeps_the_first() {
     assert_eq!(offered, n.section_misses);
     assert_eq!(n.uploads_stored, hub.sections().len() as u64);
     // Deterministic modules: a second copy always matches the first.
-    assert_eq!(n.uploads_stored + n.uploads_matched, offered, "{n:?}");
+    assert_eq!(
+        n.uploads_stored + n.uploads_matched + n.links_stored,
+        offered,
+        "{n:?}"
+    );
     assert_eq!((n.uploads_disputed, n.uploads_refused), (0, 0));
 }
 
