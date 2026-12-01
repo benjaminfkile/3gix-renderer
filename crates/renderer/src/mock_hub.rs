@@ -33,7 +33,24 @@
 //!   origin ignores it), `/module/{hash}`, `/source/{hash}`,
 //!   `/source-manifest/{hash}`: `200` immutable, or `404`.
 //!
-//! There is no readiness socket. Every request must carry the configured
+//! - `GET /space/{s}/client-config` (section 2.3): `storageUrl` is
+//!   `{url}/storage/` and `sourceStorageUrl` `{url}/source-storage/`, both
+//!   served by the mock as storage through a CDN would serve them (sections
+//!   7 and 8): `GET /storage/sections/{address}` (and a later version
+//!   `sections/{address}.{sha256}`), `/storage/modules/{hash}`,
+//!   `/storage/frame-records/{hash}`, `/storage/corrections.json`
+//!   ([`MockHub::set_corrections`]), `/source-storage/sources/{hash}`,
+//!   `/source-storage/manifests/{hash}`, and `/source-storage/epochs/{hash}`
+//!   ([`MockHubOptions::epochs`]): `200` immutable, or `404`. Storage takes
+//!   no API key, and its reads are not hub requests.
+//! - `GET /space/{s}/clock` sets the origin on the first request for a
+//!   space without one (section 2.3).
+//!
+//! Every hub request is counted by route ([`MockHub::hub_requests`]).
+//! [`MockHub::set_hub_down`] answers every hub route `503` while storage
+//! keeps serving, and [`MockHub::publish_build`] makes another build active.
+//!
+//! There is no readiness socket. Every hub request must carry the configured
 //! key in `X-API-Key`, or the mock answers `401`. It speaks just enough
 //! HTTP/1.1 for one request per connection. Its state outlives client
 //! sessions, so a second client sees what the first uploaded.
@@ -51,7 +68,12 @@
 //! of any shape with every section already on the hub, as the budget
 //! measures them (`rendering.md` section 5). Such a layer may store its
 //! surface tiles the same way ([`MockLayer::stored_surfaces`],
-//! [`SurfaceMaker`]).
+//! [`SurfaceMaker`]). A client that decides addresses from the build never
+//! names a key to storage, so such a client tells the mock which key it
+//! reads at an address through [`MockHub::read_hint`] (set with
+//! [`crate::hub::HubClient::set_read_hint`]); storage then makes and serves
+//! the section, or for a surface key of a layer without stored surfaces an
+//! empty tile.
 
 use crate::protocol::{
     Attachment, BuildDescription, InputSlot, LayerConfig, RawDirection, API_KEY_HEADER,
@@ -199,6 +221,16 @@ pub struct MockHubOptions {
     /// Frame records the build lists (`client-compute.md` section 10.2):
     /// `(layer id, frame id, bytes)`, served by their SHA-256.
     pub frame_records: Vec<(String, u64, Vec<u8>)>,
+    /// Epoch indexes by layer id (`client-compute.md` section 5.4): such a
+    /// layer names the index in `sourceEpochs` in place of its manifest.
+    /// Served by their SHA-256 under `epochs/`.
+    pub epochs: BTreeMap<String, Vec<u8>>,
+    /// More source manifests to serve, such as the ones epoch indexes list.
+    pub manifests: Vec<Vec<u8>>,
+    /// The clock never reports the origin (directions still set it and
+    /// carry it): a client then cannot decide addresses from the build and
+    /// keeps asking for directions (`crate::stream::Fetcher::load_registry`).
+    pub legacy_origin: bool,
 }
 
 impl MockHubOptions {
@@ -212,6 +244,9 @@ impl MockHubOptions {
             sources,
             origin_utc_ms: None,
             frame_records: Vec::new(),
+            epochs: BTreeMap::new(),
+            manifests: Vec::new(),
+            legacy_origin: false,
         }
     }
 }
@@ -241,8 +276,11 @@ pub struct MockCounts {
     pub uploads_held: u64,
     /// The most uploads held at once.
     pub most_uploads_held: u64,
-    /// `GET /section/...` answered `200`.
+    /// Section reads answered `200`: `GET storage/sections/...` and the
+    /// old `GET /section/...`.
     pub section_reads: u64,
+    /// `GET storage/sections/...` answered `404`.
+    pub section_misses: u64,
     /// `GET /module/...` answered `200`.
     pub module_reads: u64,
     /// `GET /source/...` answered `200`.
@@ -278,6 +316,7 @@ struct Counters {
     uploads_held: AtomicU64,
     most_uploads_held: AtomicU64,
     section_reads: AtomicU64,
+    section_misses: AtomicU64,
     module_reads: AtomicU64,
     source_reads: AtomicU64,
     manifest_reads: AtomicU64,
@@ -323,8 +362,28 @@ struct Space {
     refusing_inputs: bool,
 }
 
+/// Tells the mock which key a client reads at an address
+/// ([`MockHub::read_hint`]).
+pub type ReadHint = Arc<dyn Fn(&ChunkKey, &[u8; 32]) + Send + Sync>;
+
 struct State {
     options: MockHubOptions,
+    /// The base URL, `http://` plus the bound address.
+    base_url: String,
+    epochs: BTreeMap<String, Vec<u8>>,
+    /// Keys clients said they read, by address.
+    hints: Mutex<BTreeMap<String, ChunkKey>>,
+    /// Objects stored by path under `storage/` besides sections.
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Requests to the hub's routes, by route.
+    hub_requests: Mutex<BTreeMap<String, u64>>,
+    /// Storage reads answered `200`, and `404`.
+    storage_found: AtomicU64,
+    storage_missing: AtomicU64,
+    /// Hub routes answer `503`.
+    hub_down: std::sync::atomic::AtomicBool,
+    /// Builds published after the first, by id, and the active build id.
+    builds: Mutex<(BTreeMap<String, BuildDescription>, String)>,
     /// Layers ordered by id, as the hub lists them.
     layers: Vec<MockLayer>,
     modules: BTreeMap<String, Vec<u8>>,
@@ -378,8 +437,23 @@ impl MockHub {
                 .collect(),
             manifests: layers
                 .iter()
-                .filter_map(|l| l.manifest.as_ref().map(|m| (hex(m), m.clone())))
+                .filter_map(|l| l.manifest.as_ref())
+                .chain(options.manifests.iter())
+                .map(|m| (hex(m), m.clone()))
                 .collect(),
+            base_url: format!("http://{addr}"),
+            epochs: options
+                .epochs
+                .values()
+                .map(|e| (hex(e), e.clone()))
+                .collect(),
+            hints: Mutex::new(BTreeMap::new()),
+            objects: Mutex::new(BTreeMap::new()),
+            hub_requests: Mutex::new(BTreeMap::new()),
+            storage_found: AtomicU64::new(0),
+            storage_missing: AtomicU64::new(0),
+            hub_down: std::sync::atomic::AtomicBool::new(false),
+            builds: Mutex::new((BTreeMap::new(), options.build_id.clone())),
             sources: options
                 .sources
                 .iter()
@@ -488,6 +562,106 @@ impl MockHub {
         build_description(&self.state)
     }
 
+    /// The hint a client gives before reading a section from storage
+    /// (module docs): the key it reads at an address.
+    pub fn read_hint(&self) -> ReadHint {
+        let state = Arc::clone(&self.state);
+        Arc::new(move |key, address| {
+            state
+                .hints
+                .lock()
+                .expect("hints")
+                .insert(to_hex(address), *key);
+        })
+    }
+
+    /// Names every cell and surface tile of `frames` down to `depth` to
+    /// storage ahead, as [`MockHub::read_hint`] would one by one: for a
+    /// client the test cannot reach to set the hint on (one made by
+    /// `crate::api::create`). For small depths only: the count grows by
+    /// eight per depth.
+    pub fn index_keys(&self, frames: &[u64], depth: u8) {
+        let hint = self.read_hint();
+        let origin = self.origin_utc_ms().unwrap_or(0);
+        let build = build_description(&self.state);
+        let mut keys = Vec::new();
+        for &f in frames {
+            for d in 0..=depth {
+                let n = 1u32 << d;
+                for x in 0..n {
+                    for y in 0..n {
+                        for face in 0..6 {
+                            if let Ok(k) = gx_core::key::SurfaceKey::new(f, face, d, x, y) {
+                                keys.push(ChunkKey::Surface(k));
+                            }
+                        }
+                        for z in 0..n {
+                            if let Ok(k) = gx_core::key::CellKey::new(f, d, x, y, z) {
+                                keys.push(ChunkKey::Cell(k));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for l in self.state.layers.iter().filter(|l| l.stored.is_some()) {
+            for k in &keys {
+                let (.., a) = address_of(&build, l, k, origin, 0);
+                hint(k, &a);
+            }
+        }
+    }
+
+    /// Requests to the hub's routes so far, by route: `client-config`,
+    /// `clock`, `build/active`, `build`, `directions`, `upload`, `check`,
+    /// and `blob` (the old `GET` routes).
+    pub fn hub_requests(&self) -> BTreeMap<String, u64> {
+        self.state.hub_requests.lock().expect("requests").clone()
+    }
+
+    /// Every hub request so far.
+    pub fn hub_request_total(&self) -> u64 {
+        self.hub_requests().values().sum()
+    }
+
+    /// Storage reads answered `200` and `404` so far.
+    pub fn storage_reads(&self) -> (u64, u64) {
+        (
+            self.state.storage_found.load(Ordering::SeqCst),
+            self.state.storage_missing.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Answers every hub route `503` while `down`; storage keeps serving.
+    pub fn set_hub_down(&self, down: bool) {
+        self.state.hub_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Serves `bytes` at `storage/{path}`, such as a correction's later
+    /// version `sections/{address}.{sha256}`.
+    pub fn put_object(&self, path: &str, bytes: Vec<u8>) {
+        self.state
+            .objects
+            .lock()
+            .expect("objects")
+            .insert(path.to_string(), bytes);
+    }
+
+    /// Serves `json` as `storage/corrections.json` (`client-compute.md`
+    /// section 2.7).
+    pub fn set_corrections(&self, json: &str) {
+        self.put_object("corrections.json", json.as_bytes().to_vec());
+    }
+
+    /// Makes `build` the active build: `GET build/active` names it and
+    /// `GET build/{id}` serves it. Its layers must use modules the mock
+    /// serves.
+    pub fn publish_build(&self, build: BuildDescription) {
+        let mut b = self.state.builds.lock().expect("builds");
+        b.1 = build.build_id.clone();
+        b.0.insert(build.build_id.clone(), build);
+    }
+
     /// What the mock has served so far.
     pub fn counts(&self) -> MockCounts {
         let c = &self.state.counters;
@@ -508,6 +682,7 @@ impl MockHub {
             uploads_held: l(&c.uploads_held),
             most_uploads_held: l(&c.most_uploads_held),
             section_reads: l(&c.section_reads),
+            section_misses: l(&c.section_misses),
             module_reads: l(&c.module_reads),
             source_reads: l(&c.source_reads),
             manifest_reads: l(&c.manifest_reads),
@@ -535,9 +710,19 @@ fn build_description(state: &State) -> BuildDescription {
             .or_default()
             .insert(frame.to_string(), to_hex(&sha256(bytes)));
     }
+    let layers = (state.layers.iter())
+        .map(|l| {
+            let mut c = l.config();
+            if let Some(e) = state.options.epochs.get(&l.id) {
+                c.source_manifest = None;
+                c.source_epochs = Some(to_hex(&sha256(e)));
+            }
+            c
+        })
+        .collect();
     BuildDescription {
         build_id: state.options.build_id.clone(),
-        layers: state.layers.iter().map(MockLayer::config).collect(),
+        layers,
         frame_records,
     }
 }
@@ -650,14 +835,74 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
         .unwrap_or(0);
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await?;
+    let path = head.path.split('?').next().unwrap_or("").to_string();
+    if head.method == "GET" {
+        if let Some(found) = storage(&state, &path) {
+            return match found {
+                Some(bytes) => {
+                    state.storage_found.fetch_add(1, Ordering::SeqCst);
+                    let cache = if path.ends_with("corrections.json") {
+                        ("Cache-Control", "max-age=60")
+                    } else {
+                        IMMUTABLE
+                    };
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "application/octet-stream"), cache],
+                        &bytes,
+                    )
+                    .await
+                }
+                None => {
+                    state.storage_missing.fetch_add(1, Ordering::SeqCst);
+                    respond(
+                        &mut stream,
+                        "404 Not Found",
+                        &[("Cache-Control", "max-age=5")],
+                        b"",
+                    )
+                    .await
+                }
+            };
+        }
+    }
+    let route = hub_route(&head.method, &path, &format!("/space/{}", o.space_id));
+    *state
+        .hub_requests
+        .lock()
+        .expect("requests")
+        .entry(route.into())
+        .or_default() += 1;
+    if state.hub_down.load(Ordering::SeqCst) {
+        return respond(&mut stream, "503 Service Unavailable", &[NO_STORE], b"").await;
+    }
     if !authorized {
         return respond(&mut stream, "401 Unauthorized", &[NO_STORE], b"").await;
     }
     let space = format!("/space/{}", o.space_id);
-    let path = head.path.split('?').next().unwrap_or("");
+    let path = path.as_str();
     match head.method.as_str() {
+        "GET" if path == format!("{space}/client-config") => {
+            json(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "storageUrl": format!("{}/storage/", state.base_url),
+                    "sourceStorageUrl": format!("{}/source-storage/", state.base_url),
+                }),
+            )
+            .await
+        }
         "GET" if path == format!("{space}/clock") => {
-            let origin = state.space.lock().expect("space").origin;
+            let origin = {
+                let mut space = state.space.lock().expect("space");
+                if o.legacy_origin {
+                    None
+                } else {
+                    Some(*space.origin.get_or_insert_with(now_utc_ms))
+                }
+            };
             json(
                 &mut stream,
                 "200 OK",
@@ -666,12 +911,23 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
             .await
         }
         "GET" if path == format!("{space}/build/active") => {
+            let active = state.builds.lock().expect("builds").1.clone();
             json(
                 &mut stream,
                 "200 OK",
-                &serde_json::json!({"buildId": o.build_id}),
+                &serde_json::json!({"buildId": active}),
             )
             .await
+        }
+        "GET"
+            if path
+                .strip_prefix(&format!("{space}/build/"))
+                .is_some_and(|id| state.builds.lock().expect("builds").0.contains_key(id)) =>
+        {
+            let id = &path[space.len() + "/build/".len()..];
+            let desc = serde_json::to_vec(&state.builds.lock().expect("builds").0[id])
+                .expect("serializes");
+            respond(&mut stream, "200 OK", &[JSON, IMMUTABLE], &desc).await
         }
         "GET" if path == build => {
             let desc = serde_json::to_vec(&build_description(&state)).expect("serializes");
@@ -715,6 +971,109 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
         }
         _ => respond(&mut stream, "404 Not Found", &[NO_STORE], b"").await,
     }
+}
+
+/// The route a hub request counts under ([`MockHub::hub_requests`]).
+fn hub_route(method: &str, path: &str, space: &str) -> &'static str {
+    let Some(rest) = path.strip_prefix(space) else {
+        return "blob";
+    };
+    match (method, rest) {
+        ("GET", "/client-config") => "client-config",
+        ("GET", "/clock") => "clock",
+        ("GET", "/build/active") => "build/active",
+        ("POST", r) if r.ends_with("/directions") => "directions",
+        ("POST", r) if r.ends_with("/check") => "check",
+        ("PUT", _) => "upload",
+        ("GET", r) if r.starts_with("/build/") => "build",
+        _ => "other",
+    }
+}
+
+/// A storage read by path (module docs): `None` when `path` is not under
+/// storage, else the object or `None` for `404`.
+fn storage(state: &State, path: &str) -> Option<Option<Vec<u8>>> {
+    let c = &state.counters;
+    if let Some(rest) = path.strip_prefix("/storage/") {
+        if let Some(bytes) = state.objects.lock().expect("objects").get(rest) {
+            return Some(Some(bytes.clone()));
+        }
+        let found = if let Some(a) = rest.strip_prefix("sections/") {
+            let found = stored_section(state, a);
+            let counter = if found.is_some() {
+                &c.section_reads
+            } else {
+                &c.section_misses
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            found
+        } else if let Some(h) = rest.strip_prefix("modules/") {
+            state.modules.get(h).cloned().inspect(|_| {
+                c.module_reads.fetch_add(1, Ordering::SeqCst);
+            })
+        } else if let Some(h) = rest.strip_prefix("frame-records/") {
+            state.frame_records.get(h).cloned().inspect(|_| {
+                c.frame_record_reads.fetch_add(1, Ordering::SeqCst);
+            })
+        } else {
+            None
+        };
+        return Some(found);
+    }
+    let rest = path.strip_prefix("/source-storage/")?;
+    let found = if let Some(h) = rest.strip_prefix("sources/") {
+        state.sources.get(h).cloned().inspect(|_| {
+            c.source_reads.fetch_add(1, Ordering::SeqCst);
+        })
+    } else if let Some(h) = rest.strip_prefix("manifests/") {
+        state.manifests.get(h).cloned().inspect(|_| {
+            c.manifest_reads.fetch_add(1, Ordering::SeqCst);
+        })
+    } else if let Some(h) = rest.strip_prefix("epochs/") {
+        state.epochs.get(h).cloned()
+    } else {
+        None
+    };
+    Some(found)
+}
+
+/// The section stored at `address`, or one a stored layer makes for the
+/// key a client named at that address ([`MockHub::read_hint`]).
+fn stored_section(state: &State, address: &str) -> Option<Vec<u8>> {
+    if let Some(s) = state.space.lock().expect("space").sections.get(address) {
+        return Some(s.bytes.clone());
+    }
+    let key = *state.hints.lock().expect("hints").get(address)?;
+    let origin = state.space.lock().expect("space").origin.unwrap_or(0);
+    let build = build_description(state);
+    let exclusive = exclusive_owners(state);
+    for l in &state.layers {
+        if l.stored.is_none() || is_empty_for_layer(l, &key, &exclusive) {
+            continue;
+        }
+        if l.span_seconds != 0 || !l.inputs.is_empty() {
+            continue;
+        }
+        let (.., a) = address_of(&build, l, &key, origin, 0);
+        if to_hex(&a) != address {
+            continue;
+        }
+        let bytes = match key {
+            ChunkKey::Cell(cell) => (l.stored.as_ref()?.0)(&cell),
+            ChunkKey::Surface(tile) => match &l.stored_surfaces {
+                Some(make) => (make.0)(&tile),
+                None => gx_core::surface::encode_empty(&tile),
+            },
+            _ => return None,
+        };
+        let mut space = state.space.lock().expect("space");
+        space
+            .sections
+            .entry(address.to_string())
+            .or_insert_with(|| Stored::new(bytes.clone()));
+        return Some(bytes);
+    }
+    None
 }
 
 fn blob(state: &State, path: &str) -> Option<Vec<u8>> {
@@ -763,6 +1122,15 @@ fn exclusive_owners(state: &State) -> BTreeMap<u64, &str> {
 /// the depth), as the hub applies them. A layer of stored matter has no
 /// surface tiles unless it stores those too. The registry key is never empty.
 fn is_empty_for(l: &MockLayer, key: &ChunkKey, exclusive: &BTreeMap<u64, &str>) -> bool {
+    is_empty_for_layer(l, key, exclusive)
+        || (l.stored.is_some()
+            && l.stored_surfaces.is_none()
+            && matches!(key, ChunkKey::Surface(_)))
+}
+
+/// `true` when layer `l` is `empty` for `key` by the rule of
+/// `client-compute.md` section 2.4 alone.
+fn is_empty_for_layer(l: &MockLayer, key: &ChunkKey, exclusive: &BTreeMap<u64, &str>) -> bool {
     let placed = match key {
         ChunkKey::Cell(cell) => Some((cell.frame_id, cell.depth)),
         ChunkKey::Surface(t) => Some((t.frame_id, t.level)),
@@ -773,12 +1141,7 @@ fn is_empty_for(l: &MockLayer, key: &ChunkKey, exclusive: &BTreeMap<u64, &str>) 
     };
     let owned_elsewhere =
         !l.overlay && exclusive.get(&frame_id).is_some_and(|owner| *owner != l.id);
-    !l.attachment.contains(frame_id)
-        || owned_elsewhere
-        || depth > l.max_depth_for(frame_id)
-        || (l.stored.is_some()
-            && l.stored_surfaces.is_none()
-            && matches!(key, ChunkKey::Surface(_)))
+    !l.attachment.contains(frame_id) || owned_elsewhere || depth > l.max_depth_for(frame_id)
 }
 
 /// The inputs of layer `l`'s section for `key` at span `span`: module,

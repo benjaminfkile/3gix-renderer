@@ -14,6 +14,9 @@
 //!   native flags and the browser's `config.js` and query string.
 //! - [`protocol`]: the hub's wire protocol without I/O, shared by the
 //!   native and browser clients.
+//! - [`plan`]: reads without directions: the client config, storage URLs,
+//!   the corrections, and every key's layers decided from the build
+//!   (`client-compute.md` sections 2.3, 2.4, 2.7, and 7).
 //! - [`hub`]: the hub client for directions, sections, uploads, and the
 //!   frame registry (native only).
 //! - [`mock_hub`]: a small in-process hub for tests and local runs (native
@@ -95,6 +98,7 @@ pub mod light;
 #[cfg(feature = "memory-report")]
 pub mod memory;
 pub mod options;
+pub mod plan;
 pub mod protocol;
 pub mod redraw;
 pub mod render;

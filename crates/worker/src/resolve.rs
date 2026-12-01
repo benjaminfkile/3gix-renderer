@@ -47,6 +47,11 @@ pub enum InputDirection {
         /// SHA-256 of the stored bytes.
         sha256: [u8; 32],
     },
+    /// A shared layer's section, decided from the build
+    /// (`client-compute.md` section 2.4): read it from storage by its
+    /// address ([`Platform::read`]); when storage has none, compute it
+    /// and offer it to the hub.
+    Stored,
     /// Not stored: compute it, and offer it to the hub when `share` is
     /// `true` (`missing`); keep it here when `false` (`local`).
     Compute {
@@ -79,6 +84,22 @@ pub trait Platform {
     /// The stored section at `address` (`GET /section/{address}?sha256=`).
     /// The resolver checks the hash and validates the section.
     async fn stream(&self, address: &[u8; 32], sha256: &[u8; 32]) -> Result<Vec<u8>, WorkerError>;
+
+    /// The section `key` at `address` in storage, `{storageUrl}sections/{address}`
+    /// (`client-compute.md` section 2.4): `Some` bytes for `200`, `None`
+    /// for `404`. The resolver validates the section. A platform that
+    /// does not read storage yet answers with a transient failure.
+    async fn read(
+        &self,
+        key: &ChunkKey,
+        address: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, WorkerError> {
+        let _ = key;
+        Err(WorkerError::transient(format!(
+            "section {}: storage reads are not set up here",
+            to_hex(address)
+        )))
+    }
 
     /// Gets `job`'s module and runs `gx_inputs` with the job's frame
     /// records (section 4.1): the `(slot, key)` list, empty for a version
@@ -413,6 +434,23 @@ impl InputResolver {
                 self.keep(p, &address, &bytes).await;
                 bytes
             }
+            InputDirection::Stored => match p.read(&key, &address).await? {
+                Some(bytes) => {
+                    check_section(&key, &bytes)?;
+                    let bytes: Arc<[u8]> = Arc::from(bytes);
+                    self.keep(p, &address, &bytes).await;
+                    bytes
+                }
+                None => {
+                    job.share = true;
+                    let computed = Box::pin(self.compute(p, &job, priority)).await?;
+                    p.input_computed();
+                    self.keep(p, &address, &computed.bytes).await;
+                    job.inputs_sha256 = computed.inputs_sha256;
+                    p.offer(&job, Arc::clone(&computed.bytes));
+                    computed.bytes
+                }
+            },
             InputDirection::Compute { share } => {
                 job.share = share;
                 let computed = Box::pin(self.compute(p, &job, priority)).await?;

@@ -113,6 +113,17 @@ pub trait InputSource: Send + Sync {
     /// The stored section at `address` (`GET /section/{address}?sha256=`).
     /// The worker checks the hash.
     fn stream(&self, address: &[u8; 32], sha256: &[u8; 32]) -> Result<Vec<u8>, WorkerError>;
+
+    /// The section `key` at `address` in storage (`client-compute.md` section
+    /// 2.4): `Some` bytes for `200`, `None` for `404`. The worker
+    /// validates the section. Without storage this fails, transiently.
+    fn read(&self, key: &ChunkKey, address: &[u8; 32]) -> Result<Option<Vec<u8>>, WorkerError> {
+        let _ = key;
+        Err(WorkerError::transient(format!(
+            "section {}: storage reads are not set up here",
+            to_hex(address)
+        )))
+    }
 }
 
 /// The default pool size: the number of cores minus two, at least one.
@@ -475,6 +486,17 @@ impl Platform for NativePlatform<'_> {
     async fn stream(&self, address: &[u8; 32], sha256: &[u8; 32]) -> Result<Vec<u8>, WorkerError> {
         match self.inputs {
             Some(r) => r.source.stream(address, sha256),
+            None => Err(WorkerError::permanent("nothing resolves inputs here")),
+        }
+    }
+
+    async fn read(
+        &self,
+        key: &ChunkKey,
+        address: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, WorkerError> {
+        match self.inputs {
+            Some(r) => r.source.read(key, address),
             None => Err(WorkerError::permanent("nothing resolves inputs here")),
         }
     }

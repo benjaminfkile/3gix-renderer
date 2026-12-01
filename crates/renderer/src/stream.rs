@@ -88,7 +88,17 @@
 //! # The fetcher
 //!
 //! [`Fetcher`] (native) runs [`crate::directions::Coordinator`] on the
-//! frame loop's thread and carries out its actions on a tokio runtime:
+//! frame loop's thread and carries out its actions on a tokio runtime.
+//! Once the origin is known ([`Fetcher::load_registry`]: the frame
+//! records and epoch indexes are read by hash, and the corrections at
+//! startup), the coordinator decides every key from the build
+//! ([`crate::plan::Plan`], `client-compute.md` section 2.4), kept current
+//! on every pump with the drawn moment, the corrections (a cached copy of a
+//! listed address whose hash differs is deleted), and a newer active build
+//! ([`Fetcher::switch_build`]); its reads go to the local cache, then
+//! storage through the CDN, validated against the key and cached by
+//! address, and a `404` is computed. Input sections are decided the same
+//! way. A hub whose clock reports no origin keeps the directions loop:
 //! directions through [`crate::hub::HubClient`]; `ready` sections from the
 //! local cache ([`gx_worker::DiskCache`]) or the edge (`GET
 //! /section/{address}?sha256={hex}`), checked against the hash the
@@ -2242,6 +2252,9 @@ mod native {
         records: Mutex<Arc<crate::protocol::FrameRecords>>,
         /// The space's origin, once directions have told it.
         origin: Mutex<Option<i64>>,
+        /// The plan inputs are decided from (`client-compute.md` section
+        /// 2.4), once set; `None` asks the hub for directions.
+        plan: Mutex<Option<Arc<crate::plan::Plan>>>,
     }
 
     impl HubInputs {
@@ -2268,6 +2281,27 @@ mod native {
         }
 
         fn direct(&self, job: &ComputeJob) -> Result<gx_worker::InputDirection, WorkerError> {
+            use gx_worker::InputDirection;
+            let plan = self.plan.lock().expect("plan").clone();
+            if let Some(plan) = plan {
+                // Decided from the build, with the job's own span.
+                let key = job.key();
+                let layer = plan
+                    .build
+                    .layer_by_id(&job.layer)
+                    .map_err(|e| WorkerError::permanent(format!("{e:#}")))?;
+                if plan.is_empty(layer, &key) {
+                    return Ok(InputDirection::Empty);
+                }
+                if !layer.shared {
+                    return Ok(InputDirection::Compute { share: false });
+                }
+                return Ok(match plan.corrections.get(&job.address) {
+                    None => InputDirection::Stored,
+                    Some(None) => InputDirection::Compute { share: true },
+                    Some(Some(c)) => InputDirection::Ready { sha256: c.sha256 },
+                });
+            }
             let t = crate::protocol::input_directions_time(
                 job,
                 self.origin()?,
@@ -2284,10 +2318,18 @@ mod native {
         }
 
         fn stream(&self, address: &[u8; 32], sha256: &[u8; 32]) -> Result<Vec<u8>, WorkerError> {
-            match self
-                .handle
-                .block_on(self.client.get_section(address, sha256))
-            {
+            // A corrected input is read from its object (section 2.7).
+            let object = (self.plan.lock().expect("plan").as_ref())
+                .and_then(|p| p.corrections.get(address).flatten().cloned())
+                .filter(|c| c.sha256 == *sha256)
+                .map(|c| c.object);
+            let read = match &object {
+                Some(o) => self.handle.block_on(self.client.read_object(o)),
+                None => self
+                    .handle
+                    .block_on(self.client.get_section(address, sha256)),
+            };
+            match read {
                 Ok(Some(b)) => Ok(b),
                 Ok(None) => Err(WorkerError::transient(format!(
                     "input section {}: not found",
@@ -2295,6 +2337,12 @@ mod native {
                 ))),
                 Err(e) => Err(WorkerError::transient(format!("{e:#}"))),
             }
+        }
+
+        fn read(&self, key: &ChunkKey, address: &[u8; 32]) -> Result<Option<Vec<u8>>, WorkerError> {
+            self.handle
+                .block_on(self.client.read_section(key, address))
+                .map_err(|e| WorkerError::transient(format!("{e:#}")))
         }
     }
 
@@ -2474,6 +2522,12 @@ mod native {
             address: [u8; 32],
             result: Result<Computed, WorkerError>,
         },
+        Read {
+            key: ChunkKey,
+            layer: usize,
+            address: [u8; 32],
+            result: StreamResult,
+        },
         Event(FetchEvent),
     }
 
@@ -2502,6 +2556,10 @@ mod native {
         started: Instant,
         wanted_utc_ms: Option<i64>,
         tally: FetchTally,
+        /// The corrections generation the plan holds.
+        corrections_seen: u64,
+        /// The build in use ([`Fetcher::build`]).
+        build: Arc<crate::protocol::BuildDescription>,
     }
 
     impl Fetcher {
@@ -2539,6 +2597,7 @@ mod native {
             )
             .map_err(|e| anyhow!("starting the worker: {e}"))?;
             let (tx, rx) = mpsc::channel();
+            let client_build = client.build().clone();
             pool.set_lane(
                 Lane::Check,
                 Arc::new(CheckSender {
@@ -2554,6 +2613,7 @@ mod native {
                 client: client.clone(),
                 records: Mutex::new(Arc::default()),
                 origin: Mutex::new(None),
+                plan: Mutex::new(None),
             });
             pool.set_inputs(Arc::clone(&inputs) as Arc<dyn gx_worker::InputSource>);
             tracing::info!(threads = pool.size(), "worker started");
@@ -2568,7 +2628,7 @@ mod native {
                     .map_or(0, |d| d.as_nanos() as u64)
                     ^ u64::from(std::process::id()),
             );
-            client.keep_clock(&handle);
+            client.keep_up(&handle);
             Ok(Fetcher {
                 handle,
                 client,
@@ -2588,7 +2648,96 @@ mod native {
                 started: Instant::now(),
                 wanted_utc_ms: None,
                 tally: FetchTally::default(),
+                corrections_seen: 0,
+                build: Arc::new(client_build),
             })
+        }
+
+        /// The build this fetcher reads: the client's, until a newer active
+        /// build is switched to ([`Fetcher::switch_build`]).
+        pub fn build(&self) -> &crate::protocol::BuildDescription {
+            &self.build
+        }
+
+        /// Keeps the plan current before it decides anything: the moment
+        /// drawn, the corrections (stale cached copies are deleted), and a
+        /// newer active build.
+        fn refresh_plan(&mut self) {
+            if let Some(build) = self.client.take_new_build() {
+                self.switch_build(build);
+            }
+            let t = directions_time(
+                self.wanted_utc_ms,
+                self.coordinator.origin_utc_ms(),
+                self.client.now_utc_ms(),
+            );
+            let (corrections, seen) = self.client.corrections();
+            let changed = seen != self.corrections_seen;
+            let Some(plan) = self.coordinator.plan_mut() else {
+                return;
+            };
+            plan.t_utc_ms = t;
+            if !changed {
+                return;
+            }
+            self.corrections_seen = seen;
+            plan.corrections = (*corrections).clone();
+            let plan = Arc::new(plan.clone());
+            *self.inputs.plan.lock().expect("plan") = Some(plan);
+            if let Some(cache) = self.cache.clone() {
+                // A cached copy of a listed address whose hash differs is
+                // deleted (`client-compute.md` section 2.7).
+                self.handle.spawn_blocking(move || {
+                    for (address, later) in &corrections.sections {
+                        let name = to_hex(address);
+                        let Some(bytes) = cache.get(BlobKind::Section, &name) else {
+                            continue;
+                        };
+                        if later.as_ref().is_none_or(|c| sha256(&bytes) != c.sha256) {
+                            tracing::info!(
+                                name,
+                                "deleting a cached section the corrections replace"
+                            );
+                            cache.remove(BlobKind::Section, &name);
+                        }
+                    }
+                });
+            }
+        }
+
+        /// Switches to `build`, a newer active build whose description has
+        /// arrived (`client-compute.md` section 2.3): its epoch indexes are
+        /// read, then every key is decided from it. Work in flight finishes;
+        /// keys answered from then on take the new build's addresses.
+        pub fn switch_build(&mut self, build: crate::protocol::BuildDescription) {
+            if build.layers.len() != self.build.layers.len() {
+                tracing::warn!(
+                    build = %build.build_id,
+                    "the new build has another number of layers; it is used after a restart"
+                );
+                return;
+            }
+            let epochs = match self.handle.block_on(epoch_indexes(
+                &self.client,
+                self.cache.as_deref(),
+                &build,
+            )) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("cannot switch builds yet: {e:#}");
+                    return;
+                }
+            };
+            tracing::info!(build = %build.build_id, "switching builds");
+            self.build = Arc::new(build.clone());
+            self.coordinator.set_overlay_layers(build.overlay_layers());
+            if let Some(plan) = self.coordinator.plan_mut() {
+                plan.build = build;
+                plan.epochs = epochs;
+                let plan = Arc::new(plan.clone());
+                *self.inputs.plan.lock().expect("plan") = Some(plan);
+            }
+            self.coordinator.forget_answers();
         }
 
         /// The hub client.
@@ -2782,6 +2931,14 @@ mod native {
                 } => self
                     .coordinator
                     .compute_done(&key, layer, address, result, now),
+                Internal::Read {
+                    key,
+                    layer,
+                    address,
+                    result,
+                } => self
+                    .coordinator
+                    .read_done(&key, layer, address, result, now),
                 Internal::Event(e) => {
                     self.decoding = self.decoding.saturating_sub(1);
                     self.out.push(e);
@@ -2796,6 +2953,7 @@ mod native {
             while let Ok(msg) = self.rx.try_recv() {
                 actions.extend(self.apply(msg));
             }
+            self.refresh_plan();
             let now = self.now();
             actions.extend(self.coordinator.poll(now));
             while !actions.is_empty() {
@@ -2863,6 +3021,27 @@ mod native {
                         });
                     });
                 }
+                Action::Read {
+                    key,
+                    layer,
+                    address,
+                    correction,
+                } => {
+                    let client = self.client.clone();
+                    let cache = self.cache.clone();
+                    let tx = self.tx.clone();
+                    let resolver = self.pool.input_resolver();
+                    self.handle.spawn(async move {
+                        let result =
+                            shared_read(&resolver, &client, cache, key, address, correction).await;
+                        let _ = tx.send(Internal::Read {
+                            key,
+                            layer,
+                            address,
+                            result,
+                        });
+                    });
+                }
                 Action::Compute {
                     key,
                     layer,
@@ -2876,7 +3055,7 @@ mod native {
                     // from the build (section 10).
                     let records = Arc::clone(&self.inputs.records.lock().expect("records"));
                     let origin = self.coordinator.origin_utc_ms().unwrap_or(0);
-                    if let Err(e) = self.client.build().complete_job(&mut job, origin, &records) {
+                    if let Err(e) = self.build.complete_job(&mut job, origin, &records) {
                         let _ = tx.send(Internal::Compute {
                             key,
                             layer,
@@ -2903,7 +3082,7 @@ mod native {
                     let records = Arc::clone(&self.inputs.records.lock().expect("records"));
                     let job = match (self.asked_at.get(&key), self.coordinator.origin_utc_ms()) {
                         (Some(&t), Some(origin)) => crate::protocol::check_job(
-                            self.client.build(),
+                            &self.build,
                             layer,
                             key,
                             address,
@@ -2964,7 +3143,7 @@ mod native {
                     ChunkKey::Surface(key) => {
                         let bytes = done.sections.iter().map(|s| s.len() as u64).sum();
                         let tx = self.tx.clone();
-                        let overlays = self.client.build().overlay_layers();
+                        let overlays = self.build.overlay_layers();
                         self.decoding += 1;
                         self.handle.spawn_blocking(move || {
                             let sections: Vec<Arc<[u8]>> =
@@ -3115,12 +3294,37 @@ mod native {
             let records = self
                 .handle
                 .block_on(frame_records(&self.client, self.cache.as_deref()))?;
-            *self.inputs.records.lock().expect("records") = Arc::new(
-                records
-                    .iter()
-                    .map(|(_, b)| (sha256(b), Arc::clone(b)))
-                    .collect(),
-            );
+            let by_hash: crate::protocol::FrameRecords = records
+                .iter()
+                .map(|(_, b)| (sha256(b), Arc::clone(b)))
+                .collect();
+            *self.inputs.records.lock().expect("records") = Arc::new(by_hash.clone());
+            // With the origin known, every key is decided from the build
+            // (`client-compute.md` section 2.4): the epoch indexes are read
+            // by hash first. A hub that sets the origin only on the first
+            // directions request keeps the directions loop.
+            if let Some(origin) = self.client.clock().origin_utc_ms() {
+                // The corrections at startup: the kept copy, else read
+                // once now (`client-compute.md` section 2.7); a failure is
+                // logged and read again in the background.
+                if self.client.corrections().1 == 0 {
+                    if let Err(e) = self.handle.block_on(self.client.refresh_corrections()) {
+                        tracing::warn!("{e:#}");
+                    }
+                }
+                let epochs = self.handle.block_on(epoch_indexes(
+                    &self.client,
+                    self.cache.as_deref(),
+                    &self.build,
+                ))?;
+                let mut plan = crate::plan::Plan::new((*self.build).clone(), origin);
+                plan.records = by_hash;
+                plan.epochs = epochs;
+                *self.inputs.origin.lock().expect("origin") = Some(origin);
+                self.coordinator.set_plan(plan);
+                self.corrections_seen = u64::MAX;
+                self.refresh_plan();
+            }
             self.request_registry();
             let start = Instant::now();
             loop {
@@ -3138,10 +3342,8 @@ mod native {
                             tracing::error!("refusing the build: {e}");
                             anyhow!("refusing the build: {e}")
                         })?;
-                        let system = crate::protocol::frame_system_from_registries(
-                            &sections,
-                            self.client.build(),
-                        )?;
+                        let system =
+                            crate::protocol::frame_system_from_registries(&sections, &self.build)?;
                         tracing::info!(frames = system.tree().frames().len(), "registry loaded");
                         return Ok(system);
                     }
@@ -3186,6 +3388,166 @@ mod native {
             out.push((frame_id, Arc::from(bytes)));
         }
         Ok(out)
+    }
+
+    /// The epoch index of every epoch layer of `build` (`client-compute.md`
+    /// section 5.4), by hash: the local cache if it holds bytes with the
+    /// right hash, else `{sourceStorageUrl}epochs/{hash}`, checked against
+    /// the hash, decoded by the core library, and cached. Fails for an
+    /// index that is missing or malformed.
+    pub async fn epoch_indexes(
+        client: &HubClient,
+        cache: Option<&DiskCache>,
+        build: &crate::protocol::BuildDescription,
+    ) -> Result<BTreeMap<[u8; 32], gx_core::epochs::EpochIndex>> {
+        let mut out = BTreeMap::new();
+        for hash in crate::plan::Plan::epoch_hashes(build)? {
+            let name = to_hex(&hash);
+            let kind = BlobKind::Epochs;
+            let cached = cache
+                .and_then(|c| c.get(kind, &name))
+                .filter(|b| check_blob(kind, &hash, b).is_ok());
+            let bytes = match cached {
+                Some(b) => b,
+                None => {
+                    let b = client
+                        .get_blob(kind, &name)
+                        .await?
+                        .ok_or_else(|| anyhow!("epoch index {name} is not stored"))?;
+                    check_blob(kind, &hash, &b).map_err(|e| anyhow!("epoch index {name}: {e}"))?;
+                    if let Some(c) = cache {
+                        if let Err(e) = c.put(kind, &name, &b) {
+                            tracing::warn!(name, "could not cache the epoch index: {e}");
+                        }
+                    }
+                    b
+                }
+            };
+            let index =
+                gx_core::epochs::decode(&bytes).map_err(|e| anyhow!("epoch index {name}: {e}"))?;
+            out.insert(hash, index);
+        }
+        Ok(out)
+    }
+
+    /// [`read_section`] under the address's flight in the worker's shared
+    /// input resolver, as [`shared_stream`] does for streams.
+    async fn shared_read(
+        resolver: &gx_worker::InputResolver,
+        client: &HubClient,
+        cache: Option<Arc<DiskCache>>,
+        key: ChunkKey,
+        address: [u8; 32],
+        correction: Option<(String, [u8; 32])>,
+    ) -> StreamResult {
+        let _flight = resolver.flights().acquire(&address, 0.0, |_| {}).await;
+        if let Some(bytes) = resolver.remembered(&address) {
+            let current = correction
+                .as_ref()
+                .is_none_or(|(_, h)| sha256(&bytes) == *h);
+            if current {
+                if let Ok(a) = decode_checked(key, bytes.to_vec()).await {
+                    return StreamResult::Bytes(a, Origin::Cache);
+                }
+            }
+        }
+        let result = read_section(client, cache, key, address, correction).await;
+        if let StreamResult::Bytes(a, _) = &result {
+            resolver.remember(&address, a.bytes.clone());
+        }
+        result
+    }
+
+    /// [`decode_arrived`], and for the registry key the library validator
+    /// too: a section from storage passes the validator against its key
+    /// before it is drawn or cached (`client-compute.md` section 2.4).
+    async fn decode_checked(key: ChunkKey, bytes: Vec<u8>) -> Result<Arrived, String> {
+        if matches!(key, ChunkKey::Cell(_)) {
+            return decode_arrived(key, bytes).await;
+        }
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let raw = bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            gx_worker::job::check_section(&key, &raw).map_err(|e| e.message)
+        })
+        .await
+        .map_err(|e| format!("validating task: {e}"))??;
+        Ok(Arrived::raw(bytes))
+    }
+
+    /// Reads a section decided from the build (`client-compute.md` section
+    /// 2.4): the local cache by address, else `{storageUrl}sections/{address}`
+    /// through the CDN, or for a correction its object, checked against
+    /// its hash (a cached copy that differs is deleted). Bytes from
+    /// storage pass the library validator against `key`, then are cached by
+    /// address. `404` is [`StreamResult::NotFound`]: the coordinator
+    /// computes the section.
+    async fn read_section(
+        client: &HubClient,
+        cache: Option<Arc<DiskCache>>,
+        key: ChunkKey,
+        address: [u8; 32],
+        correction: Option<(String, [u8; 32])>,
+    ) -> StreamResult {
+        let name = to_hex(&address);
+        if let Some(c) = &cache {
+            let (c2, n2) = (c.clone(), name.clone());
+            let cached = tokio::task::spawn_blocking(move || c2.get(BlobKind::Section, &n2))
+                .await
+                .ok()
+                .flatten();
+            if let Some(bytes) = cached {
+                let stale = correction
+                    .as_ref()
+                    .is_some_and(|(_, h)| sha256(&bytes) != *h);
+                if stale {
+                    tracing::debug!(name, "deleting a cached section the corrections replace");
+                    c.remove(BlobKind::Section, &name);
+                } else {
+                    match decode_checked(key, bytes).await {
+                        Ok(a) => return StreamResult::Bytes(a, Origin::Cache),
+                        Err(e) => {
+                            tracing::warn!(name, "dropping a damaged cached section: {e}");
+                            c.remove(BlobKind::Section, &name);
+                        }
+                    }
+                }
+            }
+        }
+        let read = match &correction {
+            Some((object, _)) => client.read_object(object).await,
+            None => client.read_section(&key, &address).await,
+        };
+        let bytes = match read {
+            Ok(Some(b)) => b,
+            Ok(None) => return StreamResult::NotFound,
+            Err(e) => return StreamResult::Failed(format!("{e:#}")),
+        };
+        if let Some((object, h)) = &correction {
+            if sha256(&bytes) != *h {
+                return StreamResult::Failed(format!("{object} does not hash to {}", to_hex(h)));
+            }
+        }
+        match decode_checked(key, bytes).await {
+            Ok(a) => {
+                if let Some(c) = cache {
+                    let (n2, b2) = (name.clone(), a.bytes.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = c.put(BlobKind::Section, &n2, &b2) {
+                            tracing::warn!(name = n2, "could not cache the section: {e}");
+                        }
+                    })
+                    .await;
+                }
+                StreamResult::Bytes(a, Origin::Edge)
+            }
+            // Refused by the validator: computed instead, as if storage had
+            // none (`client-compute.md` section 2.4).
+            Err(e) => {
+                tracing::warn!(name, "a section from storage is invalid, computing it: {e}");
+                StreamResult::NotFound
+            }
+        }
     }
 
     /// Decodes a cell's section on a blocking task: the one validation it

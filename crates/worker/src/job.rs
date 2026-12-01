@@ -32,16 +32,20 @@ pub enum BlobKind {
     /// A frame record (`client-compute.md` section 10.2), named by its
     /// SHA-256.
     FrameRecord,
+    /// A source epoch index (`client-compute.md` section 5.4), named by its
+    /// SHA-256.
+    Epochs,
 }
 
 impl BlobKind {
     /// Every kind, in a fixed order.
-    pub const ALL: [BlobKind; 5] = [
+    pub const ALL: [BlobKind; 6] = [
         BlobKind::Module,
         BlobKind::Manifest,
         BlobKind::Source,
         BlobKind::Section,
         BlobKind::FrameRecord,
+        BlobKind::Epochs,
     ];
 
     /// The route segment the hub serves this kind under: `GET
@@ -53,7 +57,33 @@ impl BlobKind {
             BlobKind::Source => "source",
             BlobKind::Section => "section",
             BlobKind::FrameRecord => "frame-record",
+            BlobKind::Epochs => "source-epochs",
         }
+    }
+
+    /// The object's directory in storage (`client-compute.md` section 7):
+    /// `modules`, `frame-records`, and `sections` in the space's bucket,
+    /// `sources`, `manifests`, and `epochs` in the source bucket
+    /// ([`BlobKind::in_source_bucket`]). An object's path is
+    /// `{directory}/{name}`.
+    pub fn storage_dir(self) -> &'static str {
+        match self {
+            BlobKind::Module => "modules",
+            BlobKind::Manifest => "manifests",
+            BlobKind::Source => "sources",
+            BlobKind::Section => "sections",
+            BlobKind::FrameRecord => "frame-records",
+            BlobKind::Epochs => "epochs",
+        }
+    }
+
+    /// `true` for the kinds kept in the source bucket (`sourceStorageUrl`,
+    /// `client-compute.md` section 7), shared by every space of a hub.
+    pub fn in_source_bucket(self) -> bool {
+        matches!(
+            self,
+            BlobKind::Source | BlobKind::Manifest | BlobKind::Epochs
+        )
     }
 
     /// `true` for the kinds named by the SHA-256 of their own bytes, whose

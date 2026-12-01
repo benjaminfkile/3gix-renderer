@@ -338,6 +338,7 @@ impl Universe {
                 None,
             ))
             .expect("the mock hub answers");
+        client.set_read_hint(hub.read_hint());
         let build = client.build().clone();
         let mut fetcher = Fetcher::new(
             rt.handle().clone(),

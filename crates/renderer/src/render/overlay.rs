@@ -55,6 +55,11 @@ pub struct MatterStats {
     pub last_round_trip: Option<f64>,
     /// Sections streamed from the edge.
     pub sections_streamed: u64,
+    /// Sections read from storage through the CDN (`client-compute.md`
+    /// section 2.4).
+    pub sections_from_storage: u64,
+    /// Layers of keys the corrections decided (section 2.7).
+    pub corrections_applied: u64,
     /// Sections read from the local cache.
     pub sections_cached: u64,
     /// Sections computed here by the worker.
@@ -113,6 +118,8 @@ impl MatterStats {
             last_round_trip: t.last_round_trip.map(|d| d.as_secs_f64()),
             sections_streamed: s.directions.sections_streamed,
             sections_cached: s.directions.sections_cached,
+            sections_from_storage: s.directions.sections_from_storage,
+            corrections_applied: s.directions.corrections_applied,
             sections_computed: s.worker.sections_computed,
             module_runs: s.worker.module_runs,
             modules_loaded: s.worker.modules_loaded,
@@ -377,6 +384,8 @@ mod tests {
                 last_round_trip: Some(0.0425),
                 sections_streamed: 30,
                 sections_cached: 6,
+                sections_from_storage: 0,
+                corrections_applied: 0,
                 sections_computed: 4,
                 module_runs: 8,
                 modules_loaded: 2,

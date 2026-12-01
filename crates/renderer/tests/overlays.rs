@@ -123,6 +123,7 @@ fn connect(rt: &tokio::runtime::Runtime, hub: &MockHub) -> Fetcher {
             None,
         ))
         .expect("the mock hub answers");
+    client.set_read_hint(hub.read_hint());
     let mut fetcher = Fetcher::new(
         rt.handle().clone(),
         Arc::new(client),

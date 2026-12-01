@@ -92,6 +92,7 @@ impl Loop {
                 None,
             ))
             .expect("the mock hub answers");
+        client.set_read_hint(hub.read_hint());
         let build = client.build().clone();
         let mut fetcher = Fetcher::new(
             rt.handle().clone(),
@@ -183,9 +184,10 @@ impl Loop {
     }
 
     /// What the mock hub has served: direction batches and section reads.
+    /// Directions asked and sections read from storage, found or not.
     fn fetches(&self) -> u64 {
-        let c = self.hub.counts();
-        c.directions_requests + c.section_reads
+        let (found, missing) = self.hub.storage_reads();
+        self.hub.counts().directions_requests + found + missing
     }
 }
 
@@ -895,8 +897,8 @@ mod compute_budget {
         // The registry's own upload, sent before, lands first.
         run_for(&mut l, 0.5);
         let (jobs, uploads) = (computed(&l), l.hub.counts().uploads_stored);
-        run_until(&mut l, "directions answered", |l| {
-            l.hub.counts().missing_answers > 0
+        run_until(&mut l, "a section storage does not have", |l| {
+            l.hub.storage_reads().1 > 0
         });
         run_for(&mut l, 1.0);
         assert_eq!(computed(&l), jobs, "no compute job at budget 0");
@@ -1214,6 +1216,9 @@ mod queries {
             .block_on(MockHub::start(MockHubOptions::new(layers, Vec::new())))
             .unwrap();
         let config = mock_config(&hub);
+        // The client `create` makes cannot be given the read hint: name
+        // the stored layer's keys to storage ahead.
+        hub.index_keys(&[common::ROOT, common::CHILD], 2);
         let events = Arc::new(Mutex::new(Vec::new()));
         let heights = Arc::new(Mutex::new(Vec::new()));
         let recorder = Recorder {

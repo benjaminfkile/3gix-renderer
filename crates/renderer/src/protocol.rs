@@ -812,6 +812,22 @@ pub enum Direction {
     /// The layer is unshared: compute it and keep it, never upload it. The
     /// job's `share` is `false`.
     Local(ComputeJob),
+    /// Decided from the build (`client-compute.md` section 2.4,
+    /// [`crate::plan::Plan`]): read `{storageUrl}sections/{address}` (the
+    /// local cache first); on `404` compute the job and offer it to the
+    /// hub. The job's `share` is `true`.
+    Stored(ComputeJob),
+    /// Listed in the corrections with a later version (section 2.7): read
+    /// `object` and check its bytes against `sha256`; a cached copy that
+    /// differs is deleted.
+    Corrected {
+        /// The job, should the object be missing.
+        job: ComputeJob,
+        /// The object's path under `storageUrl`.
+        object: String,
+        /// SHA-256 of the later version.
+        sha256: [u8; 32],
+    },
 }
 
 impl RawDirection {
@@ -875,12 +891,19 @@ pub struct Routes {
     pub edge: String,
     /// The space.
     pub space_id: String,
+    /// Overrides `storageUrl` of the client config (`--edge-url`,
+    /// `GX_EDGE_URL`), or `None`.
+    pub storage_override: Option<String>,
+    /// Overrides `sourceStorageUrl` of the client config
+    /// (`--source-storage-url`), or `None`.
+    pub source_storage_override: Option<String>,
 }
 
 impl Routes {
     /// Routes for `space_id` on `hub`, reading immutable bytes through
     /// `edge` (or the hub when `None`).
     pub fn new(hub: &str, edge: Option<&str>, space_id: &str) -> Routes {
+        let storage_override = edge.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         let hub = hub.trim().trim_end_matches('/').to_string();
         let edge = edge
             .map(|e| e.trim().trim_end_matches('/').to_string())
@@ -890,7 +913,21 @@ impl Routes {
             hub,
             edge,
             space_id: space_id.trim().to_string(),
+            storage_override,
+            source_storage_override: None,
         }
+    }
+
+    /// These routes with `sourceStorageUrl` overridden by `url`.
+    pub fn with_source_storage(mut self, url: Option<&str>) -> Routes {
+        self.source_storage_override = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        self
+    }
+
+    /// `GET /space/{spaceId}/client-config` (`client-compute.md` section
+    /// 2.3).
+    pub fn client_config(&self) -> String {
+        format!("{}/client-config", self.space())
     }
 
     fn space(&self) -> String {
@@ -1071,6 +1108,8 @@ pub fn input_direction(
         } => (address, InputDirection::Ready { sha256 }),
         Direction::Missing(j) => (j.address, InputDirection::Compute { share: true }),
         Direction::Local(j) => (j.address, InputDirection::Compute { share: false }),
+        Direction::Stored(j) => (j.address, InputDirection::Stored),
+        Direction::Corrected { job, sha256, .. } => (job.address, InputDirection::Ready { sha256 }),
     };
     if address != job.address {
         return Err(WorkerError::transient(format!(
