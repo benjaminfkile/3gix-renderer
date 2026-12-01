@@ -35,6 +35,10 @@ export interface Connection {
     spaceId: string;
     /** The build to draw; empty for the space's current one. */
     buildId?: string;
+    /** Overrides the client config's `storageUrl`, the base URL of the space's sections, modules, and frame records; empty for the hub's. */
+    storageUrl?: string;
+    /** Overrides the client config's `sourceStorageUrl`, the base URL of source tiles, manifests, and epoch indexes; empty for the hub's. */
+    sourceStorageUrl?: string;
 }
 
 /** The view and time options by camelCase name (section 3), parsed by the renderer's options parser. */
@@ -186,6 +190,12 @@ export interface Stats {
     computing: number;
     /** Offers waiting or being sent. */
     uploading: number;
+    /** Sections read from storage through the CDN so far, corrected objects included. */
+    fromStorage: number;
+    /** Layers of keys whose section the corrections decided so far. */
+    correctionsApplied: number;
+    /** Storage reads that failed with anything but 404 so far; each started the compute at once. */
+    readsFailed: number;
 }
 
 /** What each event (section 8) carries. */

@@ -16,8 +16,11 @@
 //! unshared layer to compute, or an address), and a shared layer's
 //! section is read ([`Action::Read`]: memory, the local cache, then
 //! storage through the CDN, or a correction's object). A `404` from
-//! storage starts the compute ([`Coordinator::read_done`]); other failures
-//! back off as streams do. A key the plan cannot decide yet (an epoch index
+//! storage starts the compute ([`Coordinator::read_done`]), and so does
+//! any other failure (an error status, a refused section, a network
+//! failure): the read is then tried again after a backoff while the
+//! compute runs, and whichever arrives first is drawn, the other dropped.
+//! With computing off a failed read backs off as streams do. A key the plan cannot decide yet (an epoch index
 //! not read) is held for a backoff. Without a plan (the browser) the
 //! coordinator asks the hub for directions as described below. Random
 //! checks need the `checkRate` only directions carry, so a client with a
@@ -403,6 +406,13 @@ pub struct DirectionStats {
     /// (`client-compute.md` section 2.7): read from a later version's
     /// object, or computed because it is gone.
     pub corrections_applied: u64,
+    /// Reads from storage that failed with anything but `404` (an error
+    /// status, a refused section, a network failure): each started the
+    /// compute at once (`client-compute.md` section 2.4).
+    pub reads_failed: u64,
+    /// Sections whose read was tried again while their compute ran and
+    /// arrived first: the compute's result was dropped.
+    pub reads_won_over_compute: u64,
     /// Sections read from the local cache.
     pub sections_cached: u64,
     /// Sections computed here.
@@ -462,6 +472,20 @@ pub struct Coordinator {
     /// The job and the correction of every read queued or running, by key
     /// and layer: the job is computed on a `404`.
     reads: BTreeMap<(ChunkKey, usize), ReadWork>,
+    /// Reads tried again while the compute a failed read started runs, by
+    /// key and layer: the address, the correction, the failures so far,
+    /// when the next read is due, and whether one is in flight.
+    rereads: BTreeMap<(ChunkKey, usize), Reread>,
+}
+
+/// A read tried again while its compute runs ([`Coordinator::read_done`]).
+#[derive(Clone, Debug)]
+struct Reread {
+    address: [u8; 32],
+    correction: Option<(String, [u8; 32])>,
+    failures: u32,
+    due_at: f64,
+    in_flight: bool,
 }
 
 impl Coordinator {
@@ -760,6 +784,7 @@ impl Coordinator {
         if self.plan.is_some() {
             self.decide(now, &mut out);
             self.start_reads(&mut out);
+            self.start_rereads(now, &mut out);
             return out;
         }
         // A wanted key with a kept answer and no slots yet takes it
@@ -906,6 +931,89 @@ impl Coordinator {
         self.read_queue.extend(queue);
     }
 
+    /// Starts the reads due again for sections being computed after a
+    /// failed read, while stream slots are free; a reread whose slot is no
+    /// longer computing is forgotten.
+    fn start_rereads(&mut self, now: f64, out: &mut Vec<Action>) {
+        let keys: Vec<(ChunkKey, usize)> = self.rereads.keys().copied().collect();
+        for (key, layer) in keys {
+            let r = &self.rereads[&(key, layer)];
+            let computing = self
+                .keys
+                .get(&key)
+                .and_then(|e| e.slots.get(layer))
+                .is_some_and(|s| *s == Slot::Computing(r.address));
+            if !computing {
+                if !r.in_flight {
+                    self.rereads.remove(&(key, layer));
+                }
+                continue;
+            }
+            if r.in_flight
+                || r.due_at > now
+                || !self.wanted.contains_key(&key)
+                || self.streams_in_flight >= MAX_STREAMS_IN_FLIGHT
+            {
+                continue;
+            }
+            let r = self.rereads.get_mut(&(key, layer)).expect("listed");
+            r.in_flight = true;
+            self.streams_in_flight += 1;
+            out.push(Action::Read {
+                key,
+                layer,
+                address: r.address,
+                correction: r.correction.clone(),
+            });
+        }
+    }
+
+    /// Applies the outcome of a read tried again while its compute runs:
+    /// the section takes the slot and the compute's result is dropped
+    /// when it arrives; a `404` stops the rereads; another failure backs
+    /// off.
+    fn reread_done(
+        &mut self,
+        key: &ChunkKey,
+        layer: usize,
+        address: [u8; 32],
+        result: StreamResult,
+        now: f64,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        let Some(mut r) = self.rereads.remove(&(*key, layer)) else {
+            return out;
+        };
+        let Some(slot) = self.slot_mut(key, layer) else {
+            return out;
+        };
+        if *slot != Slot::Computing(address) {
+            return out;
+        }
+        match result {
+            StreamResult::Bytes(bytes, origin) => {
+                *slot = Slot::Done(bytes);
+                self.stats.reads_won_over_compute += 1;
+                match origin {
+                    Origin::Edge => self.stats.sections_from_storage += 1,
+                    Origin::Cache => self.stats.sections_cached += 1,
+                    Origin::Computed => self.stats.sections_computed += 1,
+                }
+                self.finish_if_done(key, &mut out);
+            }
+            StreamResult::NotFound => {}
+            StreamResult::Failed(reason) => {
+                tracing::debug!(key = %key, "section read failed again: {reason}");
+                r.failures += 1;
+                r.in_flight = false;
+                r.due_at = now + backoff_seconds(r.failures);
+                self.rereads.insert((*key, layer), r);
+            }
+        }
+        self.drop_if_unwanted(key);
+        out
+    }
+
     /// Applies the outcome of a read ([`Action::Read`]): the section, a
     /// `404` (the section is computed, `client-compute.md` section 2.4),
     /// or a failure, read again after a backoff.
@@ -918,6 +1026,13 @@ impl Coordinator {
         now: f64,
     ) -> Vec<Action> {
         self.streams_in_flight = self.streams_in_flight.saturating_sub(1);
+        if self
+            .rereads
+            .get(&(*key, layer))
+            .is_some_and(|r| r.in_flight && r.address == address)
+        {
+            return self.reread_done(key, layer, address, result, now);
+        }
         let mut out = Vec::new();
         let work = self.reads.remove(&(*key, layer));
         let priority = self.compute_priority(key).unwrap_or(f64::NEG_INFINITY);
@@ -954,6 +1069,34 @@ impl Coordinator {
                 }
                 None => *slot = Slot::Unknown,
             },
+            StreamResult::Failed(reason) if work.is_some() && !compute_off => {
+                // Anything but a `404` (an error status, a refused section,
+                // a network failure) starts the compute at once, as a
+                // `404` does (`client-compute.md` section 2.4: meanwhile
+                // the client may compute it); the read is tried again
+                // after a backoff while it runs, and a read that arrives
+                // first is used.
+                tracing::debug!(key = %key, "section read failed, computing: {reason}");
+                let (job, correction) = work.expect("matched");
+                self.stats.reads_failed += 1;
+                *slot = Slot::Computing(address);
+                out.push(Action::Compute {
+                    key: *key,
+                    layer,
+                    job: Box::new(job),
+                    priority,
+                });
+                self.rereads.insert(
+                    (*key, layer),
+                    Reread {
+                        address,
+                        correction,
+                        failures: 1,
+                        due_at: now + backoff_seconds(1),
+                        in_flight: false,
+                    },
+                );
+            }
             StreamResult::Failed(reason) => {
                 tracing::debug!(key = %key, "section read failed: {reason}");
                 entry.failures += 1;
@@ -973,10 +1116,14 @@ impl Coordinator {
         if self.directions_in_flight >= MAX_DIRECTIONS_IN_FLIGHT {
             return None;
         }
+        let rereads = (self.rereads.values())
+            .filter(|r| !r.in_flight)
+            .map(|r| r.due_at);
         self.keys
             .iter()
             .filter(|(k, _)| self.wanted.contains_key(k))
             .filter_map(|(_, e)| e.due_at())
+            .chain(rereads)
             .min_by(f64::total_cmp)
     }
 
@@ -1362,6 +1509,72 @@ fn done_sections(slots: impl Iterator<Item = Slot>) -> (Vec<usize>, Vec<Arrived>
 mod tests {
     use super::*;
     use crate::protocol::{KeyDirections, RawDirection};
+
+    /// A plan with one shared layer attached to every frame.
+    fn one_layer_plan() -> Plan {
+        let build = serde_json::from_str(
+            r#"{"buildId":"b","layers":[
+                {"layer":"a","module":"0000000000000000000000000000000000000000000000000000000000000001",
+                 "sourceManifest":null,"attachment":"all",
+                 "exclusive":false,"maxDepth":{"*":20},"spanSeconds":0,"usesOrigin":false}]}"#,
+        )
+        .unwrap();
+        Plan::new(build, 0)
+    }
+
+    #[test]
+    fn a_failed_read_computes_at_once_and_a_later_read_wins() {
+        let mut c = Coordinator::new();
+        c.set_plan(one_layer_plan());
+        let key = cell(1);
+        c.request(key, 0.0);
+        let read = c.poll(0.0);
+        let [Action::Read { address, .. }] = read[..] else {
+            panic!("{read:?}");
+        };
+        // A `502` starts the compute at once.
+        let out = c.read_done(&key, 0, address, StreamResult::Failed("502".into()), 0.0);
+        assert!(
+            matches!(&out[..], [Action::Compute { job, .. }] if job.address == address),
+            "{out:?}"
+        );
+        assert_eq!(c.stats().reads_failed, 1);
+        // The read is tried again after a backoff while the compute runs.
+        assert!(c.poll(0.0).is_empty());
+        let wake = c.next_wake().expect("a reread is due");
+        let again = c.poll(wake);
+        assert!(matches!(&again[..], [Action::Read { .. }]), "{again:?}");
+        let bytes = Arrived::raw(Arc::from(vec![1u8, 2, 3]));
+        let out = c.read_done(
+            &key,
+            0,
+            address,
+            StreamResult::Bytes(bytes, Origin::Edge),
+            wake,
+        );
+        assert!(matches!(&out[..], [Action::Complete(_)]), "{out:?}");
+        assert_eq!(c.stats().reads_won_over_compute, 1);
+        // The compute's result arrives later and is dropped.
+        let late = c.compute_done(&key, 0, address, Err(WorkerError::dropped()), wake);
+        assert!(late.is_empty());
+        assert_eq!(c.stats().sections_computed, 0);
+    }
+
+    #[test]
+    fn a_failed_read_with_computing_off_backs_off() {
+        let mut c = Coordinator::new();
+        c.set_plan(one_layer_plan());
+        c.set_compute(false);
+        let key = cell(1);
+        c.request(key, 0.0);
+        let [Action::Read { address, .. }] = c.poll(0.0)[..] else {
+            panic!();
+        };
+        let out = c.read_done(&key, 0, address, StreamResult::Failed("502".into()), 0.0);
+        assert!(out.is_empty());
+        assert_eq!(c.stats().reads_failed, 0);
+        assert!(c.next_wake().is_some_and(|t| t > 0.0));
+    }
 
     fn cell(i: u32) -> ChunkKey {
         format!("5-12-{i}-0-0").parse().unwrap()

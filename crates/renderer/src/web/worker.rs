@@ -377,6 +377,11 @@ pub struct WebPlatform<'a> {
     pub origin: Option<i64>,
     /// Takes computed `missing` inputs.
     pub lane: &'a UploadLane,
+    /// The plan inputs are decided from (`client-compute.md` section
+    /// 2.4), once set; `None` asks the hub for directions.
+    pub plan: Option<&'a crate::plan::Plan>,
+    /// The build in use.
+    pub build: &'a crate::protocol::BuildDescription,
 }
 
 impl Platform for WebPlatform<'_> {
@@ -389,13 +394,31 @@ impl Platform for WebPlatform<'_> {
         let origin = self
             .origin
             .ok_or_else(|| WorkerError::transient("the origin is not known yet"))?;
-        self.hub
-            .build()
+        self.build
             .input_job(reader, slot, key, origin, self.records)
             .map_err(|e| WorkerError::permanent(format!("input {key} of slot {slot}: {e:#}")))
     }
 
     async fn direct(&self, job: &ComputeJob) -> Result<InputDirection, WorkerError> {
+        if let Some(plan) = self.plan {
+            // Decided from the build, with the job's own span, as natively.
+            let key = job.key();
+            let layer = plan
+                .build
+                .layer_by_id(&job.layer)
+                .map_err(|e| WorkerError::permanent(format!("{e:#}")))?;
+            if plan.is_empty(layer, &key) {
+                return Ok(InputDirection::Empty);
+            }
+            if !layer.shared {
+                return Ok(InputDirection::Compute { share: false });
+            }
+            return Ok(match plan.corrections.get(&job.address) {
+                None => InputDirection::Stored,
+                Some(None) => InputDirection::Compute { share: true },
+                Some(Some(c)) => InputDirection::Ready { sha256: c.sha256 },
+            });
+        }
         let origin = self
             .origin
             .ok_or_else(|| WorkerError::transient("the origin is not known yet"))?;
@@ -409,7 +432,16 @@ impl Platform for WebPlatform<'_> {
     }
 
     async fn stream(&self, address: &[u8; 32], sha256: &[u8; 32]) -> Result<Vec<u8>, WorkerError> {
-        match self.hub.get_section(address, sha256).await {
+        // A corrected input is read from its object (section 2.7).
+        let object = (self.plan)
+            .and_then(|p| p.corrections.get(address).flatten())
+            .filter(|c| c.sha256 == *sha256)
+            .map(|c| c.object.clone());
+        let read = match &object {
+            Some(o) => self.hub.read_object(o).await,
+            None => self.hub.get_section(address, sha256).await,
+        };
+        match read {
             Ok(Some(b)) => Ok(b),
             Ok(None) => Err(WorkerError::transient(format!(
                 "input section {}: not found",
@@ -417,6 +449,17 @@ impl Platform for WebPlatform<'_> {
             ))),
             Err(e) => Err(WorkerError::transient(format!("{e:#}"))),
         }
+    }
+
+    async fn read(
+        &self,
+        _key: &ChunkKey,
+        address: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, WorkerError> {
+        self.hub
+            .read_section(address)
+            .await
+            .map_err(|e| WorkerError::transient(format!("{e:#}")))
     }
 
     async fn input_list(&self, job: &ComputeJob) -> Result<Vec<(u32, ChunkKey)>, WorkerError> {

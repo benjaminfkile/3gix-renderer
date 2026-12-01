@@ -100,6 +100,7 @@ pub mod memory;
 pub mod options;
 pub mod plan;
 pub mod protocol;
+pub mod read_order;
 pub mod redraw;
 pub mod render;
 pub mod seen;

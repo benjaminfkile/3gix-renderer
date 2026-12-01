@@ -6,6 +6,10 @@ export default {
   apiKey: "local-dev-3gix-key",
   spaceId: "a1000000-0000-0000-0000-000000000001",
   buildId: "",
+  // Overrides of the space's client config: the base URLs of the space's
+  // objects and of source objects in storage. Leave empty for the hub's.
+  storageUrl: "",
+  sourceStorageUrl: "",
   autostart: true,
   // View and time options: the native flags of the same names in camelCase,
   // parsed by the same code. Leave one out (or empty) for its default. The

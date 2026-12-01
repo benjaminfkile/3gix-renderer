@@ -139,6 +139,21 @@ async fn start(
     let api_key = field(&connection, "apiKey")?;
     let space_id = field(&connection, "spaceId")?;
     let build_id = field(&connection, "buildId")?;
+    // Overrides of the space's client config (`client-compute.md` section
+    // 2.3); empty takes the hub's.
+    let storage_url = field(&connection, "storageUrl")?;
+    let source_storage_url = field(&connection, "sourceStorageUrl")?;
+    for (name, url) in [
+        ("storageUrl", &storage_url),
+        ("sourceStorageUrl", &source_storage_url),
+    ] {
+        let url = url.trim();
+        if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(value::js_error(format!(
+                "connection.{name} must start with http:// or https://"
+            )));
+        }
+    }
     if hub_url.trim().is_empty() || api_key.is_empty() || space_id.trim().is_empty() {
         return Err(value::js_error(
             "hub URL, API key, and space id are required",
@@ -147,10 +162,13 @@ async fn start(
     let options = parse_options(&option_pairs(&options)?).map_err(value::js_error)?;
     let canvas = canvas_of(&target)?;
     let build = build_id.trim();
+    let storage = Some(storage_url.trim()).filter(|u| !u.is_empty());
+    let source = Some(source_storage_url.trim()).filter(|u| !u.is_empty());
     let hub = WebHub::open(
-        Routes::new(&hub_url, None, &space_id),
+        Routes::new(&hub_url, storage, &space_id).with_source_storage(source),
         ApiKey::new(api_key),
         (!build.is_empty()).then_some(build),
+        cache::WebKept::open(space_id.trim()).await,
     )
     .await
     .map_err(|e| value::js_error(format!("{e:#}")))?;

@@ -97,7 +97,8 @@
 //! listed address whose hash differs is deleted), and a newer active build
 //! ([`Fetcher::switch_build`]); its reads go to the local cache, then
 //! storage through the CDN, validated against the key and cached by
-//! address, and a `404` is computed. Input sections are decided the same
+//! address, and a `404` is computed, as is any other failed read (the read is
+//! tried again while the compute runs, `crate::directions`). Input sections are decided the same
 //! way. A hub whose clock reports no origin keeps the directions loop:
 //! directions through [`crate::hub::HubClient`]; `ready` sections from the
 //! local cache ([`gx_worker::DiskCache`]) or the edge (`GET

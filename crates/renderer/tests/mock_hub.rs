@@ -480,6 +480,22 @@ fn with_a_kept_startup_and_the_hub_down_a_view_completes() {
 }
 
 #[test]
+fn storage_answering_502_for_every_read_still_completes_the_view_by_computing() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let cells = matter(&stream_home(&mut connect(&rt, &hub, None)));
+    // Every section is stored now; storage answers `502` for each read.
+    hub.fail_section_reads(true);
+    let mut c = connect(&rt, &hub, None);
+    let world = stream_home(&mut c);
+    assert_eq!(matter(&world), cells);
+    let s = c.fetcher.stats();
+    assert!(s.directions.reads_failed > 0, "{s:?}");
+    assert!(s.directions.sections_computed > 0, "{s:?}");
+    assert_eq!(s.directions.sections_from_storage, 0, "{s:?}");
+}
+
+#[test]
 fn a_newer_active_build_is_switched_to_once_its_description_arrives() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let hub = rt.block_on(MockHub::start(space())).unwrap();

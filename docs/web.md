@@ -9,9 +9,32 @@ from one codebase). The browser-only code is the `web` module
 - `winit` draws on a canvas element instead of a window, and wgpu runs on
   the browser's WebGPU.
 - The hub client (`web::hub`) uses `reqwest`'s wasm client (the browser's
-  `fetch`) for the clock, the build, directions, edge reads, and uploads.
-  Futures run on the page's event loop through `wasm-bindgen-futures`.
-  There is no readiness socket.
+  `fetch`) for the client config, the clock, the build, and uploads, and
+  reads storage through the CDN by URL (`{storageUrl}sections/{address}`,
+  modules, frame records, and from `{sourceStorageUrl}` source tiles,
+  manifests, and epoch indexes) with no API key. Directions are asked only
+  of an old hub whose clock reports no origin. Futures run on the page's
+  event loop through `wasm-bindgen-futures`. There is no readiness socket.
+- Reads without directions (`client-compute.md` sections 1 and 2.4), as
+  natively: once the origin is known the coordinator decides every key
+  from the build (`plan::Plan`), and a shared layer's section is read
+  from memory (the shared resolver), the Cache API, then storage, passes
+  the library validator against its key before it is drawn or cached
+  (`read_order`), and is computed on a `404`. Any other failed read (an
+  error status, a refused section, a network failure) starts the compute
+  at once too; the read is tried again after a backoff while it runs, and
+  whichever arrives first is drawn. `corrections.json` is read every 5
+  minutes with the active build; a listed address reads its later
+  version's object (checked against its hash) or computes when gone, and
+  cached copies a correction replaces are deleted. A newer active build
+  is switched to once its description and epoch indexes arrive.
+- The startup answers (client config, clock origin, active build id,
+  build descriptions, corrections) are kept in a second Cache API cache,
+  `gx-renderer-kept` (keys `/gx-kept/{spaceId}/{name}`), which the size
+  eviction never touches. A page whose kept copy is whole starts without
+  asking the hub and asks again in the background. The connection's
+  optional `storageUrl` and `sourceStorageUrl` override the client
+  config's (`web/config.js` takes them too).
 - `winit` allows one event loop per page, ever. The page's loop (`web::host`)
   is made with the first renderer and runs every later one, so a page can
   destroy a renderer and create another (a React component mounted again).
@@ -30,7 +53,8 @@ from one codebase). The browser-only code is the `web` module
   next call. Jobs run one at a time. Input sections of layers with inputs
   (`client-compute.md` 10.3) are resolved by the shared resolver
   (`gx-worker::resolve`, the same code the desktop runs) through
-  `web::worker::WebPlatform`: `fetch` for directions and streams, the
+  `web::worker::WebPlatform`: the plan, storage reads, and corrected
+  objects (directions and streams for an old hub), the
   Cache API, and the Web Worker. Uploads and check reports carry
   `X-Inputs-Sha256`. The fetcher's own streams of `ready` sections share
   the resolver's flight per address, so a section is downloaded once.
@@ -185,9 +209,12 @@ open both type digits instead.
 - **CORS.** The page sends `GET`, `POST` (directions), and `PUT`
   (uploads) requests with the `X-API-Key`, `X-Layer`, `X-Key`,
   `X-Span-Index`, and `X-Content-Sha256` headers from its own origin, so
-  the hub (and the edge) must answer the preflight and allow that origin,
-  those methods, and those headers. A page cannot send `Expect:
-  100-continue`, so a browser upload always carries its body.
+  the hub must answer the preflight and allow that origin, those methods,
+  and those headers. A page cannot send `Expect: 100-continue`, so a
+  browser upload always carries its body.
+- **Storage.** Reads from `storageUrl` and `sourceStorageUrl` are
+  cross-origin `GET` requests with no custom header: storage (or the CDN
+  in front of it) must allow the page's origin by CORS.
 
 ## Browsers
 

@@ -137,6 +137,9 @@
           apiKey: value("api-key"),
           spaceId: value("space-id"),
           buildId: value("build-id"),
+          // Overrides of the space's client config (docs/web.md).
+          storageUrl: config.storageUrl || "",
+          sourceStorageUrl: config.sourceStorageUrl || "",
         },
         options,
       );
