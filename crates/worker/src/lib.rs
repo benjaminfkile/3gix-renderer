@@ -7,8 +7,8 @@
 //! module and the source tiles the module asks for, all by hash and all
 //! checked, runs `gx_sources` then `gx_compile`, validates the section
 //! with the library validator, and hands it to the renderer at once. A
-//! `missing` section is then offered to the hub once from the bounded
-//! upload lane; a `local` one never leaves the client.
+//! section of a shared layer then waits in the upload queue until storage
+//! has it (section 2.5); an unshared one never leaves the client.
 //!
 //! - [`job`]: the job, the blob kinds, and the checks on every byte read
 //!   and returned, shared by both platforms.
@@ -18,8 +18,9 @@
 //!   both platforms.
 //! - [`resolve`]: input resolution (section 10.3), async over a small
 //!   platform trait, shared by both platforms.
-//! - [`upload`]: the bounded upload lane and the outcome of each offer,
-//!   shared by both platforms.
+//! - [`upload`]: the upload queue over a small storage trait, and the
+//!   outcome of each try, shared by both platforms.
+//! - [`upload_disk`]: the native upload queue's directory (native only).
 //! - [`check`]: the bounded check lane and the outcome of each check,
 //!   shared by both platforms.
 //! - [`cache`]: the native local cache directory (native only).
@@ -43,14 +44,17 @@ pub mod upload;
 pub mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod upload_disk;
 
 pub use check::{CheckJob, CheckLane, CheckOutcome, CHECK_LANE_CAPACITY};
 pub use job::{BlobKind, ComputeJob, Computed, FailureKind, TileRef, WorkerError};
 pub use queue::{ComputeQueue, Lane};
 pub use resolve::{InputDirection, InputResolver, Platform};
-pub use stats::{UploadTicket, WorkerSnapshot, WorkerStats};
+pub use stats::{WorkerSnapshot, WorkerStats};
 pub use upload::{
-    UploadLane, UploadOffer, UploadOutcome, MAX_UPLOADS_IN_FLIGHT, UPLOAD_LANE_CAPACITY,
+    backoff_ms, EntryMeta, MemoryStore, QueueStore, UploadOutcome, UploadQueue,
+    BROWSER_QUEUE_BYTES, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, NATIVE_QUEUE_BYTES,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,3 +64,5 @@ pub use native::{
     default_threads, Blobs, CheckRunner, InputSource, LaneSource, ModuleRunner, PoolWaker,
     Resolver, Uploader, WorkerPool,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use upload_disk::{queue_dir, DiskQueueStore};

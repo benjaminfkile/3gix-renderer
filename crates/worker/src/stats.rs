@@ -1,13 +1,11 @@
 //! Running counts of what the worker did, for the overlay
 //! (`client-compute.md` section 1: sections computed here, modules
-//! loaded; section 2.8: uploads offered, stored, matched, disputed,
-//! dropped, and failed; section 2.6: checks queued, run, skipped, matched,
+//! loaded; sections 2.5 and 2.8: the upload queue, sections sent, already
+//! stored, refused, dropped, and retried, and link requests; section 2.6: checks queued, run, skipped, matched,
 //! disputed, and failed).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-use crate::upload::UploadOutcome;
 
 /// Counters shared by the worker's threads and whoever reports them.
 #[derive(Debug, Default)]
@@ -16,13 +14,16 @@ pub struct WorkerStats {
     module_runs: AtomicU64,
     sections_computed: AtomicU64,
     jobs_failed: AtomicU64,
-    uploads_pending: AtomicU64,
+    uploads_queued: AtomicU64,
+    uploads_queued_bytes: AtomicU64,
     uploads_offered: AtomicU64,
-    uploads_stored: AtomicU64,
-    uploads_matched: AtomicU64,
-    uploads_disputed: AtomicU64,
-    uploads_dropped: AtomicU64,
-    uploads_failed: AtomicU64,
+    uploads_sent: AtomicU64,
+    uploads_already_stored: AtomicU64,
+    uploads_refused: AtomicU64,
+    uploads_dropped_full: AtomicU64,
+    uploads_dropped_build: AtomicU64,
+    uploads_retried: AtomicU64,
+    link_requests: AtomicU64,
     checks_queued: AtomicU64,
     checks_run: AtomicU64,
     checks_skipped: AtomicU64,
@@ -43,20 +44,26 @@ pub struct WorkerSnapshot {
     pub sections_computed: u64,
     /// Jobs that failed.
     pub jobs_failed: u64,
-    /// Offers in the upload lane or being sent.
-    pub uploads_pending: u64,
-    /// Sections put into the upload lane.
+    /// Sections in the upload queue now, waiting or being sent.
+    pub uploads_queued: u64,
+    /// Bytes in the upload queue now.
+    pub uploads_queued_bytes: u64,
+    /// Sections put into the upload queue.
     pub uploads_offered: u64,
-    /// Offers the hub stored (`201`).
-    pub uploads_stored: u64,
-    /// Offers that matched a stored copy (`200`).
-    pub uploads_matched: u64,
-    /// Offers that differed from a stored copy (`202`).
-    pub uploads_disputed: u64,
-    /// Offers dropped from a full lane, never sent.
-    pub uploads_dropped: u64,
-    /// Offers sent that failed. Counted, never retried.
-    pub uploads_failed: u64,
+    /// Sections storage took (`200`).
+    pub uploads_sent: u64,
+    /// Sections the links route answered `stored`: never sent.
+    pub uploads_already_stored: u64,
+    /// Sections the links route refused (`400`, `403`, `409`): dropped.
+    pub uploads_refused: u64,
+    /// Sections dropped from a full queue, never sent.
+    pub uploads_dropped_full: u64,
+    /// Sections dropped because their build is no longer active.
+    pub uploads_dropped_build: u64,
+    /// Failed tries kept for a later try.
+    pub uploads_retried: u64,
+    /// Requests to the links route.
+    pub link_requests: u64,
     /// Checks put into the check lane.
     pub checks_queued: u64,
     /// Checks whose recompute ran.
@@ -73,6 +80,18 @@ pub struct WorkerSnapshot {
     /// the inputs they were computed from as true (`client-compute.md`
     /// section 10.4). Logged and counted, never retried.
     pub inputs_conflicts: u64,
+}
+
+impl WorkerSnapshot {
+    /// The sections of the upload queue that reached an end this session:
+    /// sent, already stored, refused, or dropped.
+    pub fn uploads_done(&self) -> u64 {
+        self.uploads_sent
+            + self.uploads_already_stored
+            + self.uploads_refused
+            + self.uploads_dropped_full
+            + self.uploads_dropped_build
+    }
 }
 
 impl WorkerStats {
@@ -100,24 +119,56 @@ impl WorkerStats {
         }
     }
 
-    /// Records a section put into the upload lane.
+    /// Records a section put into the upload queue.
     pub fn upload_offered(&self) {
         self.uploads_offered.fetch_add(1, Ordering::Relaxed);
-        self.uploads_pending.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records an offer dropped from a full lane.
-    pub fn upload_dropped(&self) {
-        self.uploads_dropped.fetch_add(1, Ordering::Relaxed);
-        self.uploads_pending.fetch_sub(1, Ordering::Relaxed);
+    /// Sets the upload queue's size now: entries and bytes.
+    pub fn set_queued(&self, entries: u64, bytes: u64) {
+        self.uploads_queued.store(entries, Ordering::Relaxed);
+        self.uploads_queued_bytes.store(bytes, Ordering::Relaxed);
     }
 
-    /// Starts sending an offer already counted by
-    /// [`WorkerStats::upload_offered`]; the ticket ends it.
-    pub fn upload_started(self: &Arc<Self>) -> UploadTicket {
-        UploadTicket {
-            stats: Some(Arc::clone(self)),
+    /// Records a section dropped from a full queue.
+    pub fn upload_dropped_full(&self) {
+        self.uploads_dropped_full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a section dropped because its build is no longer active.
+    pub fn upload_dropped_build(&self) {
+        self.uploads_dropped_build.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a section storage took.
+    pub fn upload_sent(&self) {
+        self.uploads_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a section the links route answered `stored`.
+    pub fn upload_already_stored(&self) {
+        self.uploads_already_stored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a section the links route refused with `status`. A `409`
+    /// (other inputs held as true, `client-compute.md` section 10.4) also
+    /// counts as an inputs conflict.
+    pub fn upload_refused(&self, status: u16) {
+        self.uploads_refused.fetch_add(1, Ordering::Relaxed);
+        if status == 409 {
+            tracing::info!("an upload was refused: the hub holds other inputs");
+            self.inputs_conflicts.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Records a failed try kept for later.
+    pub fn upload_retried(&self) {
+        self.uploads_retried.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one request to the links route.
+    pub fn link_requested(&self) {
+        self.link_requests.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records a check put into the check lane.
@@ -158,13 +209,16 @@ impl WorkerStats {
             module_runs: l(&self.module_runs),
             sections_computed: l(&self.sections_computed),
             jobs_failed: l(&self.jobs_failed),
-            uploads_pending: l(&self.uploads_pending),
+            uploads_queued: l(&self.uploads_queued),
+            uploads_queued_bytes: l(&self.uploads_queued_bytes),
             uploads_offered: l(&self.uploads_offered),
-            uploads_stored: l(&self.uploads_stored),
-            uploads_matched: l(&self.uploads_matched),
-            uploads_disputed: l(&self.uploads_disputed),
-            uploads_dropped: l(&self.uploads_dropped),
-            uploads_failed: l(&self.uploads_failed),
+            uploads_sent: l(&self.uploads_sent),
+            uploads_already_stored: l(&self.uploads_already_stored),
+            uploads_refused: l(&self.uploads_refused),
+            uploads_dropped_full: l(&self.uploads_dropped_full),
+            uploads_dropped_build: l(&self.uploads_dropped_build),
+            uploads_retried: l(&self.uploads_retried),
+            link_requests: l(&self.link_requests),
             checks_queued: l(&self.checks_queued),
             checks_run: l(&self.checks_run),
             checks_skipped: l(&self.checks_skipped),
@@ -173,76 +227,5 @@ impl WorkerStats {
             checks_failed: l(&self.checks_failed),
             inputs_conflicts: l(&self.inputs_conflicts),
         }
-    }
-
-    fn upload_finished(&self, outcome: UploadOutcome) {
-        self.uploads_pending.fetch_sub(1, Ordering::Relaxed);
-        let counter = match outcome {
-            UploadOutcome::Stored => &self.uploads_stored,
-            UploadOutcome::Matched => &self.uploads_matched,
-            UploadOutcome::Disputed => &self.uploads_disputed,
-            UploadOutcome::Failed => &self.uploads_failed,
-            UploadOutcome::Conflict => {
-                tracing::info!("an upload was refused: the hub holds other inputs");
-                &self.inputs_conflicts
-            }
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// One upload being sent. [`UploadTicket::finish`] records the outcome;
-/// a ticket dropped unfinished counts as a failed upload.
-#[derive(Debug)]
-pub struct UploadTicket {
-    stats: Option<Arc<WorkerStats>>,
-}
-
-impl UploadTicket {
-    /// Records the outcome of the upload.
-    pub fn finish(mut self, outcome: UploadOutcome) {
-        if let Some(s) = self.stats.take() {
-            s.upload_finished(outcome);
-        }
-    }
-}
-
-impl Drop for UploadTicket {
-    fn drop(&mut self) {
-        if let Some(s) = self.stats.take() {
-            s.upload_finished(UploadOutcome::Failed);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tickets_count_pending_and_outcomes() {
-        let s = WorkerStats::new();
-        for _ in 0..4 {
-            s.upload_offered();
-        }
-        let a = s.upload_started();
-        let b = s.upload_started();
-        let c = s.upload_started();
-        assert_eq!(s.snapshot().uploads_pending, 4);
-        a.finish(UploadOutcome::Matched);
-        b.finish(UploadOutcome::Disputed);
-        drop(c);
-        s.upload_dropped();
-        let n = s.snapshot();
-        assert_eq!(
-            (
-                n.uploads_pending,
-                n.uploads_matched,
-                n.uploads_disputed,
-                n.uploads_failed,
-                n.uploads_dropped
-            ),
-            (0, 1, 1, 1, 1)
-        );
     }
 }

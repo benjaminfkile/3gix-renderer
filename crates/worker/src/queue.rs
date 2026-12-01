@@ -27,7 +27,7 @@ pub enum Lane {
     /// Computing a section for a wanted key.
     Compute,
     /// Offering a computed `missing` section to the hub
-    /// ([`crate::UploadLane`]).
+    /// ([`crate::UploadQueue`]).
     Upload,
     /// Checking a downloaded section by computing it again.
     Check,

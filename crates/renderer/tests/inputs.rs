@@ -157,7 +157,7 @@ fn fetch(fetcher: &mut Fetcher, cells: &[CellKey]) {
             }
         }
     }
-    while fetcher.stats().worker.uploads_pending > 0 {
+    while fetcher.stats().worker.uploads_queued > 0 {
         assert!(start.elapsed() < Duration::from_secs(120), "uploads hang");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -222,7 +222,7 @@ fn a_409_is_counted_and_not_retried() {
     let keys = cells().len() as u64 + 1;
     assert_eq!(h.inputs_refused, keys, "{h:?}");
     assert_eq!(w.inputs_conflicts, h.inputs_refused, "{w:?}");
-    assert_eq!(w.uploads_failed, 0, "{w:?}");
+    assert_eq!((w.uploads_retried, w.uploads_refused), (0, keys), "{w:?}");
     assert_eq!(h.uploads_stored, keys + 1, "matter and frames only: {h:?}");
 }
 

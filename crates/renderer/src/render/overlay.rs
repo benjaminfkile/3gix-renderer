@@ -68,20 +68,26 @@ pub struct MatterStats {
     pub module_runs: u64,
     /// Distinct modules the worker has loaded.
     pub modules_loaded: u64,
-    /// Offers in the upload lane or being sent.
-    pub uploads_pending: u64,
-    /// Sections offered to the upload lane.
+    /// Sections in the upload queue now, waiting or being sent.
+    pub uploads_queued: u64,
+    /// Bytes in the upload queue now.
+    pub uploads_queued_bytes: u64,
+    /// Sections put into the upload queue.
     pub uploads_offered: u64,
-    /// Offers the hub stored (`201`).
-    pub uploads_stored: u64,
-    /// Offers that matched a stored copy (`200`).
-    pub uploads_matched: u64,
-    /// Offers that differed from a stored copy (`202`).
-    pub uploads_disputed: u64,
-    /// Offers dropped from a full lane.
-    pub uploads_dropped: u64,
-    /// Offers that failed (counted, never retried; drawing never waits).
-    pub uploads_failed: u64,
+    /// Sections storage took (`200`).
+    pub uploads_sent: u64,
+    /// Sections the links route answered `stored`, never sent.
+    pub uploads_already_stored: u64,
+    /// Sections the links route refused (`400`, `403`, `409`).
+    pub uploads_refused: u64,
+    /// Sections dropped from a full queue.
+    pub uploads_dropped_full: u64,
+    /// Sections dropped because their build is no longer active.
+    pub uploads_dropped_build: u64,
+    /// Failed tries kept for a later try.
+    pub uploads_retried: u64,
+    /// Requests to the links route.
+    pub link_requests: u64,
     /// Downloads chosen and queued for a check.
     pub checks_queued: u64,
     /// Checks whose recompute ran.
@@ -123,13 +129,16 @@ impl MatterStats {
             sections_computed: s.worker.sections_computed,
             module_runs: s.worker.module_runs,
             modules_loaded: s.worker.modules_loaded,
-            uploads_pending: s.worker.uploads_pending,
+            uploads_queued: s.worker.uploads_queued,
+            uploads_queued_bytes: s.worker.uploads_queued_bytes,
             uploads_offered: s.worker.uploads_offered,
-            uploads_stored: s.worker.uploads_stored,
-            uploads_matched: s.worker.uploads_matched,
-            uploads_disputed: s.worker.uploads_disputed,
-            uploads_dropped: s.worker.uploads_dropped,
-            uploads_failed: s.worker.uploads_failed,
+            uploads_sent: s.worker.uploads_sent,
+            uploads_already_stored: s.worker.uploads_already_stored,
+            uploads_refused: s.worker.uploads_refused,
+            uploads_dropped_full: s.worker.uploads_dropped_full,
+            uploads_dropped_build: s.worker.uploads_dropped_build,
+            uploads_retried: s.worker.uploads_retried,
+            link_requests: s.worker.link_requests,
             checks_queued: s.worker.checks_queued,
             checks_run: s.worker.checks_run,
             checks_skipped: s.worker.checks_skipped,
@@ -252,8 +261,8 @@ impl OverlayInfo {
             m.sections_computed
         ));
         lines.push(format!(
-            "uploads pending {}  modules loaded {}",
-            m.uploads_pending, m.modules_loaded
+            "uploads queued {}  modules loaded {}",
+            m.uploads_queued, m.modules_loaded
         ));
         #[cfg(feature = "memory-report")]
         if let Some((live, tiles)) = m.memory_bytes {
@@ -389,18 +398,21 @@ mod tests {
                 sections_computed: 4,
                 module_runs: 8,
                 modules_loaded: 2,
-                uploads_pending: 1,
+                uploads_queued: 1,
                 uploads_offered: 3,
-                uploads_stored: 3,
-                uploads_matched: 0,
-                uploads_disputed: 0,
+                uploads_sent: 3,
+                uploads_queued_bytes: 0,
+                uploads_already_stored: 0,
+                uploads_refused: 0,
+                uploads_dropped_full: 0,
+                uploads_dropped_build: 0,
+                uploads_retried: 0,
+                link_requests: 1,
                 checks_queued: 2,
                 checks_run: 2,
                 checks_skipped: 0,
                 checks_matched: 2,
                 checks_disputed: 0,
-                uploads_dropped: 0,
-                uploads_failed: 0,
                 directions_requests: 5,
                 frame_step_p95_ms: None,
                 #[cfg(feature = "memory-report")]
@@ -440,7 +452,7 @@ mod tests {
         assert_eq!(l[10], "cells done 20  with sections 11  1048576 B");
         assert_eq!(l[11], "rtt first 0.250 s  last 0.043 s");
         assert_eq!(l[12], "sections streamed 36 (cache 6)  computed here 4");
-        assert_eq!(l[13], "uploads pending 1  modules loaded 2");
+        assert_eq!(l[13], "uploads queued 1  modules loaded 2");
         assert_eq!(l.len(), 14);
     }
 
@@ -469,7 +481,7 @@ mod tests {
         assert_eq!(l[10], "cells done 0  with sections 0  0 B");
         assert_eq!(l[11], "rtt first -  last -");
         assert_eq!(l[12], "sections streamed 0 (cache 0)  computed here 0");
-        assert_eq!(l[13], "uploads pending 0  modules loaded 0");
+        assert_eq!(l[13], "uploads queued 0  modules loaded 0");
         assert_eq!(format_stops(-3.0), "-3");
         assert_eq!(format_stops(0.5), "0.5");
         assert_eq!(format_stops(-0.001), "0");

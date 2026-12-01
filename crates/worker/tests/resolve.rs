@@ -10,8 +10,7 @@ use gx_core::sha256::sha256;
 use gx_core::units::Meters;
 use gx_worker::resolve::block_on;
 use gx_worker::{
-    CheckOutcome, ComputeJob, Computed, InputDirection, InputResolver, Platform, UploadOutcome,
-    WorkerError,
+    CheckOutcome, ComputeJob, Computed, InputDirection, InputResolver, Platform, WorkerError,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -338,7 +337,6 @@ fn checks_and_409() {
     let check = block_on(InputResolver::new().compute(&fake, &fake.job("reader"), 0.0)).unwrap();
     assert_eq!(check.inputs_sha256, wanted.inputs_sha256);
     assert!(check.inputs_sha256.is_some());
-    assert_eq!(UploadOutcome::from_status(409), UploadOutcome::Conflict);
     assert_eq!(CheckOutcome::from_status(409), CheckOutcome::Conflict);
 }
 

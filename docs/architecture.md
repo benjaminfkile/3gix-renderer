@@ -36,10 +36,10 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `resolve` | Input resolution, written once as async code over a small platform trait: `gx_inputs`, then memory, cache, directions, stream or compute per input, one flight per address, `X-Inputs-Sha256`, computed `missing` inputs offered; a blocking executor for the native pool | `client-compute.md` 2.8, 10.3, 10.4 |
 | `native` | The pool of worker threads running modules with `gx-module-host` (default: cores minus two, at least one), fetching by hash with single flight per name, caching, handing sections over, then offering `missing` sections to the upload lane | `client-compute.md` 1, 4 |
 | `queue` | The work order: the three lanes (computes, uploads, checks) and the compute queue, highest priority first, reprioritized and pruned by the wanted set | `client-compute.md` 2.8 |
-| `upload` | The upload lane: bounded at 64, oldest dropped when full, one try per offer, and the outcome of each status (`201` stored, `200` matched, `202` disputed) | `client-compute.md` 2.5, 2.8 |
+| `upload` | The upload queue over a small storage trait (`QueueStore`, `MemoryStore`), its 1 GB and 256 MB caps, oldest dropped when full, retries after 2, 4, 8 s up to 5 min, entries of other builds dropped, and the outcome of each try; `upload_disk` is the native queue directory | `client-compute.md` 2.5, 2.8 |
 | `check` | The check lane: bounded at 32, a new check skipped when full, and the outcome of each status (`200` match, `202` disputed) | `client-compute.md` 2.6, 2.8 |
 | `cache` | The native local cache directory, keyed by kind and hash or address, evicted least recently used by size (default 20 GB) | `client-compute.md` 6 |
-| `stats` | Counters for the overlay: modules loaded, module runs, sections computed, uploads pending, offered, stored, matched, disputed, dropped, failed; checks queued, run, skipped, matched, disputed, failed | |
+| `stats` | Counters for the overlay: modules loaded, module runs, sections computed, the upload queue (entries and bytes), uploads offered, sent, already stored, refused, dropped full, dropped for an old build, retried, link requests; checks queued, run, skipped, matched, disputed, failed | |
 
 `renderer` modules:
 
@@ -103,8 +103,10 @@ which decides from the build), sections streamed from the edge, read from
 storage (`sections_from_storage`), and read from the local cache,
 `corrections_applied`, `hub_requests` (every request sent to the hub, by
 route), sections computed here, module
-runs, modules loaded, and uploads pending, offered, stored, matched,
-disputed, dropped, and failed, and checks queued, run, skipped, matched,
+runs, modules loaded, the upload queue (`uploads_queued`,
+`uploads_queued_bytes`) and uploads offered, sent, already stored,
+refused, dropped full, dropped for an old build, and retried, and
+`link_requests`, and checks queued, run, skipped, matched,
 and disputed. `--no-overlay`
 leaves out the text, the frame markers, and the lines, so only matter is
 in the image.
@@ -448,12 +450,20 @@ the module by hash (local cache first, every byte checked against its
 hash), runs `gx_sources`, resolves the ids through the layer's manifest
 (fetched by hash), fetches and checks each tile, runs `gx_compile`,
 validates the section with the library validator, hands it to the renderer
-at once, and caches it. A `missing` section then enters the upload lane
-(`client-compute.md` 2.5 and 2.8): at most 64 offers, the oldest dropped
-when full, each sent once with `PUT .../section/{address}` and `X-Layer`,
-`X-Key`, `X-Span-Index`, `X-Content-Sha256` (and natively `Expect:
-100-continue`). A failure is counted and never retried, and uploads never
-delay a result reaching the renderer. A `local` section is never offered.
+at once, and caches it. A section of a shared layer then enters the
+upload queue (`client-compute.md` 2.5 and 2.8; `gx_worker::upload`): on
+disk beside the cache directory natively (`{cache}-uploads/{space}`, 1 GB,
+survives restarts), in memory in the browser (256 MB); the oldest entry is
+dropped and counted when full. The sender asks `POST .../upload-links` for
+up to 64 entries due now, then sends each with `PUT url` and exactly the
+link's headers straight to storage, at most 4 in flight, on the async
+runtime (natively) or the page's event loop (browser). Storage `200`,
+`stored` (a different hash is reported through the check route), and
+`refused` `400`, `403`, `409` end an entry; anything else is tried again
+after 2, 4, 8 seconds and so on up to 5 minutes. Entries of a build that is
+no longer active are dropped, and nothing is sent at a compute budget of 0.
+Uploads never delay a result reaching the renderer. An unshared section is
+never queued. The hub's `PUT .../section/{address}` is no longer used.
 Natively the modules run on a pool of threads with `gx-module-host`
 (1 GiB and 60 s per call); in the browser in a dedicated Web Worker with
 the browser's `WebAssembly` (`docs/web.md`).

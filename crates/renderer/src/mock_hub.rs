@@ -23,6 +23,25 @@
 //!   does not hash to the header or the library validator rejects it, and
 //!   `201` once stored. `Expect: 100-continue` is answered with `100
 //!   Continue` before the body is read.
+//! - `POST /space/{s}/build/{b}/upload-links` (section 2.5): `429` for
+//!   the whole request after [`MockHub::limit_links`]; per section, in
+//!   order, `refused` `403` for a revoked key, `400` for an unknown layer,
+//!   a bad key, a key the layer is `empty` for, or an address that is not
+//!   the one the fields name, `403` for an unshared layer, `409` while
+//!   [`MockHub::refuse_inputs`] holds for a layer with inputs (and `400`
+//!   without `inputsSha256`), `stored` with the stored hash, else `link`
+//!   to `{url}/storage/staging/{issuedUtcMs}-{permit}` with an expiry
+//!   ([`MockHub::set_link_ttl_ms`]) and a signature in its query, and the
+//!   header `x-amz-checksum-sha256` (the SHA-256, base64).
+//! - `PUT /storage/staging/{name}?expires=..&signature=..` (storage, no
+//!   API key): checks the link as storage does: the signature over the
+//!   object name, the expiry, and the checksum header; the expiry against
+//!   now; and the header against the body's SHA-256. Any failure is `403`
+//!   and stores nothing. A good upload is taken in at once, as the hub's
+//!   intake would: validated against the permit's key and stored at its
+//!   address (counted in `uploads_stored`; a stored address counts a match
+//!   or a dispute instead), then `200`. Never answered once
+//!   [`MockHub::hold_uploads`] was called.
 //! - `POST /space/{s}/build/{b}/section/{address}/check` (section 2.6)
 //!   with body `{"sha256"}` and the headers of 2.5 but `X-Content-Sha256`:
 //!   `403` for a revoked key or an unshared layer, `400` as for uploads,
@@ -301,6 +320,17 @@ pub struct MockCounts {
     pub inputs_headers: u64,
     /// Uploads and checks answered `409` ([`MockHub::refuse_inputs`]).
     pub inputs_refused: u64,
+    /// Links requests answered (`429` included).
+    pub link_requests: u64,
+    /// Links signed.
+    pub links_signed: u64,
+    /// Sections the links route answered `stored`.
+    pub links_stored: u64,
+    /// Uploads storage refused: a bad or expired link, or bytes that do
+    /// not match it.
+    pub staging_refused: u64,
+    /// Uploads storage took with a good link.
+    pub staging_accepted: u64,
 }
 
 #[derive(Default)]
@@ -327,6 +357,11 @@ struct Counters {
     checks_refused: AtomicU64,
     inputs_headers: AtomicU64,
     inputs_refused: AtomicU64,
+    link_requests: AtomicU64,
+    links_signed: AtomicU64,
+    links_stored: AtomicU64,
+    staging_refused: AtomicU64,
+    staging_accepted: AtomicU64,
 }
 
 /// One stored section.
@@ -361,6 +396,54 @@ struct Space {
     /// Uploads and checks of layers with inputs are answered `409`, as
     /// the hub does when it holds other inputs as true (section 10.4).
     refusing_inputs: bool,
+    /// How long a link works, milliseconds (negative: already expired).
+    link_ttl_ms: i64,
+    /// Links requests answered before `429`.
+    link_limit: u64,
+    /// Links requests answered so far.
+    link_answers: u64,
+    /// Permits by id: the section a link may upload.
+    permits: BTreeMap<String, Permit>,
+    /// The next permit id.
+    next_permit: u64,
+}
+
+/// What a signed link may upload (`client-compute.md` section 2.5).
+#[derive(Clone, Debug)]
+struct Permit {
+    address: String,
+    key: ChunkKey,
+}
+
+/// The mock storage's signing secret: made up, and only ever local.
+const LINK_SECRET: &str = "mock-link-secret";
+
+/// The header a link requires (the SHA-256, base64), as the hub's signer.
+pub const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
+
+/// Standard base64 with padding.
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn link_signature(name: &str, expires: i64, checksum: &str) -> String {
+    to_hex(&sha256(
+        format!("{LINK_SECRET}\n{name}\n{expires}\n{checksum}").as_bytes(),
+    ))
 }
 
 /// Tells the mock which key a client reads at an address
@@ -477,6 +560,11 @@ impl MockHub {
                 report_limit: u64::MAX,
                 check_rate: None,
                 refusing_inputs: false,
+                link_ttl_ms: 3_600_000,
+                link_limit: u64::MAX,
+                link_answers: 0,
+                permits: BTreeMap::new(),
+                next_permit: 0,
             }),
             layers,
             options,
@@ -536,8 +624,21 @@ impl MockHub {
         self.state.space.lock().expect("space").revoked = true;
     }
 
-    /// Holds every later upload: the request is read and the connection
-    /// kept open without an answer for as long as the mock runs.
+    /// Signs every later link to work for `ms` milliseconds (negative:
+    /// already expired when signed). One hour by default.
+    pub fn set_link_ttl_ms(&self, ms: i64) {
+        self.state.space.lock().expect("space").link_ttl_ms = ms;
+    }
+
+    /// Answers every links request after the first `requests` with `429`,
+    /// as the hub does for a key over its hourly limit.
+    pub fn limit_links(&self, requests: u64) {
+        self.state.space.lock().expect("space").link_limit = requests;
+    }
+
+    /// Holds every later upload to storage: the request is read and the
+    /// connection kept open without an answer for as long as the mock
+    /// runs.
     pub fn hold_uploads(&self) {
         self.state.space.lock().expect("space").holding = true;
     }
@@ -699,6 +800,11 @@ impl MockHub {
             frame_record_reads: l(&c.frame_record_reads),
             inputs_headers: l(&c.inputs_headers),
             inputs_refused: l(&c.inputs_refused),
+            link_requests: l(&c.link_requests),
+            links_signed: l(&c.links_signed),
+            links_stored: l(&c.links_stored),
+            staging_refused: l(&c.staging_refused),
+            staging_accepted: l(&c.staging_accepted),
         }
     }
 }
@@ -880,6 +986,19 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
             };
         }
     }
+    if head.method == "PUT" {
+        if let Some(name) = head.path.strip_prefix("/storage/") {
+            if state.space.lock().expect("space").holding {
+                let c = &state.counters;
+                let _held = Held(&c.uploads_held);
+                let now = c.uploads_held.fetch_add(1, Ordering::SeqCst) + 1;
+                c.most_uploads_held.fetch_max(now, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            let status = staging_put(&state, name, &head, &body);
+            return respond(&mut stream, status, &[NO_STORE], b"").await;
+        }
+    }
     let route = hub_route(&head.method, &path, &format!("/space/{}", o.space_id));
     *state
         .hub_requests
@@ -950,6 +1069,10 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
             let (status, answer) = directions(&state, &body);
             json(&mut stream, status, &answer).await
         }
+        "POST" if path == format!("{build}/upload-links") => {
+            let (status, answer) = upload_links(&state, &body);
+            json(&mut stream, status, &answer).await
+        }
         "POST" if path.starts_with(&format!("{build}/section/")) && path.ends_with("/check") => {
             let address = &path[build.len() + "/section/".len()..path.len() - "/check".len()];
             let (status, answer) = check(&state, address, &head, &body);
@@ -997,6 +1120,7 @@ fn hub_route(method: &str, path: &str, space: &str) -> &'static str {
         ("GET", "/build/active") => "build/active",
         ("POST", r) if r.ends_with("/directions") => "directions",
         ("POST", r) if r.ends_with("/check") => "check",
+        ("POST", r) if r.ends_with("/upload-links") => "upload-links",
         ("PUT", _) => "upload",
         ("GET", r) if r.starts_with("/build/") => "build",
         _ => "other",
@@ -1367,6 +1491,180 @@ fn directions(state: &State, body: &[u8]) -> (&'static str, serde_json::Value) {
         "200 OK",
         serde_json::json!({ "originUtcMs": origin, "results": results }),
     )
+}
+
+/// Answers a links request (`client-compute.md` section 2.5), in the
+/// hub's order of checks.
+fn upload_links(state: &State, body: &[u8]) -> (&'static str, serde_json::Value) {
+    let c = &state.counters;
+    c.link_requests.fetch_add(1, Ordering::SeqCst);
+    let Ok(req) = serde_json::from_slice::<crate::protocol::LinksRequest>(body) else {
+        return (
+            "400 Bad Request",
+            refusal("the body is not a links request"),
+        );
+    };
+    if req.sections.len() > gx_worker::LINK_BATCH {
+        return ("400 Bad Request", refusal("too many sections"));
+    }
+    let mut space = state.space.lock().expect("space");
+    space.link_answers += 1;
+    if space.link_answers > space.link_limit {
+        return ("429 Too Many Requests", refusal("over the link limit"));
+    }
+    let origin = space.origin.unwrap_or(0);
+    let build = build_description(state);
+    let owners = exclusive_owners(state);
+    let now = now_utc_ms();
+    let mut results = Vec::with_capacity(req.sections.len());
+    for r in &req.sections {
+        let refused = |status: u16, reason: &str| {
+            c.uploads_refused.fetch_add(1, Ordering::SeqCst);
+            crate::protocol::LinkResult {
+                address: r.address.clone(),
+                result: "refused".into(),
+                status: Some(status),
+                reason: Some(reason.into()),
+                ..Default::default()
+            }
+        };
+        if space.revoked {
+            results.push(refused(403, "the key is revoked"));
+            continue;
+        }
+        let Some(l) = state.layers.iter().find(|l| l.id == r.layer) else {
+            results.push(refused(400, "unknown layer"));
+            continue;
+        };
+        let Ok(key) = r.key.parse::<ChunkKey>() else {
+            results.push(refused(400, "not a chunk key"));
+            continue;
+        };
+        if is_empty_for(l, &key, &owners)
+            || to_hex(&address_of(&build, l, &key, origin, r.span_index).3) != r.address
+        {
+            results.push(refused(400, "the address does not match"));
+            continue;
+        }
+        if !l.shared {
+            results.push(refused(403, "the layer is unshared"));
+            continue;
+        }
+        if !l.inputs.is_empty() {
+            if !r
+                .inputs_sha256
+                .as_deref()
+                .is_some_and(gx_worker::job::is_hex_name)
+            {
+                results.push(refused(400, "inputsSha256 is missing"));
+                continue;
+            }
+            c.inputs_headers.fetch_add(1, Ordering::SeqCst);
+            if space.refusing_inputs {
+                c.inputs_refused.fetch_add(1, Ordering::SeqCst);
+                results.push(refused(409, "the inputs are not the ones held as true"));
+                continue;
+            }
+        }
+        let Some(hash) = gx_worker::job::parse_hash(&r.sha256) else {
+            results.push(refused(400, "sha256 is not a hash"));
+            continue;
+        };
+        if let Some(stored) = space.sections.get(&r.address) {
+            c.links_stored.fetch_add(1, Ordering::SeqCst);
+            results.push(crate::protocol::LinkResult {
+                address: r.address.clone(),
+                result: "stored".into(),
+                sha256: Some(to_hex(&stored.sha256)),
+                ..Default::default()
+            });
+            continue;
+        }
+        space.next_permit += 1;
+        let id = format!("p{}", space.next_permit);
+        let name = format!("staging/{now:013}-{id}");
+        let expires = now + space.link_ttl_ms;
+        let checksum = base64(&hash);
+        let url = format!(
+            "{}/storage/{name}?expires={expires}&signature={}",
+            state.base_url,
+            link_signature(&name, expires, &checksum)
+        );
+        space.permits.insert(
+            id,
+            Permit {
+                address: r.address.clone(),
+                key,
+            },
+        );
+        c.links_signed.fetch_add(1, Ordering::SeqCst);
+        results.push(crate::protocol::LinkResult {
+            address: r.address.clone(),
+            result: "link".into(),
+            url: Some(url),
+            headers: Some(BTreeMap::from([(CHECKSUM_HEADER.to_string(), checksum)])),
+            expires_utc_ms: Some(expires),
+            ..Default::default()
+        });
+    }
+    (
+        "200 OK",
+        serde_json::to_value(crate::protocol::LinksResponse { results }).expect("serializes"),
+    )
+}
+
+/// A `PUT` to storage with a link (module docs): checks the link the way
+/// storage does, then takes the upload in. Returns the status line.
+fn staging_put(state: &State, target: &str, head: &Head, body: &[u8]) -> &'static str {
+    let c = &state.counters;
+    let refuse = || {
+        c.staging_refused.fetch_add(1, Ordering::SeqCst);
+        "403 Forbidden"
+    };
+    let (name, query) = target.split_once('?').unwrap_or((target, ""));
+    let name = name.split('?').next().unwrap_or(name);
+    let q: BTreeMap<&str, &str> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+    let (Some(expires), Some(signature), Some(checksum)) = (
+        q.get("expires").and_then(|e| e.parse::<i64>().ok()),
+        q.get("signature"),
+        head.header(CHECKSUM_HEADER),
+    ) else {
+        return refuse();
+    };
+    if !name.starts_with("staging/")
+        || link_signature(name, expires, checksum) != *signature
+        || expires < now_utc_ms()
+        || base64(&sha256(body)) != checksum
+    {
+        return refuse();
+    }
+    let Some(id) = name.rsplit('-').next() else {
+        return refuse();
+    };
+    let mut space = state.space.lock().expect("space");
+    let Some(permit) = space.permits.remove(id) else {
+        return refuse();
+    };
+    c.staging_accepted.fetch_add(1, Ordering::SeqCst);
+    // Intake (section 2.5), at once.
+    if let Some(stored) = space.sections.get_mut(&permit.address) {
+        if stored.sha256 == sha256(body) {
+            stored.matches += 1;
+            c.uploads_matched.fetch_add(1, Ordering::SeqCst);
+        } else {
+            c.uploads_disputed.fetch_add(1, Ordering::SeqCst);
+        }
+        return "200 OK";
+    }
+    if gx_core::validate(&permit.key.to_string(), body).is_err() {
+        c.uploads_refused.fetch_add(1, Ordering::SeqCst);
+        return "200 OK";
+    }
+    space
+        .sections
+        .insert(permit.address, Stored::new(body.to_vec()));
+    c.uploads_stored.fetch_add(1, Ordering::SeqCst);
+    "200 OK"
 }
 
 /// Applies an upload (`client-compute.md` section 2.5), in the hub's order

@@ -12,7 +12,7 @@
 //! - [`cache`]: the local cache in the Cache API.
 //! - [`worker`]: modules run in a dedicated Web Worker.
 //! - [`fetch`]: the client loop (directions, streams, compute, and the
-//!   upload lane) on the page's event loop.
+//!   upload queue) on the page's event loop.
 //! - [`app`]: the canvas frame loop, driving the [`crate::api::Api`].
 //! - [`host`]: the page's one event loop, which runs every renderer the
 //!   page creates, one after another or side by side.
