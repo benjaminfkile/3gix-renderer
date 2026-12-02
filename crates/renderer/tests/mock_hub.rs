@@ -1027,8 +1027,17 @@ fn check_tasks_are_asked_held_at_most_four_and_reported_once_each() {
         assert_eq!(hub.check_tasks_waiting(), tasks.len() - 4);
         assert_eq!(hub.hub_requests()["check-tasks"] as usize, asked_before + 1);
     }
-    let handed = (tasks.len() - hub.check_tasks_waiting()) as u64;
-    let s = b.fetcher.stats().worker;
+    // Past 10 s the client may ask again while this reads, so the hub's
+    // count and the client's are compared once they hold still.
+    let until = Instant::now() + Duration::from_secs(10);
+    let (handed, s) = loop {
+        let handed = (tasks.len() - hub.check_tasks_waiting()) as u64;
+        let s = b.fetcher.stats().worker;
+        if s.check_tasks_received == handed || Instant::now() > until {
+            break (handed, s);
+        }
+        b.fetcher.wait_for_events(Duration::from_millis(50));
+    };
     assert_eq!(s.check_tasks_received, handed, "{s:?}");
     assert!(
         s.checks_reported >= 4 && s.checks_reported <= handed,
