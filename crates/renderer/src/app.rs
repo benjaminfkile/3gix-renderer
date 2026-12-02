@@ -451,6 +451,7 @@ impl HeadlessStats {
             "uploads_dropped_build": m.uploads_dropped_build,
             "uploads_retried": m.uploads_retried,
             "link_requests": m.link_requests,
+            "upload_link_holds": m.upload_link_holds,
             "directions_requests": m.directions_requests,
             "first_round_trip_seconds": m.first_round_trip,
             "last_round_trip_seconds": m.last_round_trip,

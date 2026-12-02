@@ -1,7 +1,8 @@
 //! The upload queue end to end against the mock hub and its mock storage
 //! (`client-compute.md` sections 2.5 and 2.8): links in batches, uploads
 //! straight to storage with the link's headers, retries, and the queue on
-//! disk across a restart.
+//! disk across a restart, and the whole lane held while the links route
+//! answers `429`.
 
 mod common;
 
@@ -279,4 +280,80 @@ fn nothing_is_sent_at_a_compute_budget_of_0() {
         f.stats().worker.uploads_queued == 0
     });
     assert_eq!(f.stats().worker.uploads_sent, 10);
+}
+
+/// The brief's case: the key is over its link limit for 20 s while new
+/// sections keep arriving due at once. The lane holds (2, 4, 8, 16 s), so
+/// only a handful of links requests reach the hub in those 20 s, none of
+/// them counts a try, and everything is sent once links come back.
+#[test]
+fn a_429_from_the_links_route_holds_the_whole_lane() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let f = connect(&rt, &hub, None);
+    let all = jobs(&f, &hub, 200);
+    let limited_ms = 20_000;
+    hub.limit_links_for(limited_ms, None);
+    let start = Instant::now();
+    // A new section every 100 ms for the 20 s, each due at once.
+    for (job, bytes) in &all {
+        f.offer_upload(job, bytes);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let left = Duration::from_millis(limited_ms as u64).saturating_sub(start.elapsed());
+    std::thread::sleep(left);
+    let during = hub.counts().link_requests;
+    let s = f.stats().worker;
+    eprintln!(
+        "links requests during {} s of 429: {during}; {s:?}",
+        limited_ms / 1000
+    );
+    assert!(during <= 6, "at most a handful of links requests: {during}");
+    assert!(
+        s.upload_link_holds >= 1 && s.upload_link_holds <= during,
+        "{s:?}"
+    );
+    assert_eq!((s.uploads_sent, s.uploads_retried), (0, 0), "{s:?}");
+    wait_until("everything is sent once links come back", 60, || {
+        f.stats().worker.uploads_queued == 0
+    });
+    let s = f.stats().worker;
+    let n = hub.counts();
+    eprintln!(
+        "all sent {:?} after the start, {} links requests in all",
+        start.elapsed(),
+        n.link_requests
+    );
+    assert_eq!((s.uploads_sent, s.uploads_retried), (200, 0), "{s:?}");
+    assert_eq!(n.uploads_stored, 200, "{n:?}");
+}
+
+/// The hub's `Retry-After` sets the hold instead of the doubling.
+#[test]
+fn retry_after_sets_the_hold() {
+    assert_eq!(renderer::hub::retry_after_ms(" 7 "), Some(7_000));
+    assert_eq!(renderer::hub::retry_after_ms("soon"), None);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let f = connect(&rt, &hub, None);
+    let all = jobs(&f, &hub, 3);
+    hub.limit_links_for(4_500, Some(3));
+    let start = Instant::now();
+    for (job, bytes) in &all {
+        f.offer_upload(job, bytes);
+    }
+    wait_until("sent once links come back", 30, || {
+        f.stats().worker.uploads_queued == 0
+    });
+    let elapsed = start.elapsed();
+    let n = hub.counts();
+    eprintln!(
+        "sent after {elapsed:?} with {} links requests",
+        n.link_requests
+    );
+    // Asked at 0 and 3 s (both 429), then at 6 s: the doubling alone
+    // would have asked at 0, 2, and 6 s.
+    assert_eq!(n.link_requests, 3, "{n:?}");
+    assert!(elapsed >= Duration::from_secs(6), "{elapsed:?}");
+    assert_eq!(f.stats().worker.upload_link_holds, 2);
 }

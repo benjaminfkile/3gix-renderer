@@ -59,6 +59,8 @@ pub struct UploadCounters {
     pub uploads_retried: u64,
     /// Requests to the links route.
     pub link_requests: u64,
+    /// Holds of the whole upload lane: links requests answered `429`.
+    pub upload_link_holds: u64,
     /// Uploads the links route refused with `409` (section 10.4).
     pub inputs_conflicts: u64,
 }
@@ -77,6 +79,7 @@ impl UploadCounters {
         snapshot.uploads_dropped_build = self.uploads_dropped_build;
         snapshot.uploads_retried = self.uploads_retried;
         snapshot.link_requests = self.link_requests;
+        snapshot.upload_link_holds = self.upload_link_holds;
         snapshot.inputs_conflicts += self.inputs_conflicts;
         snapshot
     }
@@ -94,6 +97,7 @@ impl UploadCounters {
             uploads_dropped_build: n("uploadsDroppedBuild"),
             uploads_retried: n("uploadsRetried"),
             link_requests: n("linkRequests"),
+            upload_link_holds: n("uploadLinkHolds"),
             inputs_conflicts: n("inputsConflicts"),
         }
     }

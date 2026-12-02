@@ -53,8 +53,8 @@ pub use queue::{ComputeQueue, Lane};
 pub use resolve::{InputDirection, InputResolver, Platform};
 pub use stats::{WorkerSnapshot, WorkerStats};
 pub use upload::{
-    backoff_ms, EntryMeta, MemoryStore, QueueStore, UploadOutcome, UploadQueue,
-    BROWSER_QUEUE_BYTES, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, NATIVE_QUEUE_BYTES,
+    backoff_ms, EntryMeta, LinkHold, MemoryStore, QueueStore, UploadOutcome, UploadQueue,
+    BROWSER_QUEUE_BYTES, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, MIN_RETRY_AFTER_MS, NATIVE_QUEUE_BYTES,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

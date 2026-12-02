@@ -26,10 +26,15 @@
 // batches of up to LINK_BATCH entries due now, all of one build, then
 // PUT url with exactly the link's headers, at most MAX_IN_FLIGHT at once.
 // stored: done (a different hash is reported through the check route);
-// refused with 400, 403, or 409: dropped; anything else, 429, a failed
-// or timed out PUT, or a network failure: tried again after 2, 4, 8
-// seconds and so on up to 5 minutes. The same rules as the native queue
-// (crates/worker/src/upload.rs).
+// refused with 400, 403, or 409: dropped; anything else, a failed or
+// timed out PUT, or a network failure: tried again after 2, 4, 8 seconds
+// and so on up to 5 minutes. A 429 from the links route is the key's
+// limit, not a section's: the batch goes back without counting a try and
+// the whole lane holds, asking for no links until the hold ends: 2
+// seconds, doubling with each 429 in a row up to 5 minutes, or the hub's
+// Retry-After (at least MIN_RETRY_AFTER_MS) when it sends one; the first
+// answer that is not 429 clears it. The same rules as the native queue
+// (crates/worker/src/upload.rs, LinkHold).
 //
 // The logic is createUploader, exported so scripts/upload-worker-check.mjs
 // can run it under Node with a fake IndexedDB and a fake fetch.
@@ -44,6 +49,8 @@ export const MAX_IN_FLIGHT = 4;
 export const FIRST_RETRY_MS = 2_000;
 /** The longest wait between tries, milliseconds (5 minutes). */
 export const MAX_RETRY_MS = 300_000;
+/** The shortest hold a Retry-After header sets, milliseconds. */
+export const MIN_RETRY_AFTER_MS = 1_000;
 /** The longest one PUT may take, milliseconds, as natively. */
 export const PUT_TIMEOUT_MS = 120_000;
 /** How often the counters go to the page, milliseconds. */
@@ -63,6 +70,7 @@ export const COUNTERS = [
     "uploadsDroppedBuild",
     "uploadsRetried",
     "linkRequests",
+    "uploadLinkHolds",
     "inputsConflicts",
 ];
 
@@ -70,6 +78,12 @@ export const COUNTERS = [
 export function backoffMs(tries) {
     const shift = Math.min(Math.max(tries - 1, 0), 20);
     return Math.min(FIRST_RETRY_MS * 2 ** shift, MAX_RETRY_MS);
+}
+
+/** A Retry-After header's delay in seconds as milliseconds, or null. */
+export function retryAfterMs(value) {
+    if (typeof value !== "string" || !/^\s*\d+\s*$/.test(value)) return null;
+    return Number(value.trim()) * 1_000;
 }
 
 function hex(buffer) {
@@ -197,6 +211,10 @@ export async function createUploader({ store, fetch, subtle, now, cap = QUEUE_BY
     let linking = false;
     let inFlight = 0;
     const slotWaiters = [];
+    // The lane's hold after 429 from the links route: 429s in a row, and
+    // the hold's end (UTC milliseconds).
+    let limitedInARow = 0;
+    let heldUntil = 0;
     // Pushes in order, so the oldest entry is the first queued.
     let pushing = Promise.resolve();
 
@@ -357,6 +375,8 @@ export async function createUploader({ store, fetch, subtle, now, cap = QUEUE_BY
         const build = batch[0].buildId;
         counts.linkRequests += 1;
         let results = null;
+        let limited = false;
+        let retryAfter = null;
         try {
             const sections = batch.map((m) => {
                 const s = { address: m.address, layer: m.layer, key: m.key, spanIndex: m.spanIndex, sha256: m.sha256 };
@@ -368,7 +388,10 @@ export async function createUploader({ store, fetch, subtle, now, cap = QUEUE_BY
                 headers: apiHeaders(),
                 body: JSON.stringify({ sections }),
             });
-            if (resp.status >= 200 && resp.status < 300) {
+            if (resp.status === 429) {
+                limited = true;
+                retryAfter = retryAfterMs(resp.headers?.get?.("Retry-After"));
+            } else if (resp.status >= 200 && resp.status < 300) {
                 const answer = await resp.json();
                 if (Array.isArray(answer.results) && answer.results.length === batch.length) {
                     results = answer.results;
@@ -377,6 +400,17 @@ export async function createUploader({ store, fetch, subtle, now, cap = QUEUE_BY
         } catch {
             results = null;
         }
+        if (limited) {
+            // The key is over its link limit: hold the whole lane, and
+            // put the batch back without counting a try.
+            limitedInARow += 1;
+            heldUntil = now() + (retryAfter === null ? backoffMs(limitedInARow) : Math.max(retryAfter, MIN_RETRY_AFTER_MS));
+            counts.uploadLinkHolds += 1;
+            for (const m of batch) taken.delete(m.seq);
+            return { uploads: Promise.resolve() };
+        }
+        limitedInARow = 0;
+        heldUntil = 0;
         if (results === null) {
             for (const m of batch) await finish(m.seq, "retry");
             return { uploads: Promise.resolve() };
@@ -412,7 +446,7 @@ export async function createUploader({ store, fetch, subtle, now, cap = QUEUE_BY
      * batch may start as soon as this one's uploads have all started.
      */
     async function pump() {
-        if (!config || budget === 0 || linking) return;
+        if (!config || budget === 0 || linking || now() < heldUntil) return;
         linking = true;
         let started = null;
         try {

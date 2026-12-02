@@ -36,10 +36,10 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `resolve` | Input resolution, written once as async code over a small platform trait: `gx_inputs`, then memory, cache, directions, stream or compute per input, one flight per address, `X-Inputs-Sha256`, computed `missing` inputs offered; a blocking executor for the native pool | `client-compute.md` 2.8, 10.3, 10.4 |
 | `native` | The pool of worker threads running modules with `gx-module-host` (default: cores minus two, at least one), fetching by hash with single flight per name, caching, handing sections over, then offering `missing` sections to the upload lane | `client-compute.md` 1, 4 |
 | `queue` | The work order: the three lanes (computes, uploads, checks) and the compute queue, highest priority first, reprioritized and pruned by the wanted set | `client-compute.md` 2.8 |
-| `upload` | The upload queue over a small storage trait (`QueueStore`, `MemoryStore`), its 1 GB and 256 MB caps, oldest dropped when full, retries after 2, 4, 8 s up to 5 min, entries of other builds dropped, and the outcome of each try; `upload_disk` is the native queue directory | `client-compute.md` 2.5, 2.8 |
+| `upload` | The upload queue over a small storage trait (`QueueStore`, `MemoryStore`), its 1 GB and 256 MB caps, oldest dropped when full, retries after 2, 4, 8 s up to 5 min, the lane's hold after a `429` from the links route (`LinkHold`), entries of other builds dropped, and the outcome of each try; `upload_disk` is the native queue directory | `client-compute.md` 2.5, 2.8 |
 | `check` | The check lane: bounded at 4 (the most check tasks a client holds), a new check skipped when full, a waiting check removed when its task is dropped, and the outcome of each status (`200` match, `202` disputed) | `client-compute.md` 2.6, 2.8 |
 | `cache` | The native local cache directory, keyed by kind and hash or address, evicted least recently used by size (default 20 GB) | `client-compute.md` 6 |
-| `stats` | Counters for the overlay: modules loaded, module runs, sections computed, the upload queue (entries and bytes), uploads offered, sent, already stored, refused, dropped full, dropped for an old build, retried, link requests; check tasks received, checks queued, run, skipped, reported, matched, disputed, failed | |
+| `stats` | Counters for the overlay: modules loaded, module runs, sections computed, the upload queue (entries and bytes), uploads offered, sent, already stored, refused, dropped full, dropped for an old build, retried, link requests, holds of the upload lane; check tasks received, checks queued, run, skipped, reported, matched, disputed, failed | |
 
 `renderer` modules:
 
@@ -105,8 +105,9 @@ storage (`sections_from_storage`), and read from the local cache,
 route), sections computed here, module
 runs, modules loaded, the upload queue (`uploads_queued`,
 `uploads_queued_bytes`) and uploads offered, sent, already stored,
-refused, dropped full, dropped for an old build, and retried, and
-`link_requests`, and `check_tasks_received`, checks queued, run,
+refused, dropped full, dropped for an old build, and retried,
+`link_requests`, `upload_link_holds` (links requests answered `429`, each
+holding the whole upload lane), and `check_tasks_received`, checks queued, run,
 skipped, reported (`checks_reported`), matched, disputed, and failed
 (`checks_failed`). `--no-overlay`
 leaves out the text, the frame markers, and the lines, so only matter is
@@ -478,7 +479,14 @@ storage, at most 4 in flight, on the async runtime (natively) or in the
 upload Web Worker (browser), which also computes the SHA-256. Storage `200`,
 `stored` (a different hash is reported through the check route), and
 `refused` `400`, `403`, `409` end an entry; anything else is tried again
-after 2, 4, 8 seconds and so on up to 5 minutes. Entries of a build that is
+after 2, 4, 8 seconds and so on up to 5 minutes. A `429` from the links
+route is the key's limit, not a section's: the batch goes back without
+counting a try and the whole lane holds (`gx_worker::LinkHold`, the same
+rule in the upload Web Worker), asking for no links until the hold ends:
+2 seconds, doubling with each `429` in a row up to 5 minutes, or the
+hub's `Retry-After` (at least 1 second) when it sends one; the first
+answer that is not `429` clears it, and each hold is counted
+(`upload_link_holds`). Entries of a build that is
 no longer active are dropped, and nothing is sent at a compute budget of 0.
 Uploads never delay a result reaching the renderer. An unshared section is
 never queued. The hub's `PUT .../section/{address}` is no longer used.

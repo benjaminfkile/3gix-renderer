@@ -1,7 +1,8 @@
 #!/bin/sh
 # The performance budget on a real stack (rendering.md section 5.3): runs the
-# benchmark views B1 to B4 headless, each with a fresh cache directory, in
-# real time, then checks their statistics against rendering.md section 5.2
+# benchmark views B1 to B4 headless, each with a fresh cache directory and
+# a fresh upload queue (`cache-<view>-uploads`, beside the cache), in real
+# time, then checks their statistics against rendering.md section 5.2
 # and the committed baseline perf/baseline.json (tools/perf-budget). Prints
 # one line per view and one overall line for the commit message, and exits
 # non-zero on any breach.
@@ -27,7 +28,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keep) keep=$2; shift ;;
         --baseline) baseline=$2; shift ;;
-        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "perf-budget: unknown argument $1" >&2; exit 2 ;;
     esac
     shift
@@ -49,7 +50,7 @@ fi
 # rendering.md section 5.1: the start picked by rule, not timed, from its
 # own fresh cache. It is a frame and a unit vector in its axes; @+<m> is a
 # height above whatever surface is drawn on that line.
-rm -rf "$out/cache-pick"
+rm -rf "$out/cache-pick" "$out/cache-pick-uploads"
 mkdir -p "$out/cache-pick"
 if ! dir=$(./target/release/gx-renderer --print-benchmark-start \
     --cache-dir "$out/cache-pick" 2>"$out/pick.log"); then
@@ -57,7 +58,7 @@ if ! dir=$(./target/release/gx-renderer --print-benchmark-start \
     echo "perf-budget: picking the benchmark start failed" >&2
     exit 1
 fi
-rm -rf "$out/cache-pick"
+rm -rf "$out/cache-pick" "$out/cache-pick-uploads"
 echo "perf-budget: start $dir"
 view_args() {
     case "$1" in
@@ -69,7 +70,9 @@ view_args() {
 }
 
 for v in B1 B2 B3 B4; do
-    rm -rf "$out/cache-$v"
+    # A clean start: no cache and no upload queue from an earlier run, so
+    # the view's statistics are its own.
+    rm -rf "$out/cache-$v" "$out/cache-$v-uploads"
     mkdir -p "$out/cache-$v"
     # A run that does not settle in time still writes its statistics, and the
     # check below reports it; its exit status is not the verdict.
@@ -78,7 +81,7 @@ for v in B1 B2 B3 B4; do
         $(view_args "$v") --cache-dir "$out/cache-$v" --wait-ready-seconds 60 \
         --screenshot "$out/$v.png" --stats-json "$out/$v.json" \
         >"$out/$v.log" 2>&1 || true
-    rm -rf "$out/cache-$v"
+    rm -rf "$out/cache-$v" "$out/cache-$v-uploads"
 done
 
 ./target/release/perf-budget "$out" --baseline "$baseline"
