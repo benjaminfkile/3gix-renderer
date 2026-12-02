@@ -37,9 +37,9 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `native` | The pool of worker threads running modules with `gx-module-host` (default: cores minus two, at least one), fetching by hash with single flight per name, caching, handing sections over, then offering `missing` sections to the upload lane | `client-compute.md` 1, 4 |
 | `queue` | The work order: the three lanes (computes, uploads, checks) and the compute queue, highest priority first, reprioritized and pruned by the wanted set | `client-compute.md` 2.8 |
 | `upload` | The upload queue over a small storage trait (`QueueStore`, `MemoryStore`), its 1 GB and 256 MB caps, oldest dropped when full, retries after 2, 4, 8 s up to 5 min, entries of other builds dropped, and the outcome of each try; `upload_disk` is the native queue directory | `client-compute.md` 2.5, 2.8 |
-| `check` | The check lane: bounded at 32, a new check skipped when full, and the outcome of each status (`200` match, `202` disputed) | `client-compute.md` 2.6, 2.8 |
+| `check` | The check lane: bounded at 4 (the most check tasks a client holds), a new check skipped when full, and the outcome of each status (`200` match, `202` disputed) | `client-compute.md` 2.6, 2.8 |
 | `cache` | The native local cache directory, keyed by kind and hash or address, evicted least recently used by size (default 20 GB) | `client-compute.md` 6 |
-| `stats` | Counters for the overlay: modules loaded, module runs, sections computed, the upload queue (entries and bytes), uploads offered, sent, already stored, refused, dropped full, dropped for an old build, retried, link requests; checks queued, run, skipped, matched, disputed, failed | |
+| `stats` | Counters for the overlay: modules loaded, module runs, sections computed, the upload queue (entries and bytes), uploads offered, sent, already stored, refused, dropped full, dropped for an old build, retried, link requests; check tasks received, checks queued, run, skipped, reported, matched, disputed, failed | |
 
 `renderer` modules:
 
@@ -106,8 +106,8 @@ route), sections computed here, module
 runs, modules loaded, the upload queue (`uploads_queued`,
 `uploads_queued_bytes`) and uploads offered, sent, already stored,
 refused, dropped full, dropped for an old build, and retried, and
-`link_requests`, and checks queued, run, skipped, matched,
-and disputed. `--no-overlay`
+`link_requests`, and `check_tasks_received`, checks queued, run,
+skipped, reported (`checks_reported`), matched, and disputed. `--no-overlay`
 leaves out the text, the frame markers, and the lines, so only matter is
 in the image.
 
@@ -496,29 +496,37 @@ and a finished request sends the next. Uploads used to wait until no
 compute waited; a burst of computes then overflowed the lane and most
 offers were dropped, so the hub never filled.
 
-Checks (`client-compute.md` 2.6 and 2.8, `gx_worker::check`): random
-checks need the `checkRate` that only directions carried, so a client
-deciding from the build makes none; check tasks from the hub replace them
-in a later wave. In the directions loop, when a
-`ready` section of a cell or a surface tile arrives from the edge or the
-local cache, the coordinator chooses it for a check with probability
-`checkRate`, from its own random source seeded once per run (never from
-the address; it never affects bytes). The job is built without another
-request: the module and manifest from the build's layer config, the span
-index by the rule of 2.4 from the time the key was asked about
-(`protocol::check_job`). The check lane holds at most 32; a new check
-into a full lane is skipped. Checks run only when no compute and no
-upload waits: natively the recompute runs on a pool thread and the
+Checks (`client-compute.md` 2.6 and 2.8, `check_tasks`,
+`gx_worker::check`): the hub hands out check tasks; the client chooses
+nothing to check itself (the seeded random choice and `checkRate` are
+gone). Both clients ask `POST .../check-tasks` with `max` 4 minus the
+tasks they hold and `near` the 16 highest-priority wanted cells and
+surface tiles (`directions::Coordinator::near_keys`), only once the
+view wants a cell or a tile and while no compute for the view waits
+(natively the pool's waiting computes, in the browser the page's job
+queue) and no key of the view is in flight (a read in flight can still
+miss and turn into a compute), with computing on and the origin known,
+at most once every 10 seconds, and 60 seconds after an empty answer. A
+task (`{layer, key, spanIndex}`) is built from the build the normal way:
+`plan::Plan::check_task_job` (the epoch layer's manifest of the task's
+span included), or `protocol::check_task_job` without a plan
+(`BuildDescription::layer_job`, slots and frame records included). It
+goes into the check lane (at most 4), which runs only when no compute
+and no upload waits: natively the recompute runs on a pool thread and
+the report on the tokio runtime; in the browser the recompute runs in
+the Web Worker when it is idle and no compute waits (uploads there run
+in the upload Web Worker and do not hold it back). Inputs are resolved
+as for a compute, and the report
 `POST .../section/{address}/check` (body `{"sha256"}`, headers `X-Layer`,
-`X-Key`, `X-Span-Index`) on the tokio runtime; in the browser the
-recompute runs in the Web Worker when it is idle and no compute waits
-(uploads there run in the upload Web Worker and do not hold it back).
-When the recomputed hash differs from the drawn bytes, the computed
-section takes their place for that address and hash
-(`directions::Coordinator::replace`): the key completes again with it,
-whatever the hub answers. Layers with source epochs are not checked: the
-renderer has no epoch index reader, so each such check is counted as
-skipped.
+`X-Key`, `X-Span-Index`, and `X-Inputs-Sha256` for a layer with inputs)
+is sent once per task. A task that cannot be built (an unshared layer, a
+layer the build lacks) is counted as skipped and dropped. When the hub
+answers `disputed`, the computed section takes the stored one's place
+for that address (`directions::Coordinator::replace`): a read of the
+address (not a correction's object) draws the computed section, and a
+cell or tile the view still wants completes again with it. The counts
+are `check_tasks_received`, `checks_reported`, `checks_matched`, and
+`checks_disputed` (with `checks_queued`, `checks_run`, `checks_skipped`).
 
 The local cache (`client-compute.md` 6) holds modules, manifests, tiles,
 and sections keyed by kind and hash or address. Natively it is a

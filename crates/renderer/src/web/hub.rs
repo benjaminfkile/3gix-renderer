@@ -573,6 +573,41 @@ impl WebHub {
         Ok(Some(body.to_vec()))
     }
 
+    /// Asks for at most `max` check tasks near `near`
+    /// (`client-compute.md` section 2.6): `POST .../check-tasks` on the
+    /// active build. The answer's tasks with a well formed key, possibly
+    /// none; any status but `200` is an error.
+    pub async fn check_tasks(
+        &self,
+        max: usize,
+        near: &[ChunkKey],
+    ) -> Result<Vec<crate::protocol::CheckTask>> {
+        let body = serde_json::to_vec(&crate::protocol::CheckTasksRequest {
+            max,
+            near: near.iter().map(|k| k.to_string()).collect(),
+        })?;
+        let resp = self
+            .http
+            .post(self.routes.check_tasks(self.build_id()))
+            .header(API_KEY_HEADER, self.api_key.expose())
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("check tasks: {}", e.without_url()))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(anyhow!("check tasks: status {status}"));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("check tasks: {}", e.without_url()))?;
+        let answer: crate::protocol::CheckTasksResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow!("check tasks: decoding the answer: {e}"))?;
+        Ok(answer.tasks())
+    }
+
     /// Reports the hash of a recomputed section for `job` once
     /// (`client-compute.md` section 2.6). Returns the status: `200` match,
     /// `202` disputed, or a refusal (`403`, `404`, `429`).

@@ -21,10 +21,9 @@
 //! failure): the read is then tried again after a backoff while the
 //! compute runs, and whichever arrives first is drawn, the other dropped.
 //! With computing off a failed read backs off as streams do. A key the plan cannot decide yet (an epoch index
-//! not read) is held for a backoff. Without a plan (the browser) the
-//! coordinator asks the hub for directions as described below. Random
-//! checks need the `checkRate` only directions carry, so a client with a
-//! plan makes none.
+//! not read) is held for a backoff. Without a plan (a hub that has not
+//! set the origin) the coordinator asks the hub for directions as
+//! described below.
 //!
 //! # The work list (`client-compute.md` section 2.8)
 //!
@@ -100,17 +99,15 @@
 //!
 //! # Checks (`client-compute.md` sections 2.6, "On the client", and 2.8)
 //!
-//! When a `ready` section of a cell or a surface tile arrives (from the
-//! edge or the local cache), the coordinator draws a number from its own
-//! random source, seeded once per client run ([`Coordinator::set_check_seed`])
-//! and never from the address, and with probability `checkRate` returns an
-//! [`Action::Check`]. The driver builds the job from the build config and
-//! queues it in its check lane. When the recomputed hash differs from the
-//! drawn one, the driver calls [`Coordinator::replace`]: the computed
-//! section takes the place of the drawn one for that address and hash
-//! (the key completes again with it, as a computed section would),
-//! whatever the hub answers. The random source only chooses what to check;
-//! it never touches bytes.
+//! The coordinator chooses nothing to check: the hub hands out check
+//! tasks ([`crate::check_tasks`]), and the drivers ask for them with the
+//! highest-priority wanted keys ([`Coordinator::near_keys`]). When a
+//! task's recompute differs from the stored section (the hub answers
+//! `disputed`), the driver calls [`Coordinator::replace`]: the computed
+//! section takes the place of the stored one at that address from then
+//! on. A read of that address (a stored or `ready` section, not a
+//! correction's object) arrives as the computed section, and a key the
+//! view wants that is not in flight completes again with it.
 
 use crate::plan::Plan;
 use crate::protocol::{Direction, DirectionsResponse, MAX_DIRECTION_KEYS};
@@ -276,19 +273,6 @@ pub enum Action {
         /// SHA-256 of its bytes.
         correction: Option<(String, [u8; 32])>,
     },
-    /// Recompute the `ready` section at `address`, whose drawn bytes hash
-    /// to `sha256`, in the check lane, report the hash to the hub, and if
-    /// it differs call [`Coordinator::replace`].
-    Check {
-        /// The key.
-        key: ChunkKey,
-        /// The layer's index in the build.
-        layer: usize,
-        /// The address.
-        address: [u8; 32],
-        /// SHA-256 of the bytes drawn.
-        sha256: [u8; 32],
-    },
     /// The key is complete.
     Complete(Completion),
     /// The key can never complete.
@@ -450,13 +434,9 @@ pub struct Coordinator {
     answers: BTreeMap<ChunkKey, Vec<Direction>>,
     origin_utc_ms: Option<i64>,
     stats: DirectionStats,
-    /// `checkRate` of each `ready` slot, by key and layer.
-    check_rates: BTreeMap<(ChunkKey, usize), f64>,
-    /// The check source's state (SplitMix64).
-    check_state: u64,
-    /// Sections computed here in place of drawn ones that differed, by
-    /// address and the hash of the drawn bytes.
-    replaced: BTreeMap<([u8; 32], [u8; 32]), Arrived>,
+    /// Sections a check computed here in place of stored ones that
+    /// differed, by address.
+    replaced: BTreeMap<[u8; 32], Arrived>,
     /// The build's overlay layers, by index.
     overlay_layers: BTreeSet<usize>,
     /// The hidden layers, by index.
@@ -560,48 +540,53 @@ impl Coordinator {
         self.answers.clear();
     }
 
-    /// Seeds the random source that chooses which downloads to check.
-    /// Called once per client run; the seed never affects any bytes.
-    pub fn set_check_seed(&mut self, seed: u64) {
-        self.check_state = seed;
-    }
-
-    /// A number in `[0, 1)` from the check source (SplitMix64).
-    fn check_draw(&mut self) -> f64 {
-        self.check_state = self.check_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.check_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Puts `computed`, recomputed by a check, in place of the drawn
-    /// section of `key`'s `layer` at `address` whose bytes hash to
-    /// `sha256`. The key completes again with it: at once if it is still
-    /// in flight, else through a new request whose `ready` answer for
-    /// that address and hash takes the computed section instead of
-    /// streaming.
+    /// Puts `computed`, recomputed by a check task, in place of the
+    /// stored section of `key`'s `layer` at `address`, which differs from
+    /// it (`client-compute.md` section 2.6, "On the client"). Every later
+    /// read of that address takes the computed section; a read in flight
+    /// does when it arrives. A key the view wants that is not in flight
+    /// completes again with it; a key nobody wants is not fetched for it.
     pub fn replace(
         &mut self,
         key: ChunkKey,
         layer: usize,
         address: [u8; 32],
-        sha256: [u8; 32],
         computed: Arrived,
         now: f64,
     ) -> Vec<Action> {
-        self.replaced.insert((address, sha256), computed.clone());
+        let _ = layer;
+        self.replaced.insert(address, computed);
         let mut out = Vec::new();
-        if let Some(slot) = self.slot_mut(&key, layer) {
-            if let Slot::Done(_) = slot {
-                *slot = Slot::Done(computed);
-            }
+        if self.keys.contains_key(&key) || !self.wanted.contains_key(&key) {
             return out;
         }
-        self.request(key, now);
+        self.finished.remove(&key);
+        self.start(key, now);
         self.finish_if_done(&key, &mut out);
         out
+    }
+
+    /// The sections computed in place of stored ones so far
+    /// ([`Coordinator::replace`]).
+    pub fn replaced(&self) -> usize {
+        self.replaced.len()
+    }
+
+    /// `true` when the wanted set holds a cell or a surface tile.
+    pub fn wants_view_keys(&self) -> bool {
+        (self.wanted.keys()).any(|k| matches!(k, ChunkKey::Cell(_) | ChunkKey::Surface(_)))
+    }
+
+    /// At most `n` wanted cells and surface tiles, highest priority first
+    /// (ties in key order): the `near` keys of a check-tasks request
+    /// (`client-compute.md` section 2.6).
+    pub fn near_keys(&self, n: usize) -> Vec<ChunkKey> {
+        let mut keys: Vec<(&ChunkKey, f64)> = (self.wanted.iter())
+            .filter(|(k, _)| matches!(k, ChunkKey::Cell(_) | ChunkKey::Surface(_)))
+            .map(|(k, p)| (k, *p))
+            .collect();
+        keys.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        keys.into_iter().take(n).map(|(k, _)| *k).collect()
     }
 
     /// The universe's origin, once a directions response or the plan has
@@ -1046,7 +1031,17 @@ impl Coordinator {
         if *slot != Slot::Reading(address) {
             return out;
         }
+        // A section a check replaced is drawn in its computed version,
+        // unless this read is a correction's object.
+        let replaced = match &work {
+            Some((_, None)) => self.replaced.get(&address).cloned(),
+            _ => None,
+        };
         match result {
+            StreamResult::Bytes(_, _) if replaced.is_some() => {
+                *slot = Slot::Done(replaced.expect("matched"));
+                self.stats.sections_computed += 1;
+            }
             StreamResult::Bytes(bytes, origin) => {
                 *slot = Slot::Done(bytes);
                 match origin {
@@ -1232,19 +1227,18 @@ impl Coordinator {
             *slot = match d {
                 _ if hidden => Slot::Empty,
                 Direction::Empty => Slot::Empty,
-                Direction::Ready {
-                    address,
-                    sha256,
-                    check_rate,
-                } => {
-                    if let Some(computed) = self.replaced.get(&(address, sha256)) {
+                Direction::Ready { address, sha256 } => {
+                    if let Some(computed) = self.replaced.get(&address) {
                         self.stats.sections_computed += 1;
                         Slot::Done(computed.clone())
                     } else {
-                        self.check_rates.insert((*key, layer), check_rate);
                         streams.push((*key, layer, address, sha256));
                         Slot::StreamQueued(address, sha256)
                     }
+                }
+                Direction::Stored(job) if self.replaced.contains_key(&job.address) => {
+                    self.stats.sections_computed += 1;
+                    Slot::Done(self.replaced[&job.address].clone())
                 }
                 Direction::Stored(job) => {
                     let address = job.address;
@@ -1321,16 +1315,6 @@ impl Coordinator {
                     Origin::Edge => self.stats.sections_streamed += 1,
                     Origin::Cache => self.stats.sections_cached += 1,
                     Origin::Computed => self.stats.sections_computed += 1,
-                }
-                let rate = self.check_rates.remove(&(*key, layer)).unwrap_or(0.0);
-                let checkable = !matches!(key, ChunkKey::Registry) && origin != Origin::Computed;
-                if checkable && rate > 0.0 && self.check_draw() < rate {
-                    out.push(Action::Check {
-                        key: *key,
-                        layer,
-                        address,
-                        sha256,
-                    });
                 }
             }
             StreamResult::NotFound | StreamResult::Failed(_) => {
@@ -1599,7 +1583,6 @@ mod tests {
             state: "ready".into(),
             address: Some(hex(a)),
             sha256: Some(hex(a + 100)),
-            check_rate: Some(0.25),
             ..RawDirection::default()
         }
     }
@@ -2072,9 +2055,6 @@ mod tests {
                         streams.push((*key, *layer, *address, *sha256));
                     }
                     Action::Complete(done) => completed.push(done.key),
-                    // Chosen at the answer's `checkRate`; runs below
-                    // everything wanted and starts nothing here.
-                    Action::Check { .. } => {}
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -2316,56 +2296,30 @@ mod tests {
         );
     }
 
-    /// Streams `n` cells whose one layer is `ready` at `rate` and returns
-    /// how many were chosen for a check.
-    fn checks_chosen(rate: f64, n: u32, seed: u64) -> usize {
+    #[test]
+    fn near_keys_are_the_highest_priority_cells_and_tiles() {
         let mut c = Coordinator::new();
-        c.set_check_seed(seed);
-        let mut chosen = 0;
-        for i in 0..n {
-            let k = cell(i);
-            c.request(k, 0.0);
-            c.poll(0.0);
-            let mut r = ready("a", 1);
-            r.check_rate = Some(rate);
-            c.directions_done(&[k], answer(vec![(k, vec![r])]), 0.0);
-            c.poll(0.0);
-            let a = c.stream_done(
-                &k,
-                0,
-                [1; 32],
-                [101; 32],
-                StreamResult::Bytes(bytes(1), Origin::Edge),
-                0.0,
-            );
-            chosen += a
-                .iter()
-                .filter(|a| matches!(a, Action::Check { .. }))
-                .count();
-            assert!(a.iter().any(|a| matches!(a, Action::Complete(_))));
-        }
-        chosen
+        c.request(ChunkKey::Registry, 0.0);
+        c.set_wanted_cells([(cell_key(1), 3.0), (cell_key(2), 9.0)], 0.0);
+        c.set_wanted_surfaces([(tile_key(1), 5.0)], 0.0);
+        assert_eq!(
+            c.near_keys(16),
+            vec![
+                ChunkKey::Cell(cell_key(2)),
+                ChunkKey::Surface(tile_key(1)),
+                ChunkKey::Cell(cell_key(1))
+            ]
+        );
+        assert_eq!(c.near_keys(1), vec![ChunkKey::Cell(cell_key(2))]);
     }
 
     #[test]
-    fn rate_zero_never_checks_and_rate_one_always_does() {
-        assert_eq!(checks_chosen(0.0, 200, 1), 0);
-        assert_eq!(checks_chosen(1.0, 200, 1), 200);
-        let half = checks_chosen(0.5, 400, 7);
-        assert!((150..250).contains(&half), "{half}");
-        // The choice is the client's own, not the address's.
-        assert_ne!(checks_chosen(0.5, 64, 1), checks_chosen(0.5, 64, 2));
-    }
-
-    #[test]
-    fn a_differing_check_replaces_the_drawn_section() {
+    fn a_disputed_check_is_drawn_in_the_clients_version() {
         let mut c = Coordinator::new();
-        let k = cell(1);
-        c.request(k, 0.0);
+        let k = ChunkKey::Cell(cell_key(1));
+        c.set_wanted_cells([(cell_key(1), 9.0)], 0.0);
         c.poll(0.0);
-        let mut r = ready("a", 1);
-        r.check_rate = Some(1.0);
-        c.directions_done(&[k], answer(vec![(k, vec![r])]), 0.0);
+        c.directions_done(&[k], answer(vec![(k, vec![ready("a", 1)])]), 0.0);
         c.poll(0.0);
         let a = c.stream_done(
             &k,
@@ -2375,29 +2329,62 @@ mod tests {
             StreamResult::Bytes(bytes(1), Origin::Edge),
             0.0,
         );
-        assert_eq!(
-            a[0],
-            Action::Check {
-                key: k,
-                layer: 0,
-                address: [1; 32],
-                sha256: [101; 32]
-            }
-        );
-        let Action::Complete(done) = &a[1] else {
-            panic!()
+        let Some(Action::Complete(done)) = a.last() else {
+            panic!("{a:?}")
         };
         assert_eq!(done.sections, vec![bytes(1)]);
-        // The recompute differs: the key completes again with it, from
-        // the kept answer, without streaming.
-        assert!(c
-            .replace(k, 0, [1; 32], [101; 32], bytes(2), 1.0)
-            .is_empty());
+        // A check task's recompute of that address differs: the key the
+        // view still wants completes again with it, from the kept answer,
+        // without streaming.
+        assert!(c.replace(k, 0, [1; 32], bytes(2), 1.0).is_empty());
         let a = c.poll(1.0);
         let Some(Action::Complete(done)) = a.last() else {
             panic!("{a:?}")
         };
         assert_eq!(done.sections, vec![bytes(2)]);
         assert!(!a.iter().any(|a| matches!(a, Action::Stream { .. })));
+        assert_eq!(c.replaced(), 1);
+    }
+
+    #[test]
+    fn a_replaced_key_nobody_wants_is_not_fetched() {
+        let mut c = Coordinator::new();
+        let k = ChunkKey::Cell(cell_key(4));
+        assert!(c.replace(k, 0, [4; 32], bytes(2), 0.0).is_empty());
+        assert!(c.poll(0.0).is_empty());
+        assert!(!c.contains(&k));
+    }
+
+    #[test]
+    fn a_read_of_a_replaced_address_takes_the_computed_section() {
+        let mut c = Coordinator::new();
+        c.set_plan(one_layer_plan());
+        let k = ChunkKey::Cell(cell_key(1));
+        c.request(k, 0.0);
+        let a = c.poll(0.0);
+        let Some(Action::Read { address, .. }) = a.first().cloned() else {
+            panic!("{a:?}")
+        };
+        // Replaced while the read is in flight: the read's bytes are not
+        // drawn.
+        assert!(c.replace(k, 0, address, bytes(7), 0.0).is_empty());
+        let a = c.read_done(
+            &k,
+            0,
+            address,
+            StreamResult::Bytes(bytes(1), Origin::Edge),
+            0.0,
+        );
+        let Some(Action::Complete(done)) = a.last() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(done.sections, vec![bytes(7)]);
+        // Asked again, it is not read at all.
+        c.request(k, 1.0);
+        let a = c.poll(1.0);
+        let Some(Action::Complete(done)) = a.last() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(done.sections, vec![bytes(7)]);
     }
 }

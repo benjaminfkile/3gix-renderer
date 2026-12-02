@@ -4,9 +4,10 @@
 //!
 //! Implements the wire side of `client-compute.md` sections 2.2 (layer
 //! config), 2.3 (client routes), 2.4 (directions: `ready`, `missing`,
-//! `local`, `empty`), 2.5 (the upload headers), and 2.6 (the check body
-//! and headers, and the job that recomputes a `ready` section from the
-//! layer config, [`check_job`]), and section 10 for layers with inputs:
+//! `local`, `empty`), 2.5 (the upload headers), and 2.6 (check tasks,
+//! [`CheckTasksRequest`] and [`CheckTasksResponse`], the check body and
+//! headers, and the job that recomputes a task's section from the build,
+//! [`check_task_job`]), and section 10 for layers with inputs:
 //! the config's input slots ([`InputSlot`]), slot values and identities
 //! (10.5, [`BuildDescription::slots`]), the job of an input at the input
 //! span (10.3, [`BuildDescription::input_job`]), and `X-Inputs-Sha256` on
@@ -470,6 +471,14 @@ impl BuildDescription {
         Ok(out)
     }
 
+    /// The index of the layer with id `id`.
+    pub fn layer_index(&self, id: &str) -> Result<usize> {
+        self.layers
+            .iter()
+            .position(|l| l.layer == id)
+            .ok_or_else(|| anyhow!("the build has no layer {id:?}"))
+    }
+
     /// The layer with id `id`.
     pub fn layer_by_id(&self, id: &str) -> Result<&LayerConfig> {
         self.layers
@@ -726,70 +735,27 @@ fn module_and_manifest(layer: &LayerConfig) -> Result<([u8; 32], Option<[u8; 32]
     Ok((module, manifest))
 }
 
-/// The job that recomputes the `ready` section at `address` of `key` in
-/// the build's layer `layer`, asked about at `t_utc_ms` in a space of
-/// origin `origin_utc_ms` (`client-compute.md` section 2.6, "On the
-/// client"): the module and manifest from the layer's config and the span
-/// index by the rule of section 2.4, so no extra request is needed. `None`
-/// for an unknown layer, a malformed hash, or a layer with source epochs,
-/// whose manifest per span needs the epoch index (section 5.4) and is not
-/// checked here. A layer with inputs (section 10) takes its slots and
-/// frame records from the build and `records` ([`BuildDescription::layer_job`]),
-/// and is `None` without `records` or when its address is not `address`.
-pub fn check_job(
+/// The job that recomputes check task `task` (`client-compute.md`
+/// section 2.6, "On the client") in a space of origin `origin_utc_ms`,
+/// and its layer's index in `build`: built from the build the normal way
+/// ([`BuildDescription::layer_job`], slots and frame records included),
+/// so no extra request is needed. Fails for a layer the build lacks, an
+/// unshared layer (never checked), a malformed hash, or a layer with
+/// source epochs, whose manifest per span needs the epoch index (section
+/// 5.4; [`crate::plan::Plan::check_task_job`] resolves it).
+pub fn check_task_job(
     build: &BuildDescription,
-    layer: usize,
-    key: ChunkKey,
-    address: [u8; 32],
-    t_utc_ms: i64,
+    task: &CheckTask,
     origin_utc_ms: i64,
-    records: Option<&FrameRecords>,
-) -> Option<ComputeJob> {
-    let config = build.layers.get(layer)?;
-    if config.source_epochs.is_some() || !config.shared {
-        return None;
+    records: &FrameRecords,
+) -> Result<(usize, ComputeJob)> {
+    let index = build.layer_index(&task.layer)?;
+    let config = &build.layers[index];
+    if !config.shared {
+        bail!("layer {:?} is unshared and never checked", config.layer);
     }
-    if !config.inputs.is_empty() {
-        let records = records?;
-        let job = build
-            .layer_job(
-                config,
-                key,
-                build.span_index_at(config, t_utc_ms, origin_utc_ms).ok()?,
-                origin_utc_ms,
-                records,
-            )
-            .ok()?;
-        return (job.address == address).then_some(job);
-    }
-    let manifest = match &config.source_manifest {
-        Some(h) => Some(parse_hash(h)?),
-        None => None,
-    };
-    let span_index = if config.span_seconds > 0 {
-        let start = if config.uses_origin { origin_utc_ms } else { 0 };
-        let span_ms = config.span_seconds as i64 * 1000;
-        u64::try_from((t_utc_ms - start).div_euclid(span_ms)).ok()?
-    } else {
-        0
-    };
-    Some(ComputeJob {
-        address,
-        layer: config.layer.clone(),
-        share: true,
-        module: parse_hash(&config.module)?,
-        manifest,
-        request: ModuleRequest {
-            origin_utc_ms: if config.uses_origin { origin_utc_ms } else { 0 },
-            span_seconds: config.span_seconds,
-            span_index,
-            key,
-        },
-        slots: Vec::new(),
-        frames: Vec::new(),
-        frames_per_slot: Vec::new(),
-        inputs_sha256: None,
-    })
+    let job = build.layer_job(config, task.key, task.span_index, origin_utc_ms, records)?;
+    Ok((index, job))
 }
 
 /// The section 2.6 headers of a check for `job`, in a fixed order:
@@ -812,6 +778,76 @@ pub fn check_headers(job: &ComputeJob) -> Vec<(&'static str, String)> {
 pub struct CheckRequest {
     /// SHA-256 of the recomputed section, lowercase hex.
     pub sha256: String,
+}
+
+/// Most check tasks a client holds, and asks for, at once
+/// (`client-compute.md` sections 2.6 and 2.8).
+pub const MAX_CHECK_TASKS: usize = 4;
+
+/// Most keys a check-tasks request names as near (`client-compute.md`
+/// section 2.6).
+pub const MAX_NEAR_KEYS: usize = 16;
+
+/// `POST /space/{spaceId}/build/{buildId}/check-tasks` body
+/// (`client-compute.md` section 2.6).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckTasksRequest {
+    /// Tasks wanted, at most [`MAX_CHECK_TASKS`].
+    pub max: usize,
+    /// At most [`MAX_NEAR_KEYS`] keys the client is looking at, highest
+    /// priority first.
+    pub near: Vec<String>,
+}
+
+/// One check task as sent: a stored section of a shared layer to
+/// recompute and report.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RawCheckTask {
+    /// The layer id.
+    pub layer: String,
+    /// The chunk key.
+    pub key: String,
+    /// The span index.
+    pub span_index: u64,
+}
+
+/// `POST /space/{spaceId}/build/{buildId}/check-tasks` answer, possibly
+/// empty.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckTasksResponse {
+    /// The tasks handed out.
+    #[serde(default)]
+    pub tasks: Vec<RawCheckTask>,
+}
+
+/// One check task, checked: the section of layer `layer` for `key` at
+/// span `span_index`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CheckTask {
+    /// The layer id.
+    pub layer: String,
+    /// The chunk key.
+    pub key: ChunkKey,
+    /// The span index.
+    pub span_index: u64,
+}
+
+impl CheckTasksResponse {
+    /// The tasks with a well formed key, in the order sent; a task whose
+    /// key does not parse is left out.
+    pub fn tasks(&self) -> Vec<CheckTask> {
+        self.tasks
+            .iter()
+            .filter_map(|t| {
+                Some(CheckTask {
+                    layer: t.layer.clone(),
+                    key: t.key.parse().ok()?,
+                    span_index: t.span_index,
+                })
+            })
+            .collect()
+    }
 }
 
 /// `POST /space/{spaceId}/build/{buildId}/directions` body.
@@ -839,9 +875,6 @@ pub struct RawDirection {
     /// SHA-256 of the stored bytes (`ready`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// The probability this download should be checked (`ready`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_rate: Option<f64>,
     /// The module hash (`missing`, `local`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
@@ -892,9 +925,6 @@ pub enum Direction {
         address: [u8; 32],
         /// SHA-256 of the stored bytes.
         sha256: [u8; 32],
-        /// The probability this download should be checked (section 2.6),
-        /// clamped to `[0, 1]`.
-        check_rate: f64,
     },
     /// No section is stored: compute it, then offer it to the hub. The
     /// job's `share` is `true`.
@@ -957,11 +987,6 @@ impl RawDirection {
             "ready" => Direction::Ready {
                 address: hash("address", &self.address)?,
                 sha256: hash("sha256", &self.sha256)?,
-                check_rate: self
-                    .check_rate
-                    .filter(|r| r.is_finite())
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0),
             },
             "missing" => Direction::Missing(job(true)?),
             "local" => Direction::Local(job(false)?),
@@ -1053,6 +1078,12 @@ impl Routes {
     /// (`client-compute.md` section 2.5).
     pub fn upload_links(&self, build_id: &str) -> String {
         format!("{}/build/{build_id}/upload-links", self.space())
+    }
+
+    /// `POST /space/{spaceId}/build/{buildId}/check-tasks`
+    /// (`client-compute.md` section 2.6).
+    pub fn check_tasks(&self, build_id: &str) -> String {
+        format!("{}/build/{build_id}/check-tasks", self.space())
     }
 
     /// `POST /space/{spaceId}/build/{buildId}/section/{address}/check`
@@ -1299,7 +1330,6 @@ mod tests {
             Direction::Ready {
                 address: [0x11; 32],
                 sha256: [0x33; 32],
-                check_rate: 0.5
             }
         );
         let no_hash = RawDirection {

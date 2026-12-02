@@ -293,6 +293,19 @@ impl Plan {
         )
     }
 
+    /// The job that recomputes check task `task` (`client-compute.md`
+    /// section 2.6) and its layer's index: [`Plan::job_at`] at the task's
+    /// span, so an epoch layer takes the manifest of that span. Fails for
+    /// a layer the build lacks or an unshared layer.
+    pub fn check_task_job(&self, task: &crate::protocol::CheckTask) -> Result<(usize, ComputeJob)> {
+        let index = self.build.layer_index(&task.layer)?;
+        let layer = &self.build.layers[index];
+        if !layer.shared {
+            anyhow::bail!("layer {:?} is unshared and never checked", layer.layer);
+        }
+        Ok((index, self.job_at(layer, task.key, task.span_index)?))
+    }
+
     /// The direction of `layer` for `key`.
     pub fn direction(&self, layer: &LayerConfig, key: ChunkKey) -> Result<Direction> {
         if self.is_empty(layer, &key) {

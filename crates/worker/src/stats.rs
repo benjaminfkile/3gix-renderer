@@ -1,7 +1,8 @@
 //! Running counts of what the worker did, for the overlay
 //! (`client-compute.md` section 1: sections computed here, modules
 //! loaded; sections 2.5 and 2.8: the upload queue, sections sent, already
-//! stored, refused, dropped, and retried, and link requests; section 2.6: checks queued, run, skipped, matched,
+//! stored, refused, dropped, and retried, and link requests; section 2.6:
+//! check tasks received, checks queued, run, skipped, reported, matched,
 //! disputed, and failed).
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +25,9 @@ pub struct WorkerStats {
     uploads_dropped_build: AtomicU64,
     uploads_retried: AtomicU64,
     link_requests: AtomicU64,
+    check_tasks_received: AtomicU64,
     checks_queued: AtomicU64,
+    checks_reported: AtomicU64,
     checks_run: AtomicU64,
     checks_skipped: AtomicU64,
     checks_matched: AtomicU64,
@@ -64,8 +67,13 @@ pub struct WorkerSnapshot {
     pub uploads_retried: u64,
     /// Requests to the links route.
     pub link_requests: u64,
+    /// Check tasks the hub handed this client (`client-compute.md`
+    /// section 2.6).
+    pub check_tasks_received: u64,
     /// Checks put into the check lane.
     pub checks_queued: u64,
+    /// Check reports the hub answered, whatever the answer.
+    pub checks_reported: u64,
     /// Checks whose recompute ran.
     pub checks_run: u64,
     /// Checks not queued because the check lane was full, or not runnable here.
@@ -171,6 +179,16 @@ impl WorkerStats {
         self.link_requests.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records `n` check tasks the hub handed out.
+    pub fn check_tasks_received(&self, n: u64) {
+        self.check_tasks_received.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Records a check report the hub answered.
+    pub fn check_reported(&self) {
+        self.checks_reported.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records a check put into the check lane.
     pub fn check_queued(&self) {
         self.checks_queued.fetch_add(1, Ordering::Relaxed);
@@ -219,7 +237,9 @@ impl WorkerStats {
             uploads_dropped_build: l(&self.uploads_dropped_build),
             uploads_retried: l(&self.uploads_retried),
             link_requests: l(&self.link_requests),
+            check_tasks_received: l(&self.check_tasks_received),
             checks_queued: l(&self.checks_queued),
+            checks_reported: l(&self.checks_reported),
             checks_run: l(&self.checks_run),
             checks_skipped: l(&self.checks_skipped),
             checks_matched: l(&self.checks_matched),

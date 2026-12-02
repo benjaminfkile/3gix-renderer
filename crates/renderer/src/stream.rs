@@ -2187,8 +2187,10 @@ mod native {
     use super::{
         cell_from_arrived, directions_time, FetchEvent, FetchOutcome, FetchTally, FetcherStats,
     };
+    use crate::check_tasks::{CheckTasks, MAX_NEAR_KEYS};
     use crate::directions::{Action, Arrived, Coordinator, Origin, StreamResult};
     use crate::hub::HubClient;
+    use crate::protocol::CheckTask;
     use crate::protocol::DirectionsResponse;
     use anyhow::{anyhow, Result};
     use gx_core::frames::FrameSystem;
@@ -2528,9 +2530,10 @@ mod native {
 
     /// The pool's check lane (`client-compute.md` sections 2.6 and 2.8):
     /// taken only when no compute and no upload waits. The recompute runs
-    /// on the pool thread, the report on the runtime. A recompute whose
-    /// hash differs from the drawn bytes is handed back to the fetcher to
-    /// take the drawn section's place, whatever the hub answers.
+    /// on the pool thread, the report on the runtime. Each task is
+    /// reported once and handed back to the fetcher when done; a
+    /// recompute the hub answers `disputed` comes back with it, to take
+    /// the stored section's place.
     struct CheckSender {
         handle: tokio::runtime::Handle,
         client: Arc<HubClient>,
@@ -2551,11 +2554,20 @@ mod native {
             let tx = self.tx.lock().expect("check sender").clone();
             Some(Box::new(move || {
                 let key = check.job.key();
+                let task = CheckTask {
+                    layer: check.job.layer.clone(),
+                    key,
+                    span_index: check.job.request.span_index,
+                };
                 let computed = match runner.run(&check.job) {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::debug!(key = %key, "check recompute failed: {e}");
                         stats.check_skipped();
+                        let _ = tx.send(Internal::CheckDone {
+                            task,
+                            replace: None,
+                        });
                         return;
                     }
                 };
@@ -2563,25 +2575,23 @@ mod native {
                 let hash = sha256(&computed.bytes);
                 let mut check = check;
                 check.job.inputs_sha256 = computed.inputs_sha256;
-                if hash != check.drawn {
-                    tracing::info!(key = %key, "a checked section differs; drawing the computed one");
-                    let _ = tx.send(Internal::Replace {
-                        key,
-                        layer: check.layer_index,
-                        address: check.job.address,
-                        sha256: check.drawn,
-                        computed,
-                    });
-                }
                 handle.spawn(async move {
                     let outcome = match client.check(&check.job, &hash).await {
-                        Ok(status) => CheckOutcome::from_status(status),
+                        Ok(status) => {
+                            stats.check_reported();
+                            CheckOutcome::from_status(status)
+                        }
                         Err(e) => {
                             tracing::debug!(key = %key, "check report failed: {e:#}");
                             CheckOutcome::Failed
                         }
                     };
                     stats.check_finished(outcome);
+                    let replace = (outcome == CheckOutcome::Disputed).then(|| {
+                        tracing::info!(key = %key, "a checked section differs; drawing the computed one");
+                        (check.layer_index, check.job.address, computed)
+                    });
+                    let _ = tx.send(Internal::CheckDone { task, replace });
                 });
             }))
         }
@@ -2589,12 +2599,13 @@ mod native {
 
     /// What the fetcher's tasks report back.
     enum Internal {
-        Replace {
-            key: ChunkKey,
-            layer: usize,
-            address: [u8; 32],
-            sha256: [u8; 32],
-            computed: Computed,
+        /// A check-tasks answer.
+        CheckTasks(Result<Vec<CheckTask>, String>),
+        /// A check task done; with the layer, the address, and the
+        /// recompute when the hub disputed it.
+        CheckDone {
+            task: CheckTask,
+            replace: Option<(usize, [u8; 32], Computed)>,
         },
         Directions(Vec<ChunkKey>, Result<DirectionsResponse, String>),
         Stream {
@@ -2631,11 +2642,12 @@ mod native {
         coordinator: Coordinator,
         checks: Arc<CheckLane>,
         inputs: Arc<HubInputs>,
-        /// The directions time each key in flight was last asked about at.
-        asked_at: BTreeMap<ChunkKey, i64>,
-        /// The frame edge of each checked cell, to ask for it again when
-        /// its check replaces a section.
-        checked_extents: BTreeMap<CellKey, Meters>,
+        /// The check tasks held and when to ask for more
+        /// (`client-compute.md` section 2.6).
+        check_tasks: CheckTasks,
+        /// The edge of each frame cells were wanted in, to draw a cell
+        /// again when a check replaces one of its sections.
+        frame_extents: BTreeMap<u64, Meters>,
         tx: mpsc::Sender<Internal>,
         rx: mpsc::Receiver<Internal>,
         extents: BTreeMap<CellKey, Meters>,
@@ -2728,14 +2740,6 @@ mod native {
             let mut coordinator = Coordinator::new();
             coordinator.set_overlay_layers(client.build().overlay_layers());
             coordinator.set_hidden_layers(client.build().initially_hidden_layers(), 0.0);
-            // Seeded once per run, never from an address: it only chooses
-            // which downloads to check and never touches bytes.
-            coordinator.set_check_seed(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos() as u64)
-                    ^ u64::from(std::process::id()),
-            );
             client.keep_up(&handle);
             Ok(Fetcher {
                 handle,
@@ -2746,8 +2750,8 @@ mod native {
                 coordinator,
                 checks,
                 inputs,
-                asked_at: BTreeMap::new(),
-                checked_extents: BTreeMap::new(),
+                check_tasks: CheckTasks::new(),
+                frame_extents: BTreeMap::new(),
                 tx,
                 rx,
                 extents: BTreeMap::new(),
@@ -2886,6 +2890,7 @@ mod native {
         /// for twice.
         pub fn request(&mut self, key: CellKey, root_extent: Meters) {
             self.extents.insert(key, root_extent);
+            self.frame_extents.insert(key.frame_id, root_extent);
             let now = self.now();
             self.coordinator.request(ChunkKey::Cell(key), now);
         }
@@ -2900,6 +2905,7 @@ mod native {
             let mut wanted = Vec::with_capacity(cells.len());
             for (key, root_extent, priority) in cells {
                 self.extents.insert(key, root_extent);
+                self.frame_extents.insert(key.frame_id, root_extent);
                 wanted.push((key, priority));
             }
             self.coordinator.set_wanted_cells(wanted, now);
@@ -3020,20 +3026,30 @@ mod native {
         fn apply(&mut self, msg: Internal) -> Vec<Action> {
             let now = self.now();
             match msg {
-                Internal::Replace {
-                    key,
-                    layer,
-                    address,
-                    sha256,
-                    computed,
-                } => {
+                Internal::CheckTasks(answer) => {
+                    if let Ok(tasks) = &answer {
+                        self.pool
+                            .stats_handle()
+                            .check_tasks_received(tasks.len() as u64);
+                    }
+                    for task in self.check_tasks.answered(now, answer) {
+                        self.queue_check(task);
+                    }
+                    Vec::new()
+                }
+                Internal::CheckDone { task, replace } => {
+                    self.check_tasks.finished(&task);
+                    let Some((layer, address, computed)) = replace else {
+                        return Vec::new();
+                    };
+                    let key = task.key;
                     if let ChunkKey::Cell(cell) = key {
-                        if let Some(e) = self.checked_extents.remove(&cell) {
-                            self.extents.entry(cell).or_insert(e);
+                        if let Some(e) = self.frame_extents.get(&cell.frame_id) {
+                            self.extents.entry(cell).or_insert(*e);
                         }
                     }
                     self.coordinator
-                        .replace(key, layer, address, sha256, computed.into(), now)
+                        .replace(key, layer, address, computed.into(), now)
                 }
                 Internal::Directions(keys, r) => self.coordinator.directions_done(&keys, r, now),
                 Internal::Stream {
@@ -3069,6 +3085,59 @@ mod native {
             }
         }
 
+        /// Asks the hub for check tasks when [`CheckTasks::ask`] allows:
+        /// the view wanting a key, the origin known, computing on, no
+        /// compute waiting, and no key of the view in flight
+        /// (`client-compute.md` sections 2.6 and 2.8).
+        fn ask_check_tasks(&mut self) {
+            // Tasks are near what the view looks at: nothing is asked before
+            // it wants a cell or a tile.
+            if !self.coordinator.wants_view_keys() {
+                return;
+            }
+            let computing =
+                self.coordinator.computes() && self.coordinator.origin_utc_ms().is_some();
+            // A key in flight may still turn into a compute: its read can miss.
+            let waiting = self.pool.waiting() > 0 || self.coordinator.in_flight() > 0;
+            let Some(max) = self.check_tasks.ask(self.now(), waiting, computing) else {
+                return;
+            };
+            let near = self.coordinator.near_keys(MAX_NEAR_KEYS);
+            let (client, tx) = (self.client.clone(), self.tx.clone());
+            self.handle.spawn(async move {
+                let r = client
+                    .check_tasks(max, &near)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Internal::CheckTasks(r));
+            });
+        }
+
+        /// Builds `task`'s job from the build (the plan's, else the
+        /// client's) and queues it in the check lane; a task that cannot
+        /// be built or queued is finished at once.
+        fn queue_check(&mut self, task: CheckTask) {
+            let origin = self.coordinator.origin_utc_ms().unwrap_or(0);
+            let records = Arc::clone(&self.inputs.records.lock().expect("records"));
+            let job = match self.coordinator.plan() {
+                Some(plan) => plan.check_task_job(&task),
+                None => crate::protocol::check_task_job(&self.build, &task, origin, &records),
+            };
+            let queued = match job {
+                Ok((layer_index, job)) => self.checks.push(CheckJob { job, layer_index }),
+                Err(e) => {
+                    tracing::debug!(key = %task.key, "check task: {e:#}");
+                    self.pool.stats_handle().check_skipped();
+                    false
+                }
+            };
+            if queued {
+                self.pool.wake();
+            } else {
+                self.check_tasks.finished(&task);
+            }
+        }
+
         /// Applies every report so far and carries out what is due.
         fn pump(&mut self) {
             let mut actions = Vec::new();
@@ -3084,17 +3153,13 @@ mod native {
                 }
                 actions = self.coordinator.poll(self.now());
             }
+            self.ask_check_tasks();
         }
 
         fn execute(&mut self, action: Action) {
             // Input work on the pool needs the origin (section 10.3).
             if let Some(origin) = self.coordinator.origin_utc_ms() {
                 *self.inputs.origin.lock().expect("origin") = Some(origin);
-            }
-            if let Action::Complete(crate::directions::Completion { key, .. })
-            | Action::Failed { key, .. } = &action
-            {
-                self.asked_at.remove(key);
             }
             // A partial completion draws the tile: its waiting jobs go before
             // every job with nothing drawn (`rendering.md` section 7 item 6).
@@ -3108,9 +3173,6 @@ mod native {
                         self.coordinator.origin_utc_ms(),
                         self.client.now_utc_ms(),
                     );
-                    for k in &keys {
-                        self.asked_at.insert(*k, t);
-                    }
                     let client = self.client.clone();
                     let tx = self.tx.clone();
                     self.handle.spawn(async move {
@@ -3194,47 +3256,6 @@ mod native {
                             result,
                         });
                     });
-                }
-                Action::Check {
-                    key,
-                    layer,
-                    address,
-                    sha256,
-                } => {
-                    let records = Arc::clone(&self.inputs.records.lock().expect("records"));
-                    let job = match (self.asked_at.get(&key), self.coordinator.origin_utc_ms()) {
-                        (Some(&t), Some(origin)) => crate::protocol::check_job(
-                            &self.build,
-                            layer,
-                            key,
-                            address,
-                            t,
-                            origin,
-                            Some(&records),
-                        ),
-                        _ => None,
-                    };
-                    if let ChunkKey::Cell(cell) = key {
-                        if let Some(e) = self.extents.get(&cell) {
-                            self.checked_extents.insert(cell, *e);
-                        }
-                    }
-                    match job {
-                        // No check is recomputed at a compute budget of 0.
-                        Some(_) if !self.coordinator.computes() => {
-                            self.pool.stats_handle().check_skipped()
-                        }
-                        Some(job) => {
-                            if self.checks.push(CheckJob {
-                                job,
-                                layer_index: layer,
-                                drawn: sha256,
-                            }) {
-                                self.pool.wake();
-                            }
-                        }
-                        None => self.pool.stats_handle().check_skipped(),
-                    }
                 }
                 Action::Complete(done) => match done.key {
                     ChunkKey::Registry => self.out.push(FetchEvent::Registry(Ok(done

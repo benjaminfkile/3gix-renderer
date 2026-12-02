@@ -17,8 +17,10 @@
 //! - [`plan`]: reads without directions: the client config, storage URLs,
 //!   the corrections, and every key's layers decided from the build
 //!   (`client-compute.md` sections 2.3, 2.4, 2.7, and 7).
-//! - [`hub`]: the hub client for directions, sections, uploads, and the
-//!   frame registry (native only).
+//! - [`check_tasks`]: when to ask the hub for check tasks and which are
+//!   held (`client-compute.md` sections 2.6 and 2.8).
+//! - [`hub`]: the hub client for directions, sections, uploads, check
+//!   tasks, and the frame registry (native only).
 //! - [`mock_hub`]: a small in-process hub for tests and local runs (native
 //!   only).
 //! - [`sim`]: the simulation clock between the origin and now, and the
@@ -88,6 +90,7 @@ macro_rules! timed {
 pub mod api;
 pub mod budget;
 pub mod camera;
+pub mod check_tasks;
 pub mod clock;
 pub mod config;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]

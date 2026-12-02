@@ -39,9 +39,10 @@ use super::cache::WebCache;
 use super::hub::{now_seconds, sleep, WebHub};
 use super::upload::UploadWorker;
 use super::worker::{ModuleWorker, WebPlatform};
+use crate::check_tasks::{CheckTasks, MAX_NEAR_KEYS};
 use crate::directions::{Action, Arrived, Completion, Coordinator, Origin, StreamResult};
 use crate::plan::Plan;
-use crate::protocol::DirectionsResponse;
+use crate::protocol::{CheckTask, DirectionsResponse};
 use crate::read_order::{self, ReadStore};
 use crate::stream::{
     cell_from_arrived, directions_time, FetchEvent, FetchOutcome, FetchTally, FetcherStats,
@@ -72,12 +73,13 @@ pub const REGISTRY_DEADLINE_SECONDS: f64 = 120.0;
 pub const BUILD_SLICE_SECONDS: f64 = 0.003;
 
 enum Internal {
-    Replace {
-        key: ChunkKey,
-        layer: usize,
-        address: [u8; 32],
-        sha256: [u8; 32],
-        computed: Computed,
+    /// A check-tasks answer.
+    CheckTasks(Result<Vec<CheckTask>, String>),
+    /// A check task done; with the layer, the address, and the recompute
+    /// when the hub disputed it.
+    CheckDone {
+        task: CheckTask,
+        replace: Option<(usize, [u8; 32], Computed)>,
     },
     Directions(Vec<ChunkKey>, Result<DirectionsResponse, String>),
     Stream {
@@ -118,8 +120,12 @@ pub struct WebFetcher {
     /// The upload Web Worker, which holds the upload queue.
     uploads: UploadWorker,
     checks: CheckLane,
-    asked_at: BTreeMap<ChunkKey, i64>,
-    checked_extents: BTreeMap<CellKey, Meters>,
+    /// The check tasks held and when to ask for more
+    /// (`client-compute.md` section 2.6).
+    check_tasks: CheckTasks,
+    /// The edge of each frame cells were wanted in, to draw a cell again
+    /// when a check replaces one of its sections.
+    frame_extents: BTreeMap<u64, Meters>,
     inbox: Rc<RefCell<VecDeque<Internal>>>,
     jobs: ComputeQueue<(usize, ComputeJob)>,
     job_running: Rc<Cell<bool>>,
@@ -207,16 +213,13 @@ impl WebFetcher {
             records: Rc::default(),
             uploads,
             checks: CheckLane::new(stats.clone()),
-            asked_at: BTreeMap::new(),
-            checked_extents: BTreeMap::new(),
+            check_tasks: CheckTasks::new(),
+            frame_extents: BTreeMap::new(),
             stats,
             coordinator: {
-                // Seeded once per page load, never from an address: it
-                // only chooses which downloads to check.
                 let mut c = Coordinator::new();
                 c.set_overlay_layers(overlay_layers);
                 c.set_hidden_layers(hidden_layers, 0.0);
-                c.set_check_seed((js_sys::Math::random() * (u64::MAX as f64)) as u64);
                 c
             },
             inbox: Rc::default(),
@@ -374,6 +377,7 @@ impl WebFetcher {
     /// Starts a request for `key`, a cell of a frame of edge `root_extent`.
     pub fn request(&mut self, key: CellKey, root_extent: Meters) {
         self.extents.insert(key, root_extent);
+        self.frame_extents.insert(key.frame_id, root_extent);
         let now = self.now();
         self.coordinator.request(ChunkKey::Cell(key), now);
     }
@@ -388,6 +392,7 @@ impl WebFetcher {
         let mut wanted = Vec::with_capacity(cells.len());
         for (key, root_extent, priority) in cells {
             self.extents.insert(key, root_extent);
+            self.frame_extents.insert(key.frame_id, root_extent);
             wanted.push((key, priority));
         }
         self.coordinator.set_wanted_cells(wanted, now);
@@ -458,20 +463,28 @@ impl WebFetcher {
     fn apply(&mut self, msg: Internal) -> Vec<Action> {
         let now = self.now();
         match msg {
-            Internal::Replace {
-                key,
-                layer,
-                address,
-                sha256,
-                computed,
-            } => {
+            Internal::CheckTasks(answer) => {
+                if let Ok(tasks) = &answer {
+                    self.stats.check_tasks_received(tasks.len() as u64);
+                }
+                for task in self.check_tasks.answered(now, answer) {
+                    self.queue_check(task);
+                }
+                Vec::new()
+            }
+            Internal::CheckDone { task, replace } => {
+                self.check_tasks.finished(&task);
+                let Some((layer, address, computed)) = replace else {
+                    return Vec::new();
+                };
+                let key = task.key;
                 if let ChunkKey::Cell(cell) = key {
-                    if let Some(e) = self.checked_extents.remove(&cell) {
-                        self.extents.entry(cell).or_insert(e);
+                    if let Some(e) = self.frame_extents.get(&cell.frame_id) {
+                        self.extents.entry(cell).or_insert(*e);
                     }
                 }
                 self.coordinator
-                    .replace(key, layer, address, sha256, computed.into(), now)
+                    .replace(key, layer, address, computed.into(), now)
             }
             Internal::Directions(keys, r) => self.coordinator.directions_done(&keys, r, now),
             Internal::Stream {
@@ -521,10 +534,59 @@ impl WebFetcher {
             actions = self.coordinator.poll(self.now());
         }
         self.start_job();
+        self.ask_check_tasks();
         self.start_check();
         if let Some(c) = &self.cache {
             let c = c.clone();
             wasm_bindgen_futures::spawn_local(async move { c.flush_index().await });
+        }
+    }
+
+    /// Asks the hub for check tasks when [`CheckTasks::ask`] allows: the
+    /// view wanting a key, the origin known, computing on, no compute
+    /// waiting, and no key of the view in flight
+    /// (`client-compute.md` sections 2.6 and 2.8).
+    fn ask_check_tasks(&mut self) {
+        // Tasks are near what the view looks at: nothing is asked before
+        // it wants a cell or a tile.
+        if !self.coordinator.wants_view_keys() {
+            return;
+        }
+        let computing = self.budget > 0 && self.coordinator.origin_utc_ms().is_some();
+        // A key in flight may still turn into a compute: its read can miss.
+        let waiting = !self.jobs.is_empty() || self.coordinator.in_flight() > 0;
+        let Some(max) = self.check_tasks.ask(self.now(), waiting, computing) else {
+            return;
+        };
+        let near = self.coordinator.near_keys(MAX_NEAR_KEYS);
+        let (hub, inbox) = (self.hub.clone(), self.inbox.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = hub
+                .check_tasks(max, &near)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            inbox.borrow_mut().push_back(Internal::CheckTasks(r));
+        });
+    }
+
+    /// Builds `task`'s job from the build (the plan's, else the hub's)
+    /// and queues it in the check lane; a task that cannot be built or
+    /// queued is finished at once.
+    fn queue_check(&mut self, task: CheckTask) {
+        let origin = self.coordinator.origin_utc_ms().unwrap_or(0);
+        let job = match self.coordinator.plan() {
+            Some(plan) => plan.check_task_job(&task),
+            None => crate::protocol::check_task_job(&self.build, &task, origin, &self.records),
+        };
+        let queued = match job {
+            Ok((layer_index, job)) => self.checks.push(CheckJob { job, layer_index }),
+            Err(_) => {
+                self.stats.check_skipped();
+                false
+            }
+        };
+        if !queued {
+            self.check_tasks.finished(&task);
         }
     }
 
@@ -611,9 +673,8 @@ impl WebFetcher {
     /// Runs the check lane's oldest check on the Web Worker if it is idle
     /// and no wanted compute waits (`client-compute.md` section 2.8;
     /// uploads run in their own Web Worker and never wait for it), then
-    /// reports its hash. A
-    /// recompute that differs from the drawn bytes takes their place,
-    /// whatever the hub answers.
+    /// reports its hash once. A recompute the hub answers `disputed`
+    /// takes the stored section's place.
     fn start_check(&mut self) {
         if self.job_running.get() || self.budget == 0 || !self.jobs.is_empty() {
             return;
@@ -652,36 +713,44 @@ impl WebFetcher {
             };
             // A layer with inputs resolves them like a compute (section
             // 10.3); its report carries `X-Inputs-Sha256` (10.4).
+            let task = CheckTask {
+                layer: check.job.layer.clone(),
+                key: check.job.key(),
+                span_index: check.job.request.span_index,
+            };
             let result = resolver.compute(&platform, &check.job, 0.0).await;
             running.set(false);
             let Ok(computed) = result else {
                 stats.check_skipped();
+                inbox.borrow_mut().push_back(Internal::CheckDone {
+                    task,
+                    replace: None,
+                });
                 return;
             };
             stats.check_run();
             check.job.inputs_sha256 = computed.inputs_sha256;
             let hash = sha256(&computed.bytes);
-            if hash != check.drawn {
-                inbox.borrow_mut().push_back(Internal::Replace {
-                    key: check.job.key(),
-                    layer: check.layer_index,
-                    address: check.job.address,
-                    sha256: check.drawn,
-                    computed,
-                });
-            }
             let outcome = match hub.check(&check.job, &hash).await {
-                Ok(status) => CheckOutcome::from_status(status),
+                Ok(status) => {
+                    stats.check_reported();
+                    CheckOutcome::from_status(status)
+                }
                 Err(_) => CheckOutcome::Failed,
             };
             stats.check_finished(outcome);
+            let replace = (outcome == CheckOutcome::Disputed).then_some((
+                check.layer_index,
+                check.job.address,
+                computed,
+            ));
+            inbox
+                .borrow_mut()
+                .push_back(Internal::CheckDone { task, replace });
         });
     }
 
     fn execute(&mut self, action: Action) {
-        if let Action::Complete(Completion { key, .. }) | Action::Failed { key, .. } = &action {
-            self.asked_at.remove(key);
-        }
         // A partial completion draws the tile: its waiting jobs go before
         // every job with nothing drawn (`rendering.md` section 7 item 6).
         if matches!(&action, Action::Complete(c) if c.partial) {
@@ -721,9 +790,6 @@ impl WebFetcher {
                     self.coordinator.origin_utc_ms(),
                     self.hub.now_utc_ms(),
                 );
-                for k in &keys {
-                    self.asked_at.insert(*k, t);
-                }
                 let (hub, inbox) = (self.hub.clone(), self.inbox.clone());
                 wasm_bindgen_futures::spawn_local(async move {
                     let r = hub.directions(t, &keys).await.map_err(|e| format!("{e:#}"));
@@ -777,40 +843,6 @@ impl WebFetcher {
                     return;
                 }
                 self.jobs.push(key, priority, (layer, job));
-            }
-            Action::Check {
-                key,
-                layer,
-                address,
-                sha256,
-            } => {
-                let job = match (self.asked_at.get(&key), self.coordinator.origin_utc_ms()) {
-                    (Some(&t), Some(origin)) => crate::protocol::check_job(
-                        &self.build,
-                        layer,
-                        key,
-                        address,
-                        t,
-                        origin,
-                        Some(&self.records),
-                    ),
-                    _ => None,
-                };
-                if let ChunkKey::Cell(cell) = key {
-                    if let Some(e) = self.extents.get(&cell) {
-                        self.checked_extents.insert(cell, *e);
-                    }
-                }
-                match job {
-                    Some(job) => {
-                        self.checks.push(CheckJob {
-                            job,
-                            layer_index: layer,
-                            drawn: sha256,
-                        });
-                    }
-                    None => self.stats.check_skipped(),
-                }
             }
             Action::Complete(done) => match done.key {
                 ChunkKey::Registry => self.out.push(FetchEvent::Registry(Ok(done
