@@ -1,6 +1,6 @@
 // Copies the browser build into the package (docs/api.md section 9): the
 // wasm-bindgen output of web/build.sh from web/pkg, and the module worker
-// with its runner from web/. They go to src/wasm (so tsc sees the
+// with its runner and the upload worker from web/. They go to src/wasm (so tsc sees the
 // binding's types) and dist/wasm (shipped, resolved from dist/renderer.js
 // with new URL(..., import.meta.url)). Run web/build.sh first.
 
@@ -16,6 +16,7 @@ const files = [
     [join(web, "pkg/renderer_bg.wasm"), "renderer_bg.wasm"],
     [join(web, "module-worker.js"), "module-worker.js"],
     [join(web, "module-runner.js"), "module-runner.js"],
+    [join(web, "upload-worker.js"), "upload-worker.js"],
 ];
 for (const dir of ["src/wasm", "dist/wasm"]) {
     mkdirSync(join(pkg, dir), { recursive: true });

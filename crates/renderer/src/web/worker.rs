@@ -27,7 +27,7 @@ use gx_core::module_io::{self, Tile};
 use gx_core::sha256::to_hex;
 use gx_worker::job::{check_blob, check_section, check_tile, decode_manifest, resolve_tiles};
 use gx_worker::{
-    BlobKind, ComputeJob, Computed, InputDirection, Platform, UploadQueue, WorkerError, WorkerStats,
+    BlobKind, ComputeJob, Computed, InputDirection, Platform, WorkerError, WorkerStats,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -358,7 +358,7 @@ async fn manifest(
 /// ([`gx_worker::resolve`], `client-compute.md` section 10.3): the hub over
 /// `fetch` for directions and streams, the Cache API, the Web Worker
 /// module host, the build and frame records for input jobs, and the upload
-/// queue for computed inputs of shared layers. Everything runs on the page's event
+/// Web Worker for computed inputs of shared layers. Everything runs on the page's event
 /// loop; there is one module call at a time, so there is no queue whose
 /// priority a waiter could raise.
 pub struct WebPlatform<'a> {
@@ -376,7 +376,7 @@ pub struct WebPlatform<'a> {
     pub origin: Option<i64>,
     /// Takes computed inputs of shared layers (`client-compute.md`
     /// section 2.5).
-    pub queue: &'a UploadQueue,
+    pub uploads: &'a super::upload::UploadWorker,
     /// The plan inputs are decided from (`client-compute.md` section
     /// 2.4), once set; `None` asks the hub for directions.
     pub plan: Option<&'a crate::plan::Plan>,
@@ -535,12 +535,7 @@ impl Platform for WebPlatform<'_> {
     }
 
     fn offer(&self, job: &ComputeJob, bytes: Arc<[u8]>) {
-        (self.queue).push(
-            job,
-            &bytes,
-            &self.build.build_id,
-            js_sys::Date::now() as i64,
-        );
+        self.uploads.offer(job, &bytes, &self.build.build_id);
     }
 
     fn input_computed(&self) {

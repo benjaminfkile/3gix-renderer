@@ -4,7 +4,7 @@
 // `new URL(..., import.meta.url)`, so a bundler and a plain static server
 // both serve them from where the package is.
 
-import init, { Renderer as WasmRenderer, setWorkerScript } from "./wasm/renderer.js";
+import init, { Renderer as WasmRenderer, setUploadWorkerScript, setWorkerScript } from "./wasm/renderer.js";
 import type {
     Connection,
     Controls,
@@ -30,8 +30,8 @@ import type {
 let loading: Promise<void> | null = null;
 
 /**
- * Loads the wasm module once per page and points the module worker at the
- * package's copy. A bundler may move or inline each file it finds in a
+ * Loads the wasm module once per page and points the module worker and the
+ * upload worker at the package's copies. A bundler may move or inline each file it finds in a
  * `new URL` literal, which breaks the worker's relative import of its
  * runner, so the worker starts from a blob of its own source with that
  * import pointing at wherever the runner ended up.
@@ -50,6 +50,9 @@ function load(): Promise<void> {
             throw new Error("module-worker.js: no import of ./module-runner.js");
         }
         setWorkerScript(URL.createObjectURL(new Blob([linked], { type: "text/javascript" })));
+        // The upload worker imports nothing, so it starts from the
+        // package's copy as it is.
+        setUploadWorkerScript(new URL("./wasm/upload-worker.js", import.meta.url).href);
     })();
     return loading;
 }

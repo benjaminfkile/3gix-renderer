@@ -2,7 +2,7 @@
 
 The renderer as a JS package (`docs/api.md` section 9): a `Renderer` class
 with TypeScript types for every item of the API, and a React component,
-`GxRenderer`. The wasm, `module-worker.js`, and `module-runner.js` are files
+`GxRenderer`. The wasm, `module-worker.js`, `module-runner.js`, and `upload-worker.js` are files
 of the package under `dist/wasm/`, found with `new URL(..., import.meta.url)`,
 so a bundler (checked with Vite) and a plain static server both serve them
 with no copying by hand. The package is private and not published.

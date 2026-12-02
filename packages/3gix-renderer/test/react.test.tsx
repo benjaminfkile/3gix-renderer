@@ -25,7 +25,7 @@ vi.mock("../src/wasm/renderer.js", () => {
             return r;
         });
     }
-    return { default: vi.fn(async () => {}), setWorkerScript: vi.fn(), Renderer };
+    return { default: vi.fn(async () => {}), setWorkerScript: vi.fn(), setUploadWorkerScript: vi.fn(), Renderer };
 });
 
 // The package fetches module-worker.js to link it to its runner.

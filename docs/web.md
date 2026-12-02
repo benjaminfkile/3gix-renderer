@@ -9,7 +9,8 @@ from one codebase). The browser-only code is the `web` module
 - `winit` draws on a canvas element instead of a window, and wgpu runs on
   the browser's WebGPU.
 - The hub client (`web::hub`) uses `reqwest`'s wasm client (the browser's
-  `fetch`) for the client config, the clock, the build, and uploads, and
+  `fetch`) for the client config, the clock, the build, and check
+  reports, and
   reads storage through the CDN by URL (`{storageUrl}sections/{address}`,
   modules, frame records, and from `{sourceStorageUrl}` source tiles,
   manifests, and epoch indexes) with no API key. Directions are asked only
@@ -55,9 +56,33 @@ from one codebase). The browser-only code is the `web` module
   (`gx-worker::resolve`, the same code the desktop runs) through
   `web::worker::WebPlatform`: the plan, storage reads, and corrected
   objects (directions and streams for an old hub), the
-  Cache API, and the Web Worker. Uploads and check reports carry
-  `X-Inputs-Sha256`. The fetcher's own streams of `ready` sections share
+  Cache API, and the Web Worker. Links requests carry `inputsSha256` and
+  check reports `X-Inputs-Sha256`. The fetcher's own streams of `ready` sections share
   the resolver's flight per address, so a section is downloaded once.
+- Uploads (`client-compute.md` sections 2.5 and 2.8) run in a second
+  dedicated Web Worker, `web/upload-worker.js` (`web::upload`), started
+  with the module worker and told the hub URL, API key, space, active
+  build, and compute budget, and each change of build and budget. Per
+  upload the page's thread does one thing: it posts the computed section
+  of a shared layer with its metadata (address, layer, key, span index,
+  inputs hash, build id) in one `postMessage` whose transfer list holds
+  the section's buffer (the one copy out of the wasm memory any hand-over
+  needs). The page keeps no upload state. The Web Worker hashes the bytes
+  with `crypto.subtle.digest`, keeps the queue in IndexedDB (database
+  `gx-upload-queue`, metadata and bytes in two stores), so it survives a
+  reload and a closed tab, capped at 256 MB with the oldest entry dropped
+  and counted, drops entries of a build that is no longer active before
+  sending, and sends nothing at a compute budget of 0. It asks for links
+  in batches of up to 64 entries due now, all of one build, then sends
+  `PUT url` with exactly the link's headers, at most four in flight. A
+  `stored` answer leaves the queue (a different hash is reported through
+  the check route), `refused` with `400`, `403`, or `409` drops the entry,
+  and anything else (`429`, a failed or timed out `PUT`, a network
+  failure) is tried again after 2, 4, 8 seconds and so on up to 5
+  minutes: the native queue's rules (`gx-worker::upload`). Once a second
+  it posts its counters to the page, which reports them in the overlay
+  and the `stats` event (`uploading`). Where IndexedDB cannot be opened
+  the queue stays in the Web Worker's memory.
 - The local cache (`web::cache`) is the Cache API (cache `gx-renderer`,
   keys `/gx-cache/{kind}/{hash or address}`), with the same keys as the
   desktop's cache directory, evicted least recently used by size (20 GB,
@@ -254,7 +279,13 @@ way `WebPlatform` does (each input computed with the version 1 module once
 per key) and checks the resolved input bytes and sections against the
 vectors. The native worker checks the same vectors
 (`crates/worker/tests/determinism.rs`), so the two runtimes give
-byte-identical sections. `scripts/ci.sh` runs it. Running it is verified
+byte-identical sections. `node scripts/upload-worker-check.mjs` runs
+`web/upload-worker.js`'s queue and sender under Node with a fake
+IndexedDB and a fake fetch standing in for the hub and storage, and fails
+unless the hashes, the cap, the queue across a restart, the compute budget
+of 0, old builds, the batches of 64, the four uploads in flight with the
+link's headers, the answers, and the waits between tries follow the
+native queue's rules. `scripts/ci.sh` runs both. Running it is verified
 by hand on a desktop browser, against a hub:
 
 1. `sh web/build.sh`, serve `web/`, open the page.
@@ -305,7 +336,8 @@ line.
 Applications embed the browser build through the JS package and its React
 component in `packages/3gix-renderer`, see
 [its README](../packages/3gix-renderer/README.md). The package carries its
-own copy of the wasm and both worker files. It names the module worker's
-URL with `setWorkerScript` (exported by the binding, `web::worker`); without
-that call the worker is `./module-worker.js` relative to the page, as
-`web/index.html` uses it.
+own copy of the wasm and the worker files. It names the module worker's
+URL with `setWorkerScript` (exported by the binding, `web::worker`) and the
+upload worker's with `setUploadWorkerScript` (`web::upload`); without those
+calls the workers are `./module-worker.js` and `./upload-worker.js`
+relative to the page, as `web/index.html` uses them.

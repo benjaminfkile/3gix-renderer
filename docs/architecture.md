@@ -453,11 +453,14 @@ validates the section with the library validator, hands it to the renderer
 at once, and caches it. A section of a shared layer then enters the
 upload queue (`client-compute.md` 2.5 and 2.8; `gx_worker::upload`): on
 disk beside the cache directory natively (`{cache}-uploads/{space}`, 1 GB,
-survives restarts), in memory in the browser (256 MB); the oldest entry is
-dropped and counted when full. The sender asks `POST .../upload-links` for
-up to 64 entries due now, then sends each with `PUT url` and exactly the
-link's headers straight to storage, at most 4 in flight, on the async
-runtime (natively) or the page's event loop (browser). Storage `200`,
+survives restarts), in IndexedDB in the browser's upload Web Worker
+(`web/upload-worker.js`, 256 MB, survives a reload and a closed tab; the
+page posts each section to it once, transferring the bytes, and keeps no
+upload state); the oldest entry is dropped and counted when full. The
+sender asks `POST .../upload-links` for up to 64 entries due now, then
+sends each with `PUT url` and exactly the link's headers straight to
+storage, at most 4 in flight, on the async runtime (natively) or in the
+upload Web Worker (browser), which also computes the SHA-256. Storage `200`,
 `stored` (a different hash is reported through the check route), and
 `refused` `400`, `403`, `409` end an entry; anything else is tried again
 after 2, 4, 8 seconds and so on up to 5 minutes. Entries of a build that is
@@ -485,8 +488,8 @@ takes them up again from the kept answer if the key comes back. A
 running job finishes and its section is cached. Uploads are network I/O
 and never take a compute thread or wait for computes: natively the
 fetcher sends each offer on its tokio runtime as soon as it enters the
-lane, in the browser as an async `fetch` on the page's event loop (the
-module work runs in a Web Worker, which an upload never occupies). At
+lane, in the browser in its own upload Web Worker, off the page's thread
+and apart from the module worker. At
 most four are in flight (`gx_worker::MAX_UPLOADS_IN_FLIGHT`); while four
 are in flight the lane keeps the rest (bounded at 64, oldest dropped)
 and a finished request sends the next. Uploads used to wait until no
@@ -508,7 +511,8 @@ into a full lane is skipped. Checks run only when no compute and no
 upload waits: natively the recompute runs on a pool thread and the
 `POST .../section/{address}/check` (body `{"sha256"}`, headers `X-Layer`,
 `X-Key`, `X-Span-Index`) on the tokio runtime; in the browser the
-recompute runs in the Web Worker when it is idle and nothing else waits.
+recompute runs in the Web Worker when it is idle and no compute waits
+(uploads there run in the upload Web Worker and do not hold it back).
 When the recomputed hash differs from the drawn bytes, the computed
 section takes their place for that address and hash
 (`directions::Coordinator::replace`): the key completes again with it,

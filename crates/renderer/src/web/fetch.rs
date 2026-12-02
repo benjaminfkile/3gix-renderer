@@ -20,14 +20,12 @@
 //! another's time limit, the highest priority waiting job first, see
 //! [`gx_worker::queue`]; a waiting job whose key left the wanted set is
 //! dropped before it starts). A computed section is handed over at once. A
-//! section of a shared layer then enters the upload queue
-//! ([`UploadQueue`], `client-compute.md` sections 2.5 and 2.8), in memory
-//! and capped at 256 MB, the oldest dropped when full: links in batches of
-//! up to 64 entries due now, then `PUT url` with exactly the link's
-//! headers, at most four in flight, as async `fetch`es on the page's event
-//! loop that never wait for computes; a failed try is tried again after 2,
-//! 4, 8 seconds and so on up to 5 minutes. An unshared section is never
-//! queued. Nothing waits
+//! section of a shared layer is then posted to the upload Web Worker
+//! ([`UploadWorker`], `client-compute.md` sections 2.5 and 2.8) with one
+//! `postMessage` that transfers its bytes: the queue, its hashing, its
+//! links, and its uploads all live there, off the page's thread, and the
+//! page keeps no upload state. An unshared section is never queued.
+//! Nothing waits
 //! on another client, so there is no readiness socket.
 //!
 //! Every section is decoded once on its way in (`rendering.md` 3.5): a
@@ -39,6 +37,7 @@
 
 use super::cache::WebCache;
 use super::hub::{now_seconds, sleep, WebHub};
+use super::upload::UploadWorker;
 use super::worker::{ModuleWorker, WebPlatform};
 use crate::directions::{Action, Arrived, Completion, Coordinator, Origin, StreamResult};
 use crate::plan::Plan;
@@ -53,9 +52,8 @@ use gx_core::key::{CellKey, ChunkKey};
 use gx_core::sha256::{sha256, to_hex};
 use gx_core::units::Meters;
 use gx_worker::{
-    BlobKind, CheckJob, CheckLane, CheckOutcome, ComputeJob, ComputeQueue, Computed, EntryMeta,
-    InputResolver, UploadOutcome, UploadQueue, WorkerError, WorkerStats, BROWSER_QUEUE_BYTES,
-    LINK_BATCH, MAX_UPLOADS_IN_FLIGHT,
+    BlobKind, CheckJob, CheckLane, CheckOutcome, ComputeJob, ComputeQueue, Computed, InputResolver,
+    WorkerError, WorkerStats,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -117,12 +115,8 @@ pub struct WebFetcher {
     resolver: Rc<InputResolver>,
     records: Rc<crate::protocol::FrameRecords>,
     coordinator: Coordinator,
-    queue: Rc<UploadQueue>,
-    uploading: Rc<Cell<usize>>,
-    /// A links batch is being sent.
-    linking: Rc<Cell<bool>>,
-    /// `false` at a compute budget of 0: nothing more is sent.
-    sending: Rc<Cell<bool>>,
+    /// The upload Web Worker, which holds the upload queue.
+    uploads: UploadWorker,
     checks: CheckLane,
     asked_at: BTreeMap<ChunkKey, i64>,
     checked_extents: BTreeMap<CellKey, Meters>,
@@ -166,6 +160,7 @@ impl WebFetcher {
     /// budget applied.
     pub fn set_compute_budget(&mut self, workers: usize) -> usize {
         self.budget = workers.min(WEB_WORKERS);
+        self.uploads.set_budget(self.budget);
         self.coordinator.set_compute(self.budget > 0);
         if self.budget == 0 {
             let dropped = self.jobs.reprioritize(|_| None);
@@ -196,16 +191,21 @@ impl WebFetcher {
         let stats = WorkerStats::new();
         let overlay_layers = hub.build().overlay_layers();
         let hidden_layers = hub.build().initially_hidden_layers();
+        let routes = hub.routes();
+        let uploads = UploadWorker::start(
+            &routes.hub,
+            hub.api_key(),
+            &routes.space_id,
+            &build.build_id,
+            WEB_WORKERS,
+        );
         WebFetcher {
             hub,
             cache: cache.map(Rc::new),
             worker: ModuleWorker::new(),
             resolver: Rc::new(InputResolver::new()),
             records: Rc::default(),
-            queue: Rc::new(UploadQueue::in_memory(BROWSER_QUEUE_BYTES, stats.clone())),
-            uploading: Rc::new(Cell::new(0)),
-            linking: Rc::new(Cell::new(false)),
-            sending: Rc::new(Cell::new(true)),
+            uploads,
             checks: CheckLane::new(stats.clone()),
             asked_at: BTreeMap::new(),
             checked_extents: BTreeMap::new(),
@@ -333,6 +333,7 @@ impl WebFetcher {
         epochs: BTreeMap<[u8; 32], gx_core::epochs::EpochIndex>,
     ) {
         self.build = Rc::new(build.clone());
+        self.uploads.set_build(&build.build_id);
         self.coordinator.set_overlay_layers(build.overlay_layers());
         if let Some(plan) = self.coordinator.plan_mut() {
             plan.build = build;
@@ -520,7 +521,6 @@ impl WebFetcher {
             actions = self.coordinator.poll(self.now());
         }
         self.start_job();
-        self.start_upload();
         self.start_check();
         if let Some(c) = &self.cache {
             let c = c.clone();
@@ -537,12 +537,12 @@ impl WebFetcher {
             return;
         };
         self.job_running.set(true);
-        let (hub, cache, worker, stats, queue) = (
+        let (hub, cache, worker, stats, uploads) = (
             self.hub.clone(),
             self.cache.clone(),
             self.worker.clone(),
             self.stats.clone(),
-            self.queue.clone(),
+            self.uploads.clone(),
         );
         let (resolver, records, origin, plan, build) = (
             self.resolver.clone(),
@@ -562,7 +562,7 @@ impl WebFetcher {
                 stats: &stats,
                 records: &records,
                 origin,
-                queue: &queue,
+                uploads: &uploads,
                 plan: plan.as_deref(),
                 build: &build,
             };
@@ -603,71 +603,31 @@ impl WebFetcher {
             }
             if job.share {
                 job.inputs_sha256 = inputs_sha256;
-                queue.push(&job, &section, &build.build_id, js_sys::Date::now() as i64);
+                uploads.offer(&job, &section, &build.build_id);
             }
         });
     }
 
-    /// Sends the upload queue (`client-compute.md` sections 2.5 and
-    /// 2.8): when no batch is being sent, drops entries of other builds
-    /// and sends up to [`LINK_BATCH`] entries due now ([`send_batch`]).
-    /// Uploads are async `fetch`es on the page's event loop and never
-    /// occupy the Web Worker, so they do not wait for computes.
-    fn start_upload(&mut self) {
-        self.sending.set(self.budget > 0);
-        if self.budget == 0 || self.linking.get() {
-            return;
-        }
-        self.queue.drop_other_builds(&self.build.build_id);
-        let batch = self.queue.take_due(js_sys::Date::now() as i64, LINK_BATCH);
-        if batch.is_empty() {
-            return;
-        }
-        self.linking.set(true);
-        let (hub, queue, stats) = (self.hub.clone(), self.queue.clone(), self.stats.clone());
-        let (uploading, sending, linking) = (
-            self.uploading.clone(),
-            self.sending.clone(),
-            self.linking.clone(),
-        );
-        let build = self.build.build_id.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            let ctx = SendContext {
-                hub,
-                queue,
-                stats,
-                uploading,
-                sending,
-            };
-            send_batch(&ctx, &build, batch).await;
-            linking.set(false);
-        });
-    }
-
     /// Runs the check lane's oldest check on the Web Worker if it is idle
-    /// and no wanted compute and no upload waits (`client-compute.md`
-    /// section 2.8: checks are below uploads), then reports its hash. A
+    /// and no wanted compute waits (`client-compute.md` section 2.8;
+    /// uploads run in their own Web Worker and never wait for it), then
+    /// reports its hash. A
     /// recompute that differs from the drawn bytes takes their place,
     /// whatever the hub answers.
     fn start_check(&mut self) {
-        if self.job_running.get()
-            || self.budget == 0
-            || !self.jobs.is_empty()
-            || self.linking.get()
-            || self.uploading.get() > 0
-        {
+        if self.job_running.get() || self.budget == 0 || !self.jobs.is_empty() {
             return;
         }
         let Some(check) = self.checks.take() else {
             return;
         };
         self.job_running.set(true);
-        let (hub, cache, worker, stats, queue) = (
+        let (hub, cache, worker, stats, uploads) = (
             self.hub.clone(),
             self.cache.clone(),
             self.worker.clone(),
             self.stats.clone(),
-            self.queue.clone(),
+            self.uploads.clone(),
         );
         let (resolver, records, origin, plan, build) = (
             self.resolver.clone(),
@@ -686,7 +646,7 @@ impl WebFetcher {
                 stats: &stats,
                 records: &records,
                 origin,
-                queue: &queue,
+                uploads: &uploads,
                 plan: plan.as_deref(),
                 build: &build,
             };
@@ -958,7 +918,7 @@ impl WebFetcher {
         FetcherStats {
             tally: self.tally,
             directions: self.coordinator.stats(),
-            worker: self.stats.snapshot(),
+            worker: self.uploads.counters().apply(self.stats.snapshot()),
         }
     }
 
@@ -1234,72 +1194,4 @@ async fn epoch_indexes(
         out.insert(hash, index);
     }
     Ok(out)
-}
-
-/// What a batch of uploads needs ([`send_batch`]).
-struct SendContext {
-    hub: Rc<WebHub>,
-    queue: Rc<UploadQueue>,
-    stats: Arc<WorkerStats>,
-    uploading: Rc<Cell<usize>>,
-    sending: Rc<Cell<bool>>,
-}
-
-/// Asks for links for `batch` and sends each section straight to storage,
-/// at most [`MAX_UPLOADS_IN_FLIGHT`] at once (`client-compute.md` section
-/// 2.5), as the native sender does.
-async fn send_batch(ctx: &SendContext, build: &str, batch: Vec<EntryMeta>) {
-    let now = || js_sys::Date::now() as i64;
-    ctx.stats.link_requested();
-    let results = match ctx.hub.upload_links(build, &batch).await {
-        Ok(Some(r)) => r,
-        Ok(None) | Err(_) => {
-            for m in &batch {
-                ctx.queue.finish(m.seq, UploadOutcome::Retry, now());
-            }
-            return;
-        }
-    };
-    for (meta, r) in batch.into_iter().zip(results) {
-        match (r.result.as_str(), r.url, r.headers) {
-            ("stored", ..) => {
-                if r.sha256.as_deref() != Some(to_hex(&meta.sha256).as_str()) {
-                    let _ = ctx.hub.report_queued(build, &meta).await;
-                }
-                ctx.queue
-                    .finish(meta.seq, UploadOutcome::AlreadyStored, now());
-            }
-            ("refused", ..) => {
-                let outcome = match r.status {
-                    Some(s @ (400 | 403 | 409)) => UploadOutcome::Refused(s),
-                    _ => UploadOutcome::Retry,
-                };
-                ctx.queue.finish(meta.seq, outcome, now());
-            }
-            ("link", Some(url), Some(headers)) => {
-                while ctx.uploading.get() >= MAX_UPLOADS_IN_FLIGHT {
-                    super::hub::sleep(0.02).await;
-                }
-                if !ctx.sending.get() {
-                    ctx.queue.release(meta.seq);
-                    continue;
-                }
-                let Some(bytes) = ctx.queue.bytes(meta.seq) else {
-                    continue;
-                };
-                ctx.uploading.set(ctx.uploading.get() + 1);
-                let (hub, queue, uploading) =
-                    (ctx.hub.clone(), ctx.queue.clone(), ctx.uploading.clone());
-                wasm_bindgen_futures::spawn_local(async move {
-                    let outcome = match hub.put_link(&url, &headers, bytes).await {
-                        Ok(200..=299) => UploadOutcome::Sent,
-                        _ => UploadOutcome::Retry,
-                    };
-                    queue.finish(meta.seq, outcome, js_sys::Date::now() as i64);
-                    uploading.set(uploading.get() - 1);
-                });
-            }
-            _ => ctx.queue.finish(meta.seq, UploadOutcome::Retry, now()),
-        }
-    }
 }
