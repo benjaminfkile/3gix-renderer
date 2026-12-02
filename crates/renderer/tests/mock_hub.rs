@@ -1091,3 +1091,154 @@ fn a_build_whose_frame_record_disagrees_with_the_registry_is_refused() {
     assert!(e.contains(&format!("frame {}", common::CHILD)), "{e}");
     assert!(e.contains("mass"), "{e}");
 }
+
+/// Keeps stepping the `Home` view of `c` in `world`, as the frame loop
+/// does after the view settled, until `n` check tasks have ended
+/// (reported or failed), within `limit`.
+fn step_until_checks_end(c: &mut Client, world: &mut World, n: u64, limit: Duration) {
+    let start = Instant::now();
+    loop {
+        let w = c.fetcher.stats().worker;
+        if w.checks_reported + w.checks_failed >= n {
+            return;
+        }
+        assert!(start.elapsed() < limit, "checks hang: {w:?}");
+        step_home(c, world, start);
+    }
+}
+
+/// One step of the `Home` view of `c` in `world`, then a short wait.
+fn step_home(c: &mut Client, world: &mut World, start: Instant) {
+    let mut camera = Camera::home(&c.system);
+    camera.update_parent(&c.system);
+    let seen = Seen::instant(&c.system, &camera);
+    let now = start.elapsed().as_secs_f64();
+    matter_step(world, &mut c.fetcher, &seen, (WIDTH, HEIGHT), now);
+    c.fetcher.wait_for_events(Duration::from_millis(20));
+}
+
+/// The live case of U8b (`client-compute.md` sections 2.6 and 2.8): the
+/// client's key uploaded nothing (another client stored everything), and
+/// the hub answers, only after the view settled, tasks for the registry
+/// key and frame keys of layers the view also draws. Every task ends,
+/// reported, within a bounded time; and the settled view, whose wanted
+/// set is empty, still asks again and runs the next tasks.
+#[test]
+fn check_tasks_for_registry_and_frame_keys_after_the_view_settled_are_reported() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let mut a = connect(&rt, &hub, None);
+    stream_home(&mut a);
+    // Four depth 1 cells of the root frame are stored too, for a second
+    // round of tasks.
+    let children: Vec<CellKey> = (0..4)
+        .map(|i| CellKey::new(common::ROOT, 1, i & 1, (i >> 1) & 1, 0).unwrap())
+        .collect();
+    store_cells(&mut a, &children);
+    drop(a);
+    let stored = hub.counts().uploads_stored;
+    hub.hold_check_tasks();
+    let mut b = connect(&rt, &hub, None);
+    let mut world = settle_home(&mut b);
+    // The settled view's first request waits at the hub.
+    let start = Instant::now();
+    while hub.hub_requests().get("check-tasks").copied().unwrap_or(0) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no check-tasks request"
+        );
+        step_home(&mut b, &mut world, start);
+    }
+    let root = |f: u64| ChunkKey::Cell(CellKey::new(f, 0, 0, 0, 0).unwrap());
+    hub.queue_check_tasks(&[
+        ("frames", ChunkKey::Registry, 0),
+        ("matter", ChunkKey::Registry, 0),
+        ("matter", root(common::ROOT), 0),
+        ("matter", root(common::CHILD), 0),
+    ]);
+    hub.release_check_tasks();
+    step_until_checks_end(&mut b, &mut world, 4, Duration::from_secs(60));
+    let s = b.fetcher.stats().worker;
+    assert_eq!(s.check_tasks_received, 4, "{s:?}");
+    assert_eq!((s.checks_reported, s.checks_matched), (4, 4), "{s:?}");
+    assert_eq!((s.checks_disputed, s.checks_failed), (0, 0), "{s:?}");
+    assert_eq!(hub.check_reports().len(), 4);
+    // The view is settled and wants nothing more; the client asks again
+    // (10 s after its last request) and reports the next tasks too.
+    let next: Vec<_> = children.iter().map(matter_task).collect();
+    hub.queue_check_tasks(&next);
+    let n = 4 + next.len() as u64;
+    step_until_checks_end(&mut b, &mut world, n, Duration::from_secs(60));
+    let s = b.fetcher.stats().worker;
+    assert_eq!((s.check_tasks_received, s.checks_matched), (n, n), "{s:?}");
+    assert_eq!(s.checks_failed, 0, "{s:?}");
+    assert_eq!(hub.check_reports().len() as u64, n);
+    assert!(hub.check_reports().values().all(|&r| r == 1));
+    assert_eq!(
+        hub.counts().uploads_stored,
+        stored,
+        "the second key stores nothing"
+    );
+}
+
+/// `--stay-seconds` (`HeadlessRun::stay_seconds`): the headless run writes
+/// its screenshot once the view is ready, then keeps the loop running, so
+/// check tasks the hub answers only after the view settled are run and
+/// reported, and the statistics are taken at the end of the stay.
+#[test]
+fn a_headless_stay_runs_check_tasks_answered_after_the_view_is_ready() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let cells = matter(&stream_home(&mut connect(&rt, &hub, None)));
+    let tasks: Vec<_> = cells.keys().map(matter_task).collect();
+    // Held until the view is ready: no task arrives before the image.
+    hub.hold_check_tasks();
+    let mut c = connect(&rt, &hub, None);
+    let origin_ms = c.fetcher.origin_utc_ms().expect("the origin");
+    let now = gx_core::clock::universe_seconds(c.fetcher.now_utc_ms(), origin_ms);
+    let epoch = c.system.tree().epoch();
+    let clock = SimClock::at_now(epoch, now).with_origin_ms(origin_ms);
+    let mut sim = Simulation::new(c.system.clone(), clock);
+    let shot = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mock-hub-stay.png");
+    let _ = std::fs::remove_file(&shot);
+    let stay = 20.0;
+    let run = HeadlessRun {
+        overlay: false,
+        wait_ready_seconds: Some(90.0),
+        screenshot: Some(shot.clone()),
+        stay_seconds: stay,
+        ..HeadlessRun::home(WIDTH, HEIGHT)
+    };
+    // Releases the held answers once the screenshot is written.
+    let releaser = {
+        let (shot, hub_tasks) = (shot.clone(), tasks.clone());
+        let hub = &hub;
+        move || {
+            let start = Instant::now();
+            while !shot.exists() {
+                assert!(start.elapsed() < Duration::from_secs(120), "no screenshot");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            hub.queue_check_tasks(&hub_tasks);
+            hub.release_check_tasks();
+        }
+    };
+    let started = Instant::now();
+    let frame = std::thread::scope(|s| {
+        let r = s.spawn(releaser);
+        let frame = render_headless_view(&mut sim, Some(&mut c.fetcher), &run)
+            .expect("a wgpu adapter, software is fine");
+        r.join().unwrap();
+        frame
+    });
+    assert!(started.elapsed().as_secs_f64() >= stay);
+    assert!(frame.stats.ready);
+    let json = frame.stats.to_json();
+    let n = tasks.len().min(4) as u64;
+    assert_eq!(json["check_tasks_received"], n, "{json}");
+    assert_eq!(json["checks_reported"], n, "{json}");
+    assert_eq!(json["checks_matched"], n, "{json}");
+    assert_eq!(json["checks_disputed"], 0, "{json}");
+    assert_eq!(json["checks_failed"], 0, "{json}");
+    assert!(json["hub_requests"]["check-tasks"].as_u64().unwrap() >= 1);
+}

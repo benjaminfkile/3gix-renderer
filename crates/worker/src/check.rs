@@ -8,7 +8,8 @@
 //! every upload: the native pool asks the lane for work only when neither
 //! waits. Each check is run once; its recompute is hashed and reported,
 //! and the hub's answer is counted with
-//! [`crate::WorkerStats::check_finished`].
+//! [`crate::WorkerStats::check_reported`]; a task that ends any other
+//! way is counted with [`crate::WorkerStats::check_failed`].
 
 use crate::job::ComputeJob;
 use crate::stats::WorkerStats;
@@ -100,6 +101,18 @@ impl CheckLane {
         self.queue.lock().expect("check lane").pop_front()
     }
 
+    /// Removes the waiting check of layer `layer`, key `key`, and span
+    /// `span_index` (a task dropped before it ran). Returns `true` when
+    /// one was waiting.
+    pub fn remove(&self, layer: &str, key: &gx_core::key::ChunkKey, span_index: u64) -> bool {
+        let mut q = self.queue.lock().expect("check lane");
+        let before = q.len();
+        q.retain(|c| {
+            !(c.job.layer == layer && c.job.key() == *key && c.job.request.span_index == span_index)
+        });
+        q.len() != before
+    }
+
     /// Checks waiting.
     pub fn len(&self) -> usize {
         self.queue.lock().expect("check lane").len()
@@ -151,11 +164,14 @@ mod tests {
         assert!(lane.push(check(1)));
         assert!(lane.push(check(2)));
         assert!(!lane.push(check(3)));
-        assert_eq!(lane.take().unwrap().layer_index, 1);
-        assert_eq!(lane.take().unwrap().layer_index, 2);
+        let key = "1-0-0-0-0".parse().unwrap();
+        assert!(!lane.remove("other", &key, 0));
+        assert!(lane.remove("l", &key, 0));
         assert!(lane.take().is_none());
+        assert!(lane.push(check(1)));
+        assert_eq!(lane.take().unwrap().layer_index, 1);
         let n = stats.snapshot();
-        assert_eq!((n.checks_queued, n.checks_skipped), (2, 1));
+        assert_eq!((n.checks_queued, n.checks_skipped), (3, 1));
         assert_eq!(CHECK_LANE_CAPACITY, CheckLane::new(stats).capacity);
     }
 

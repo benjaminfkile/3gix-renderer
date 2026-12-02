@@ -72,7 +72,8 @@ pub struct WorkerSnapshot {
     pub check_tasks_received: u64,
     /// Checks put into the check lane.
     pub checks_queued: u64,
-    /// Check reports the hub answered, whatever the answer.
+    /// Check reports the hub took: answered `match`, `disputed`, or
+    /// `409` (section 10.4).
     pub checks_reported: u64,
     /// Checks whose recompute ran.
     pub checks_run: u64,
@@ -82,7 +83,12 @@ pub struct WorkerSnapshot {
     pub checks_matched: u64,
     /// Checks the hub answered `disputed`.
     pub checks_disputed: u64,
-    /// Checks whose recompute or report failed.
+    /// Check tasks finished without a report the hub took: the job could
+    /// not be built, the recompute failed, the report failed or was
+    /// answered anything but `match`, `disputed`, or `409`, or the task
+    /// was not finished within its time ([`WorkerStats::check_failed`]).
+    /// Every task received ends counted once here or in
+    /// `checks_reported`.
     pub checks_failed: u64,
     /// Uploads and check reports the hub answered `409`: it does not hold
     /// the inputs they were computed from as true (`client-compute.md`
@@ -184,9 +190,27 @@ impl WorkerStats {
         self.check_tasks_received.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Records a check report the hub answered.
-    pub fn check_reported(&self) {
-        self.checks_reported.fetch_add(1, Ordering::Relaxed);
+    /// Records a check report the hub answered with `status`, and how:
+    /// `match`, `disputed`, and `409` are reports the hub took; any other
+    /// status is a failed task ([`WorkerStats::check_failed`]). Returns
+    /// the outcome.
+    pub fn check_reported(&self, key: &str, status: u16) -> crate::check::CheckOutcome {
+        let outcome = crate::check::CheckOutcome::from_status(status);
+        if outcome == crate::check::CheckOutcome::Failed {
+            self.check_failed(key, &format!("the report was answered {status}"));
+        } else {
+            self.checks_reported.fetch_add(1, Ordering::Relaxed);
+            self.check_finished(outcome);
+        }
+        outcome
+    }
+
+    /// Records a check task finished without a report the hub took, and
+    /// logs why: the task of `key` could not be built, computed, or
+    /// reported, or ran out of time.
+    pub fn check_failed(&self, key: &str, reason: &str) {
+        tracing::info!(key, "check task failed: {reason}");
+        self.checks_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records a check put into the check lane.
@@ -204,8 +228,8 @@ impl WorkerStats {
         self.checks_run.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records the hub's answer to a check.
-    pub fn check_finished(&self, outcome: crate::check::CheckOutcome) {
+    /// Counts the hub's answer to a check by its outcome.
+    fn check_finished(&self, outcome: crate::check::CheckOutcome) {
         use crate::check::CheckOutcome;
         let counter = match outcome {
             CheckOutcome::Matched => &self.checks_matched,

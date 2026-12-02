@@ -183,6 +183,11 @@ fn api_stats(world: &World, fetcher: &WebFetcher, scene: &Scene, fps: f64) -> cr
         from_storage: fetcher.stats().directions.sections_from_storage,
         corrections_applied: fetcher.stats().directions.corrections_applied,
         reads_failed: fetcher.stats().directions.reads_failed,
+        check_tasks_received: m.check_tasks_received,
+        checks_reported: m.checks_reported,
+        checks_matched: m.checks_matched,
+        checks_disputed: m.checks_disputed,
+        checks_failed: m.checks_failed,
     }
 }
 

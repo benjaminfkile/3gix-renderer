@@ -72,7 +72,12 @@ or the view a number key jumps to), `--view-distance-scale <f64>` (a factor
 on that view's distance from its frame origin), `--wait-ready-seconds <f64>`
 (wait until every selected cell is ready and exit non-zero if that takes
 longer), `--stats-json <path.json>` (the overlay statistics: cells selected
-and fetched, bytes, the first and last round trip), and `--no-overlay`
+and fetched, bytes, the first and last round trip, and the check tasks:
+`check_tasks_received`, `checks_reported`, `checks_matched`,
+`checks_disputed`, `checks_failed`), `--stay-seconds <f64>` (after the
+view is ready and the screenshot written, keep running uploads, check
+tasks, and background requests this long before writing the statistics
+and exiting; default 0), and `--no-overlay`
 (matter only: no overlay text, frame markers, or lines).
 Sections, modules, and frame records come from the space's `storageUrl`,
 and source tiles, manifests, and epoch indexes from its `sourceStorageUrl`

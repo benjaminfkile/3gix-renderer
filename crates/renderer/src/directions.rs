@@ -101,7 +101,9 @@
 //!
 //! The coordinator chooses nothing to check: the hub hands out check
 //! tasks ([`crate::check_tasks`]), and the drivers ask for them with the
-//! highest-priority wanted keys ([`Coordinator::near_keys`]). When a
+//! highest-priority wanted keys ([`Coordinator::near_keys`]), those of the
+//! last wanted set that held any once the view is settled and wants
+//! none ([`Coordinator::view_started`]). When a
 //! task's recompute differs from the stored section (the hub answers
 //! `disputed`), the driver calls [`Coordinator::replace`]: the computed
 //! section takes the place of the stored one at that address from then
@@ -456,6 +458,10 @@ pub struct Coordinator {
     /// key and layer: the address, the correction, the failures so far,
     /// when the next read is due, and whether one is in flight.
     rereads: BTreeMap<(ChunkKey, usize), Reread>,
+    /// The highest-priority cells and surface tiles of the last wanted
+    /// set that held any ([`Coordinator::near_keys`]): a view whose every
+    /// key is drawn wants none, and is still looking there.
+    last_near: Vec<ChunkKey>,
 }
 
 /// A read tried again while its compute runs ([`Coordinator::read_done`]).
@@ -572,15 +578,29 @@ impl Coordinator {
         self.replaced.len()
     }
 
-    /// `true` when the wanted set holds a cell or a surface tile.
-    pub fn wants_view_keys(&self) -> bool {
-        (self.wanted.keys()).any(|k| matches!(k, ChunkKey::Cell(_) | ChunkKey::Surface(_)))
+    /// `true` once the view has wanted a cell or a surface tile, also
+    /// after every key it wanted is drawn and the wanted set holds none:
+    /// a settled view still looks somewhere, and check tasks are asked
+    /// near it (`client-compute.md` section 2.6).
+    pub fn view_started(&self) -> bool {
+        !self.last_near.is_empty() || !self.wanted_near(1).is_empty()
     }
 
     /// At most `n` wanted cells and surface tiles, highest priority first
-    /// (ties in key order): the `near` keys of a check-tasks request
-    /// (`client-compute.md` section 2.6).
+    /// (ties in key order); when the wanted set holds none (the view is
+    /// settled), those of the last wanted set that held any. The `near`
+    /// keys of a check-tasks request (`client-compute.md` section 2.6).
     pub fn near_keys(&self, n: usize) -> Vec<ChunkKey> {
+        let now = self.wanted_near(n);
+        if !now.is_empty() {
+            return now;
+        }
+        self.last_near.iter().take(n).copied().collect()
+    }
+
+    /// At most `n` wanted cells and surface tiles, highest priority first,
+    /// ties in key order.
+    fn wanted_near(&self, n: usize) -> Vec<ChunkKey> {
         let mut keys: Vec<(&ChunkKey, f64)> = (self.wanted.iter())
             .filter(|(k, _)| matches!(k, ChunkKey::Cell(_) | ChunkKey::Surface(_)))
             .map(|(k, p)| (k, *p))
@@ -662,6 +682,10 @@ impl Coordinator {
                 p
             };
             self.wanted.insert(k, p);
+        }
+        let near = self.wanted_near(crate::protocol::MAX_NEAR_KEYS);
+        if !near.is_empty() {
+            self.last_near = near;
         }
         let wanted = &self.wanted;
         self.finished.retain(|k| wanted.contains_key(k));

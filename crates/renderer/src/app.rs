@@ -144,6 +144,11 @@ pub fn api_stats(world: &World, fetcher: &Fetcher, scene: &Scene, fps: f64) -> a
         from_storage: fetcher.stats().directions.sections_from_storage,
         corrections_applied: fetcher.stats().directions.corrections_applied,
         reads_failed: fetcher.stats().directions.reads_failed,
+        check_tasks_received: m.check_tasks_received,
+        checks_reported: m.checks_reported,
+        checks_matched: m.checks_matched,
+        checks_disputed: m.checks_disputed,
+        checks_failed: m.checks_failed,
     }
 }
 
@@ -269,6 +274,14 @@ pub struct HeadlessRun {
     /// Layer ids to hide (`--hide-layers`), overriding the build's `shown`
     /// defaults; `None` keeps them.
     pub hide_layers: Option<Vec<String>>,
+    /// Where to write the image as PNG once it is rendered (`--screenshot`),
+    /// before staying.
+    pub screenshot: Option<std::path::PathBuf>,
+    /// After the image (and the screenshot), keep the matter loop running
+    /// this long, seconds, with a fetcher (`--stay-seconds`): uploads,
+    /// check tasks, and background requests go on, and the statistics
+    /// are taken at its end.
+    pub stay_seconds: f64,
 }
 
 impl HeadlessRun {
@@ -286,6 +299,8 @@ impl HeadlessRun {
             mesh_mode: crate::render::scene::MeshMode::Surfaces,
             adapter: None,
             hide_layers: None,
+            screenshot: None,
+            stay_seconds: 0.0,
         }
     }
 
@@ -302,6 +317,8 @@ impl HeadlessRun {
             mesh_mode: config.options.mesh_mode,
             adapter: config.adapter.clone(),
             hide_layers: config.options.hide_layers.clone(),
+            screenshot: config.screenshot.clone(),
+            stay_seconds: config.stay_seconds,
         }
     }
 }
@@ -471,6 +488,7 @@ impl HeadlessStats {
             "checks_skipped": m.checks_skipped,
             "checks_matched": m.checks_matched,
             "checks_disputed": m.checks_disputed,
+            "checks_failed": m.checks_failed,
         });
         let storage = serde_json::json!({
             "sections_from_storage": m.sections_from_storage,
@@ -629,7 +647,7 @@ pub fn render_headless_view(
     }
     let mut headless = Headless::new(width, height, run.adapter.as_deref())?;
     tracing::info!(adapter = headless.adapter_name(), "headless rendering");
-    let info = overlay_info(
+    let mut info = overlay_info(
         sim,
         &seen,
         &camera,
@@ -643,13 +661,30 @@ pub fn render_headless_view(
         ..Exposure::default()
     };
     let image = headless.render_with(&scene, run.overlay.then_some(text.as_str()), exposure)?;
+    if let Some(path) = &run.screenshot {
+        image.write_png(path)?;
+        tracing::info!(path = %path.display(), "screenshot written");
+    }
+    // Whether the view was ready is decided at the image, not after a stay.
+    let ready = world.ready();
+    if let (Some(f), true) = (fetcher.as_deref_mut(), run.stay_seconds > 0.0) {
+        stay(
+            &mut world,
+            f,
+            &seen,
+            (width, height),
+            run.stay_seconds,
+            start,
+        );
+        info.matter = matter_stats(&world, Some(f), &scene);
+    }
     Ok(HeadlessFrame {
         image,
         stats: HeadlessStats {
             view: run.view,
             overlay: info,
             cells_pinned: world.counts().cache.pinned,
-            ready: world.ready(),
+            ready,
             stream_seconds,
             settle_seconds,
             open_edges: sim.system().tree().get(camera.frame_id).map_or(0, |f| {
@@ -680,6 +715,26 @@ pub fn render_headless_view(
     })
 }
 
+/// Keeps the matter loop of a finished headless view running for
+/// `seconds` (`--stay-seconds`): the same step as before the image, with
+/// the view held, so uploads, check tasks, and background requests go on.
+fn stay(
+    world: &mut World,
+    fetcher: &mut Fetcher,
+    seen: &Seen,
+    view_px: (u32, u32),
+    seconds: f64,
+    start: Instant,
+) {
+    tracing::info!(seconds, "staying");
+    let until = Instant::now() + Duration::from_secs_f64(seconds);
+    while Instant::now() < until {
+        matter_step(world, fetcher, seen, view_px, start.elapsed().as_secs_f64());
+        let left = until.saturating_duration_since(Instant::now());
+        fetcher.wait_for_events(HEADLESS_STEP_WAIT.min(left));
+    }
+}
+
 /// The `--headless` run: one frame offscreen, written to the screenshot path
 /// if one was given, with its statistics written to the `--stats-json`
 /// path. Cells come through `fetcher`. With `--wait-ready-seconds`, fails
@@ -690,12 +745,8 @@ pub fn run_headless(config: &Config, system: FrameSystem, mut fetcher: Fetcher) 
     let mut sim = launch_simulation(system, config, origin_ms, now_ms);
     let run = HeadlessRun::from_config(config);
     let frame = render_headless_view(&mut sim, Some(&mut fetcher), &run)?;
-    match &config.screenshot {
-        Some(path) => {
-            frame.image.write_png(path)?;
-            tracing::info!(path = %path.display(), "screenshot written");
-        }
-        None => tracing::info!("headless frame rendered"),
+    if config.screenshot.is_none() {
+        tracing::info!("headless frame rendered");
     }
     if let Some(path) = &config.stats_json {
         let json = serde_json::to_string_pretty(&frame.stats.to_json())?;

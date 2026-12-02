@@ -171,6 +171,18 @@ pub struct Stats {
     /// Reads from storage that failed with anything but `404` so far; each
     /// started the compute at once.
     pub reads_failed: u64,
+    /// Check tasks the hub handed this client so far (`client-compute.md`
+    /// section 2.6).
+    pub check_tasks_received: u64,
+    /// Check reports the hub took (`match`, `disputed`, or `409`).
+    pub checks_reported: u64,
+    /// Checks the hub answered `match`.
+    pub checks_matched: u64,
+    /// Checks the hub answered `disputed`.
+    pub checks_disputed: u64,
+    /// Check tasks finished without a report the hub took: not built, not
+    /// computed, not reported, or out of time.
+    pub checks_failed: u64,
 }
 
 /// The free camera's input from the application (`setFlightInput`,

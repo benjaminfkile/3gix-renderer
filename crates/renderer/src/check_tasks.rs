@@ -20,10 +20,15 @@
 //!   run: at most `max`, none already held. Each runs once in the check
 //!   lane and is reported once; [`CheckTasks::finished`] then lets the
 //!   client hold another.
+//! - Every task held ends: run and reported, or finished at once when it
+//!   cannot be built, computed, or reported (the drivers count it in
+//!   `checks_failed` and log why). [`CheckTasks::expire`] ends a task not
+//!   finished within [`TASK_TIMEOUT_SECONDS`] of being received, so a
+//!   check that never starts or never ends cannot hold a place for good.
 
 use crate::protocol::CheckTask;
 pub use crate::protocol::{MAX_CHECK_TASKS, MAX_NEAR_KEYS};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// Least time between two check-tasks requests, seconds.
 pub const ASK_INTERVAL_SECONDS: f64 = 10.0;
@@ -31,11 +36,16 @@ pub const ASK_INTERVAL_SECONDS: f64 = 10.0;
 /// Wait after an empty answer before asking again, seconds.
 pub const EMPTY_WAIT_SECONDS: f64 = 60.0;
 
+/// Longest a task is held, seconds from when it was received: one not
+/// finished by then is dropped and finished ([`CheckTasks::expire`]).
+pub const TASK_TIMEOUT_SECONDS: f64 = 300.0;
+
 /// The check tasks held and when to ask for more. See the module docs.
 #[derive(Debug, Default)]
 pub struct CheckTasks {
-    /// Tasks received and not yet finished.
-    held: BTreeSet<CheckTask>,
+    /// Tasks received and not yet finished, with when each was received,
+    /// seconds.
+    held: BTreeMap<CheckTask, f64>,
     /// `true` while a request is in flight.
     asking: bool,
     /// The `max` of the request in flight.
@@ -97,7 +107,8 @@ impl CheckTasks {
             if out.len() >= room {
                 break;
             }
-            if self.held.insert(t.clone()) {
+            if !self.held.contains_key(&t) {
+                self.held.insert(t.clone(), now);
                 out.push(t);
             }
         }
@@ -105,8 +116,24 @@ impl CheckTasks {
     }
 
     /// Ends `task`, run and reported or given up: it is no longer held.
-    pub fn finished(&mut self, task: &CheckTask) {
-        self.held.remove(task);
+    /// Returns `false` when it was not held (already expired): its end is
+    /// counted once, when it was dropped.
+    pub fn finished(&mut self, task: &CheckTask) -> bool {
+        self.held.remove(task).is_some()
+    }
+
+    /// Drops and returns, in task order, every task received
+    /// [`TASK_TIMEOUT_SECONDS`] or more before `now` and not finished:
+    /// each is finished, and the driver counts it as failed.
+    pub fn expire(&mut self, now: f64) -> Vec<CheckTask> {
+        let late: Vec<CheckTask> = (self.held.iter())
+            .filter(|(_, &at)| now - at >= TASK_TIMEOUT_SECONDS)
+            .map(|(t, _)| t.clone())
+            .collect();
+        for t in &late {
+            self.held.remove(t);
+        }
+        late
     }
 
     /// Tasks held now.
@@ -156,7 +183,8 @@ mod tests {
         assert_eq!(c.held(), 4);
         // Full: nothing is asked, whatever the time.
         assert_eq!(c.ask(20.0, false, true), None);
-        c.finished(&task(2));
+        assert!(c.finished(&task(2)));
+        assert!(!c.finished(&task(2)), "finished once");
         // Not before 10 s after the last ask.
         assert_eq!(c.ask(9.9, false, true), None);
         assert_eq!(c.ask(10.0, false, true), Some(1));
@@ -178,5 +206,22 @@ mod tests {
         assert!(c.answered(61.5, Err("down".into())).is_empty());
         assert_eq!(c.ask(70.9, false, true), None);
         assert_eq!(c.ask(71.0, false, true), Some(4));
+    }
+
+    #[test]
+    fn a_task_not_finished_within_five_minutes_is_dropped() {
+        let mut c = CheckTasks::new();
+        assert_eq!(c.ask(0.0, false, true), Some(4));
+        assert_eq!(c.answered(1.0, Ok(vec![task(1), task(2)])).len(), 2);
+        assert_eq!(c.ask(11.0, false, true), Some(2));
+        assert_eq!(c.answered(12.0, Ok(vec![task(3)])).len(), 1);
+        assert!(c.expire(300.9).is_empty());
+        assert_eq!(c.expire(301.0), vec![task(1), task(2)]);
+        assert_eq!(c.held(), 1);
+        // A dropped task that ends later is not finished twice.
+        assert!(!c.finished(&task(1)));
+        assert_eq!(c.expire(312.0), vec![task(3)]);
+        assert_eq!(c.held(), 0);
+        assert_eq!(c.ask(312.0, false, true), Some(4));
     }
 }

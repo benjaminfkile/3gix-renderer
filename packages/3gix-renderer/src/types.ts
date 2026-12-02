@@ -196,6 +196,16 @@ export interface Stats {
     correctionsApplied: number;
     /** Storage reads that failed with anything but 404 so far; each started the compute at once. */
     readsFailed: number;
+    /** Check tasks the hub handed this client so far. */
+    checkTasksReceived: number;
+    /** Check reports the hub took (match, disputed, or 409). */
+    checksReported: number;
+    /** Checks the hub answered match. */
+    checksMatched: number;
+    /** Checks the hub answered disputed. */
+    checksDisputed: number;
+    /** Check tasks finished without a report the hub took: not built, not computed, not reported, or out of time. */
+    checksFailed: number;
 }
 
 /** What each event (section 8) carries. */

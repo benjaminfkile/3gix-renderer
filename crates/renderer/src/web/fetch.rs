@@ -75,10 +75,12 @@ pub const BUILD_SLICE_SECONDS: f64 = 0.003;
 enum Internal {
     /// A check-tasks answer.
     CheckTasks(Result<Vec<CheckTask>, String>),
-    /// A check task done; with the layer, the address, and the recompute
-    /// when the hub disputed it.
+    /// A check task done: the status the hub answered its report, or why
+    /// it was not reported; with the layer, the address, and the
+    /// recompute when the hub disputed it.
     CheckDone {
         task: CheckTask,
+        result: Result<u16, String>,
         replace: Option<(usize, [u8; 32], Computed)>,
     },
     Directions(Vec<ChunkKey>, Result<DirectionsResponse, String>),
@@ -472,8 +474,26 @@ impl WebFetcher {
                 }
                 Vec::new()
             }
-            Internal::CheckDone { task, replace } => {
-                self.check_tasks.finished(&task);
+            Internal::CheckDone {
+                task,
+                result,
+                replace,
+            } => {
+                // A task dropped for its time was counted then.
+                if self.check_tasks.finished(&task) {
+                    match result {
+                        Ok(status) => {
+                            let outcome = self.stats.check_reported(&task.key.to_string(), status);
+                            if outcome == CheckOutcome::Failed {
+                                check_failed_log(
+                                    &task,
+                                    &format!("the report was answered {status}"),
+                                );
+                            }
+                        }
+                        Err(reason) => self.check_failed(&task, &reason),
+                    }
+                }
                 let Some((layer, address, computed)) = replace else {
                     return Vec::new();
                 };
@@ -534,6 +554,7 @@ impl WebFetcher {
             actions = self.coordinator.poll(self.now());
         }
         self.start_job();
+        self.expire_check_tasks();
         self.ask_check_tasks();
         self.start_check();
         if let Some(c) = &self.cache {
@@ -549,7 +570,7 @@ impl WebFetcher {
     fn ask_check_tasks(&mut self) {
         // Tasks are near what the view looks at: nothing is asked before
         // it wants a cell or a tile.
-        if !self.coordinator.wants_view_keys() {
+        if !self.coordinator.view_started() {
             return;
         }
         let computing = self.budget > 0 && self.coordinator.origin_utc_ms().is_some();
@@ -579,14 +600,40 @@ impl WebFetcher {
             None => crate::protocol::check_task_job(&self.build, &task, origin, &self.records),
         };
         let queued = match job {
-            Ok((layer_index, job)) => self.checks.push(CheckJob { job, layer_index }),
-            Err(_) => {
-                self.stats.check_skipped();
-                false
+            Ok((layer_index, job)) => {
+                if self.checks.push(CheckJob { job, layer_index }) {
+                    Ok(())
+                } else {
+                    Err("the check lane is full or the layer is unshared".to_string())
+                }
             }
+            Err(e) => Err(format!("the job cannot be built: {e:#}")),
         };
-        if !queued {
+        if let Err(reason) = queued {
             self.check_tasks.finished(&task);
+            self.check_failed(&task, &reason);
+        }
+    }
+
+    /// Counts `task` as failed and logs `reason` on the console.
+    fn check_failed(&self, task: &CheckTask, reason: &str) {
+        self.stats.check_failed(&task.key.to_string(), reason);
+        check_failed_log(task, reason);
+    }
+
+    /// Drops every task held past [`crate::check_tasks::TASK_TIMEOUT_SECONDS`]
+    /// (`client-compute.md` section 2.6): out of the check lane if it
+    /// waits there, finished, and counted as failed.
+    fn expire_check_tasks(&mut self) {
+        for task in self.check_tasks.expire(self.now()) {
+            self.checks.remove(&task.layer, &task.key, task.span_index);
+            self.check_failed(
+                &task,
+                &format!(
+                    "not finished within {} s of being received",
+                    crate::check_tasks::TASK_TIMEOUT_SECONDS
+                ),
+            );
         }
     }
 
@@ -720,33 +767,30 @@ impl WebFetcher {
             };
             let result = resolver.compute(&platform, &check.job, 0.0).await;
             running.set(false);
-            let Ok(computed) = result else {
-                stats.check_skipped();
-                inbox.borrow_mut().push_back(Internal::CheckDone {
-                    task,
-                    replace: None,
-                });
-                return;
+            let computed = match result {
+                Ok(c) => c,
+                Err(e) => {
+                    inbox.borrow_mut().push_back(Internal::CheckDone {
+                        task,
+                        result: Err(format!("the recompute failed: {e}")),
+                        replace: None,
+                    });
+                    return;
+                }
             };
             stats.check_run();
             check.job.inputs_sha256 = computed.inputs_sha256;
             let hash = sha256(&computed.bytes);
-            let outcome = match hub.check(&check.job, &hash).await {
-                Ok(status) => {
-                    stats.check_reported();
-                    CheckOutcome::from_status(status)
-                }
-                Err(_) => CheckOutcome::Failed,
-            };
-            stats.check_finished(outcome);
-            let replace = (outcome == CheckOutcome::Disputed).then_some((
-                check.layer_index,
-                check.job.address,
-                computed,
-            ));
-            inbox
-                .borrow_mut()
-                .push_back(Internal::CheckDone { task, replace });
+            let result = (hub.check(&check.job, &hash).await)
+                .map_err(|e| format!("the report failed: {e:#}"));
+            let disputed =
+                matches!(result, Ok(s) if CheckOutcome::from_status(s) == CheckOutcome::Disputed);
+            let replace = disputed.then_some((check.layer_index, check.job.address, computed));
+            inbox.borrow_mut().push_back(Internal::CheckDone {
+                task,
+                result,
+                replace,
+            });
         });
     }
 
@@ -1226,4 +1270,16 @@ async fn epoch_indexes(
         out.insert(hash, index);
     }
     Ok(out)
+}
+
+/// Logs on the console why check task `task` ended without a report the
+/// hub took (`client-compute.md` section 2.6).
+fn check_failed_log(task: &CheckTask, reason: &str) {
+    web_sys::console::warn_1(
+        &format!(
+            "gx-renderer: check task {} {} span {} failed: {reason}",
+            task.layer, task.key, task.span_index
+        )
+        .into(),
+    );
 }
