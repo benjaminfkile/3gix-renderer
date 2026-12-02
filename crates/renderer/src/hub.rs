@@ -769,6 +769,42 @@ impl HubClient {
         Ok(resp.status().as_u16())
     }
 
+    /// Asks for at most `max` check tasks near `near`
+    /// (`client-compute.md` section 2.6): `POST .../check-tasks` on the
+    /// active build. The answer's tasks with a well formed key, possibly
+    /// none; any status but `200` is an error.
+    pub async fn check_tasks(
+        &self,
+        max: usize,
+        near: &[ChunkKey],
+    ) -> Result<Vec<crate::protocol::CheckTask>> {
+        let body = crate::protocol::CheckTasksRequest {
+            max,
+            near: near.iter().map(|k| k.to_string()).collect(),
+        };
+        self.count("check-tasks");
+        let resp = self
+            .http
+            .post(self.routes.check_tasks(self.build_id()))
+            .header(API_KEY_HEADER, self.api_key.expose())
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&body).context("check tasks: encoding the request")?)
+            .send()
+            .await
+            .map_err(|e| anyhow!("check tasks: {}", e.without_url()))?;
+        let status = resp.status().as_u16();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("check tasks: {}", e.without_url()))?;
+        if status != 200 {
+            bail!("check tasks: status {status}");
+        }
+        let answer: crate::protocol::CheckTasksResponse =
+            serde_json::from_slice(&bytes).context("check tasks: decoding the answer")?;
+        Ok(answer.tasks())
+    }
+
     /// Asks for upload links for at most [`gx_worker::LINK_BATCH`] queued
     /// sections of `build_id` (`client-compute.md` section 2.5). `None`
     /// when the hub answered `429` for the whole request; any other

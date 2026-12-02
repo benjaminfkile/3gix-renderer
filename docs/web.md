@@ -9,8 +9,9 @@ from one codebase). The browser-only code is the `web` module
 - `winit` draws on a canvas element instead of a window, and wgpu runs on
   the browser's WebGPU.
 - The hub client (`web::hub`) uses `reqwest`'s wasm client (the browser's
-  `fetch`) for the client config, the clock, the build, and check
-  reports, and
+  `fetch`) for the client config, the clock, the build, check tasks
+  (`POST .../check-tasks`, asked as the desktop asks them, see
+  `docs/architecture.md`), and check reports, and
   reads storage through the CDN by URL (`{storageUrl}sections/{address}`,
   modules, frame records, and from `{sourceStorageUrl}` source tiles,
   manifests, and epoch indexes) with no API key. Directions are asked only

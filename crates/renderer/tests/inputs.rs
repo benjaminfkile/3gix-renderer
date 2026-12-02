@@ -226,48 +226,45 @@ fn a_409_is_counted_and_not_retried() {
     assert_eq!(h.uploads_stored, keys + 1, "matter and frames only: {h:?}");
 }
 
-/// A downloaded section of a layer with inputs is checked by recomputing
-/// it with its inputs resolved the same way (`client-compute.md` sections
-/// 2.6 and 10.3), and the report names its inputs (10.4).
+/// A check task of a layer with inputs is recomputed with its inputs
+/// resolved the same way (`client-compute.md` sections 2.6 and 10.3), and
+/// the report names its inputs (10.4).
 #[test]
-fn checks_of_a_layer_with_inputs_resolve_their_inputs() {
-    // Random checks need `checkRate`, which only directions carry: a hub
-    // whose clock reports no origin keeps the client on directions.
+fn check_tasks_of_a_layer_with_inputs_resolve_their_inputs() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let options = MockHubOptions {
-        legacy_origin: true,
-        ..space(1)
-    };
-    let hub = rt.block_on(MockHub::start(options)).unwrap();
+    let hub = rt.block_on(MockHub::start(space(1))).unwrap();
     let mut a = connect(&rt, &hub, 2);
     fetch(&mut a, &cells());
     let before = hub.counts();
-    hub.set_check_rate(Some(1.0));
+    let tasks: Vec<_> = (cells().into_iter())
+        .map(|c| ("reader", gx_core::key::ChunkKey::Cell(c), 0))
+        .collect();
+    hub.queue_check_tasks(&tasks);
     let mut b = connect(&rt, &hub, 2);
-    fetch(&mut b, &cells());
+    // Tasks are asked near what the view wants once nothing is in flight:
+    // the cells stay wanted as a view's selection keeps them.
+    let extent = gx_core::units::Meters::new(common::ROOT_EXTENT);
+    b.set_wanted_cells(cells().into_iter().map(|c| (c, extent, 1.0)).collect());
     let start = Instant::now();
-    loop {
-        let w = b.stats().worker;
-        let answered = w.checks_matched
-            + w.checks_disputed
-            + w.checks_failed
-            + w.checks_skipped
-            + w.inputs_conflicts;
-        if w.checks_queued > 0 && answered >= w.checks_queued {
-            break;
-        }
+    while b.stats().worker.checks_reported < tasks.len() as u64 {
         assert!(
             start.elapsed() < Duration::from_secs(120),
-            "checks hang: {w:?}"
+            "checks hang: {:?}",
+            b.stats().worker
         );
         b.fetcher_wait();
     }
     let w = b.stats().worker;
     let h = hub.counts();
-    assert_eq!(w.checks_matched, w.checks_queued, "{w:?}");
+    assert_eq!(w.check_tasks_received, tasks.len() as u64, "{w:?}");
+    assert_eq!(w.checks_matched, tasks.len() as u64, "{w:?}");
     assert_eq!(h.checks_disputed, 0, "{h:?}");
     let reader_checks = h.inputs_headers - before.inputs_headers;
-    assert!(reader_checks >= 1, "a reader section was checked: {h:?}");
+    assert_eq!(
+        reader_checks,
+        tasks.len() as u64,
+        "every report names its inputs: {h:?}"
+    );
 }
 
 trait Wait {

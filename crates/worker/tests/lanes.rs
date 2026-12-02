@@ -268,7 +268,6 @@ fn a_busy_worker_runs_no_check_and_a_full_lane_skips_new_ones() {
         lane.push(CheckJob {
             job: job(100 + i),
             layer_index: 0,
-            drawn: [0; 32],
         });
     }
     let n = stats.snapshot();

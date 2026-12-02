@@ -1,13 +1,13 @@
 //! The check lane (`client-compute.md` sections 2.6, "On the client", and
-//! 2.8, checks): downloaded sections chosen to be recomputed and reported,
-//! without any I/O.
+//! 2.8, checks): the hub's check tasks, each a stored section to recompute
+//! and report, without any I/O.
 //!
-//! The lane holds at most [`CHECK_LANE_CAPACITY`] checks; a new check into
-//! a full lane is skipped and counted, never queued in place of an older
-//! one. A check runs below every compute and every upload: the native pool
-//! asks the lane for work only when neither waits. Each check is run once;
-//! its recompute is hashed and compared with the hash of the bytes drawn
-//! ([`CheckJob::drawn`]), and the hub's answer is counted with
+//! The lane holds at most [`CHECK_LANE_CAPACITY`] checks, the most tasks a
+//! client holds; a new check into a full lane is skipped and counted, never
+//! queued in place of an older one. A check runs below every compute and
+//! every upload: the native pool asks the lane for work only when neither
+//! waits. Each check is run once; its recompute is hashed and reported,
+//! and the hub's answer is counted with
 //! [`crate::WorkerStats::check_finished`].
 
 use crate::job::ComputeJob;
@@ -15,10 +15,11 @@ use crate::stats::WorkerStats;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-/// Most checks the lane holds (`client-compute.md` section 2.8: bounded).
-pub const CHECK_LANE_CAPACITY: usize = 32;
+/// Most checks the lane holds (`client-compute.md` section 2.8: at most 4
+/// tasks at a time).
+pub const CHECK_LANE_CAPACITY: usize = 4;
 
-/// One downloaded section to recompute and report.
+/// One check task's section to recompute and report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckJob {
     /// The job that recomputes it: address, layer, key, span index,
@@ -26,8 +27,6 @@ pub struct CheckJob {
     pub job: ComputeJob,
     /// The layer's index in the build.
     pub layer_index: usize,
-    /// SHA-256 of the bytes the renderer drew.
-    pub drawn: [u8; 32],
 }
 
 /// What the hub made of a check (`client-compute.md` section 2.6).
@@ -141,8 +140,7 @@ mod tests {
                 frames_per_slot: Vec::new(),
                 inputs_sha256: None,
             },
-            layer_index: 0,
-            drawn: [i; 32],
+            layer_index: i as usize,
         }
     }
 
@@ -153,8 +151,8 @@ mod tests {
         assert!(lane.push(check(1)));
         assert!(lane.push(check(2)));
         assert!(!lane.push(check(3)));
-        assert_eq!(lane.take().unwrap().drawn, [1; 32]);
-        assert_eq!(lane.take().unwrap().drawn, [2; 32]);
+        assert_eq!(lane.take().unwrap().layer_index, 1);
+        assert_eq!(lane.take().unwrap().layer_index, 2);
         assert!(lane.take().is_none());
         let n = stats.snapshot();
         assert_eq!((n.checks_queued, n.checks_skipped), (2, 1));

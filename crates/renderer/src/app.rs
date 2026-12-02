@@ -464,7 +464,9 @@ impl HeadlessStats {
             "cells_requested_ahead": self.cells_requested_ahead,
         });
         let checks = serde_json::json!({
+            "check_tasks_received": m.check_tasks_received,
             "checks_queued": m.checks_queued,
+            "checks_reported": m.checks_reported,
             "checks_run": m.checks_run,
             "checks_skipped": m.checks_skipped,
             "checks_matched": m.checks_matched,

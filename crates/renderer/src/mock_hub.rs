@@ -9,9 +9,7 @@
 //!   with 2 s of tolerance) with `422`, and answers per key and layer
 //!   `empty` (attachment, exclusivity, max depth), `local` for an unshared
 //!   layer ([`MockLayer::shared`]), `ready` with the stored bytes'
-//!   `sha256` and a `checkRate` of `max(1 / (1 + c), 0.01)` for `c`
-//!   matches (or the rate set by [`MockHub::set_check_rate`]), or
-//!   `missing`.
+//!   `sha256` (no `checkRate`: checks are tasks now), or `missing`.
 //! - `PUT /space/{s}/build/{b}/section/{address}` (section 2.5) with
 //!   `X-Layer`, `X-Key`, `X-Span-Index`, and `X-Content-Sha256`: never
 //!   answered once [`MockHub::hold_uploads`] was called; `403` for a
@@ -42,6 +40,12 @@
 //!   address (counted in `uploads_stored`; a stored address counts a match
 //!   or a dispute instead), then `200`. Never answered once
 //!   [`MockHub::hold_uploads`] was called.
+//! - `POST /space/{s}/build/{b}/check-tasks` (section 2.6) with body
+//!   `{"max", "near"}`: `400` for a malformed body, `max` above 4, or
+//!   more than 16 `near` keys; else `200 {"tasks": [...]}` with at most
+//!   `max` of the tasks queued by [`MockHub::queue_check_tasks`], oldest
+//!   first, each handed out once (possibly none). Every request is kept
+//!   ([`MockHub::check_task_requests`]).
 //! - `POST /space/{s}/build/{b}/section/{address}/check` (section 2.6)
 //!   with body `{"sha256"}` and the headers of 2.5 but `X-Content-Sha256`:
 //!   `403` for a revoked key or an unshared layer, `400` as for uploads,
@@ -391,8 +395,12 @@ struct Space {
     /// Check reports answered so far, and the most allowed.
     reports: u64,
     report_limit: u64,
-    /// Every `ready` answer's `checkRate`, in place of the hub's rule.
-    check_rate: Option<f64>,
+    /// Check tasks still to hand out, oldest first.
+    check_tasks: std::collections::VecDeque<crate::protocol::RawCheckTask>,
+    /// Every check-tasks request, in the order received.
+    check_task_requests: Vec<crate::protocol::CheckTasksRequest>,
+    /// Check reports counted against the limit, by address.
+    reports_by_address: BTreeMap<String, u64>,
     /// Uploads and checks of layers with inputs are answered `409`, as
     /// the hub does when it holds other inputs as true (section 10.4).
     refusing_inputs: bool,
@@ -558,7 +566,9 @@ impl MockHub {
                 holding: false,
                 reports: 0,
                 report_limit: u64::MAX,
-                check_rate: None,
+                check_tasks: Default::default(),
+                check_task_requests: Vec::new(),
+                reports_by_address: BTreeMap::new(),
                 refusing_inputs: false,
                 link_ttl_ms: 3_600_000,
                 link_limit: u64::MAX,
@@ -643,10 +653,36 @@ impl MockHub {
         self.state.space.lock().expect("space").holding = true;
     }
 
-    /// Answers every later `ready` with `checkRate` `rate` instead of the
-    /// hub's rule (`None` goes back to the rule).
-    pub fn set_check_rate(&self, rate: Option<f64>) {
-        self.state.space.lock().expect("space").check_rate = rate;
+    /// Queues check tasks, each `(layer id, key, span index)`, to hand
+    /// out at the check-tasks route, oldest first, each once.
+    pub fn queue_check_tasks(&self, tasks: &[(&str, ChunkKey, u64)]) {
+        let mut space = self.state.space.lock().expect("space");
+        for (layer, key, span_index) in tasks {
+            space.check_tasks.push_back(crate::protocol::RawCheckTask {
+                layer: layer.to_string(),
+                key: key.to_string(),
+                span_index: *span_index,
+            });
+        }
+    }
+
+    /// Check tasks queued and not handed out yet.
+    pub fn check_tasks_waiting(&self) -> usize {
+        self.state.space.lock().expect("space").check_tasks.len()
+    }
+
+    /// Every check-tasks request so far, in the order received.
+    pub fn check_task_requests(&self) -> Vec<crate::protocol::CheckTasksRequest> {
+        (self.state.space.lock().expect("space"))
+            .check_task_requests
+            .clone()
+    }
+
+    /// Check reports counted so far, by address (lowercase hex).
+    pub fn check_reports(&self) -> BTreeMap<String, u64> {
+        (self.state.space.lock().expect("space"))
+            .reports_by_address
+            .clone()
     }
 
     /// Answers every check after the first `reports` with `429`, as the
@@ -1069,6 +1105,10 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
             let (status, answer) = directions(&state, &body);
             json(&mut stream, status, &answer).await
         }
+        "POST" if path == format!("{build}/check-tasks") => {
+            let (status, answer) = check_tasks(&state, &body);
+            json(&mut stream, status, &answer).await
+        }
         "POST" if path == format!("{build}/upload-links") => {
             let (status, answer) = upload_links(&state, &body);
             json(&mut stream, status, &answer).await
@@ -1119,6 +1159,7 @@ fn hub_route(method: &str, path: &str, space: &str) -> &'static str {
         ("GET", "/clock") => "clock",
         ("GET", "/build/active") => "build/active",
         ("POST", r) if r.ends_with("/directions") => "directions",
+        ("POST", r) if r.ends_with("/check-tasks") => "check-tasks",
         ("POST", r) if r.ends_with("/check") => "check",
         ("POST", r) if r.ends_with("/upload-links") => "upload-links",
         ("PUT", _) => "upload",
@@ -1461,11 +1502,6 @@ fn directions(state: &State, body: &[u8]) -> (&'static str, serde_json::Value) {
                 Some(stored) if l.shared => {
                     d.state = "ready".into();
                     d.sha256 = Some(to_hex(&stored.sha256));
-                    d.check_rate = Some(
-                        space
-                            .check_rate
-                            .unwrap_or((1.0 / (1.0 + stored.matches as f64)).max(0.01)),
-                    );
                     c.ready_answers.fetch_add(1, Ordering::SeqCst);
                 }
                 _ => {
@@ -1743,6 +1779,28 @@ fn upload(
     ("201 Created", serde_json::json!({}))
 }
 
+/// `POST .../check-tasks` (module docs).
+fn check_tasks(state: &State, body: &[u8]) -> (&'static str, serde_json::Value) {
+    use crate::protocol::{CheckTasksRequest, MAX_CHECK_TASKS, MAX_NEAR_KEYS};
+    let Ok(req) = serde_json::from_slice::<CheckTasksRequest>(body) else {
+        return (
+            "400 Bad Request",
+            refusal("the body is not {\"max\", \"near\"}"),
+        );
+    };
+    if req.max > MAX_CHECK_TASKS || req.near.len() > MAX_NEAR_KEYS {
+        return (
+            "400 Bad Request",
+            refusal("max above 4 or more than 16 near keys"),
+        );
+    }
+    let mut space = state.space.lock().expect("space");
+    let n = req.max.min(space.check_tasks.len());
+    let tasks: Vec<_> = space.check_tasks.drain(..n).collect();
+    space.check_task_requests.push(req);
+    ("200 OK", serde_json::json!({ "tasks": tasks }))
+}
+
 /// Applies a check (`client-compute.md` section 2.6).
 fn check(
     state: &State,
@@ -1801,6 +1859,10 @@ fn check(
         return refuse("429 Too Many Requests", "over the report limit");
     }
     space.reports += 1;
+    *space
+        .reports_by_address
+        .entry(address.to_string())
+        .or_default() += 1;
     let Some(stored) = space.sections.get_mut(address) else {
         return refuse("404 Not Found", "nothing is stored at the address");
     };

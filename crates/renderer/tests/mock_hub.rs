@@ -28,14 +28,12 @@
 //! - two clients at once both compute what they need; the hub stores the
 //!   first copy and matches the second; cells every layer is empty for
 //!   need no request at all;
-//! - checks (section 2.6), against a hub that still sends directions and
-//!   `checkRate` ([`MockHubOptions::legacy_origin`]; a client deciding from
-//!   the build makes no random checks until check tasks arrive): at rate 0
-//!   nothing is checked, at rate 1 every
-//!   downloaded section is recomputed once the view's computes are done
-//!   and reported `match`; a section the hub stores wrongly is replaced
-//!   by the computed one and reported `disputed`; while wanted computes
-//!   wait no check runs;
+//! - check tasks (section 2.6): the client asks with `max` 4 and the
+//!   view's keys as `near`, holds at most 4, recomputes each task once in
+//!   the check lane and reports it once (`match`); a section the hub
+//!   stores wrongly is reported `disputed` and drawn in the client's own
+//!   version; no task is asked while computes for the view wait, nor at
+//!   a compute budget of 0;
 //! - a headless render against the mock hub, entered at now and at the
 //!   origin, produces a non-empty image each time, saved as
 //!   `target/tmp/mock-hub-home-now.png` and `target/tmp/mock-hub-home-origin.png`.
@@ -47,7 +45,7 @@
 mod common;
 
 use gx_core::frames::FrameSystem;
-use gx_core::key::CellKey;
+use gx_core::key::{CellKey, ChunkKey};
 use gx_core::units::Seconds;
 use gx_worker::MAX_UPLOADS_IN_FLIGHT;
 use renderer::app::{matter_step, render_headless_view, HeadlessRun};
@@ -96,16 +94,6 @@ fn space_with_registry(registry: Vec<u8>) -> MockHubOptions {
         6000.0,
     );
     MockHubOptions::new(vec![registry_layer("frames", &registry), matter], tiles)
-}
-
-/// [`space`] on a hub whose clock reports no origin: the client cannot
-/// decide addresses from the build and keeps the directions loop, whose
-/// `ready` answers carry `checkRate`.
-fn legacy_space() -> MockHubOptions {
-    MockHubOptions {
-        legacy_origin: true,
-        ..space()
-    }
 }
 
 fn cache_dir(tag: &str) -> PathBuf {
@@ -296,7 +284,13 @@ fn first_run_computes_and_uploads_second_run_streams_with_zero_module_runs() {
     assert_eq!(hub.counts().section_reads, after_b.section_reads);
     assert_eq!(hub.counts().section_misses, after_b.section_misses);
     assert_eq!(matter(&world_c), cells_a);
-    let background = ["clock", "client-config", "build/active", "build"];
+    let background = [
+        "clock",
+        "client-config",
+        "build/active",
+        "build",
+        "check-tasks",
+    ];
     let mut sent = BTreeMap::new();
     for (route, n) in hub.hub_requests() {
         let more = n - requests.get(&route).copied().unwrap_or(0);
@@ -794,12 +788,12 @@ fn headless_render_at_now_and_at_the_origin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Waits until every queued check has run and been reported.
-fn wait_for_checks(c: &mut Client) {
+/// Waits until `n` check reports have been answered.
+fn wait_for_reports(c: &mut Client, n: u64) {
     let start = Instant::now();
     loop {
         let w = c.fetcher.stats().worker;
-        if w.checks_matched + w.checks_disputed + w.checks_failed >= w.checks_queued {
+        if w.checks_reported >= n {
             return;
         }
         assert!(
@@ -810,46 +804,165 @@ fn wait_for_checks(c: &mut Client) {
     }
 }
 
-#[test]
-fn rate_zero_never_checks_and_rate_one_checks_every_download() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let hub = rt.block_on(MockHub::start(legacy_space())).unwrap();
-    drop(stream_home(&mut connect(&rt, &hub, None)));
-    let stored = hub.sections().len() as u64;
+/// Requests `cells` of the root frame until each has completed, then
+/// waits until their uploads are done.
+fn store_cells(c: &mut Client, cells: &[CellKey]) {
+    for k in cells {
+        c.fetcher
+            .request(*k, gx_core::units::Meters::new(common::ROOT_EXTENT));
+    }
+    let mut left: std::collections::BTreeSet<CellKey> = cells.iter().copied().collect();
+    let start = Instant::now();
+    while !left.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(120), "cells hang");
+        for e in c.fetcher.wait(Duration::from_millis(50)) {
+            if let FetchEvent::Completed { key, .. } = e {
+                left.remove(&key);
+            }
+        }
+    }
+    while c.fetcher.stats().worker.uploads_queued > 0 {
+        assert!(start.elapsed() < Duration::from_secs(120), "uploads hang");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
-    hub.set_check_rate(Some(0.0));
-    let mut a = connect(&rt, &hub, None);
-    stream_home(&mut a);
-    let s = a.fetcher.stats();
-    assert!(s.directions.sections_streamed > 1, "{s:?}");
-    assert_eq!(s.worker.checks_queued + s.worker.checks_skipped, 0, "{s:?}");
-    assert_eq!(s.worker.module_runs, 0);
-    drop(a);
-
-    hub.set_check_rate(Some(1.0));
-    let mut b = connect(&rt, &hub, None);
-    let world = stream_home(&mut b);
-    wait_for_checks(&mut b);
-    let s = b.fetcher.stats();
-    // Every downloaded cell section is checked (the registry key is not).
-    let cells = s.directions.sections_streamed - 2;
-    assert!(cells >= 1 && stored >= cells, "{s:?}");
-    assert_eq!(s.worker.checks_queued, cells, "{s:?}");
-    assert_eq!(s.worker.checks_run, cells, "{s:?}");
-    assert_eq!(s.worker.checks_matched, cells, "{s:?}");
-    assert_eq!(s.worker.checks_disputed + s.worker.checks_failed, 0);
-    assert_eq!(hub.counts().checks_matched, cells);
-    assert!(!matter(&world).is_empty());
+/// A check task of the matter layer for `key` (span 0: the layer never
+/// changes).
+fn matter_task(key: &CellKey) -> (&'static str, ChunkKey, u64) {
+    ("matter", ChunkKey::Cell(*key), 0)
 }
 
 #[test]
-fn a_lying_section_is_replaced_by_the_computed_one_and_disputed() {
+fn check_tasks_are_asked_held_at_most_four_and_reported_once_each() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let hub = rt.block_on(MockHub::start(legacy_space())).unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let mut a = connect(&rt, &hub, None);
+    let cells = matter(&stream_home(&mut a));
+    // The root frame's depth 1 cells too, so there are more stored
+    // sections than a client holds tasks.
+    let children: Vec<CellKey> = (0..8)
+        .map(|i| CellKey::new(common::ROOT, 1, i & 1, (i >> 1) & 1, i >> 2).unwrap())
+        .collect();
+    store_cells(&mut a, &children);
+    let mut keys: Vec<CellKey> = cells.keys().copied().collect();
+    keys.extend(children.iter().filter(|k| !cells.contains_key(k)));
+    let tasks: Vec<_> = keys.iter().map(matter_task).collect();
+    assert!(tasks.len() > 4, "more tasks than a client holds: {tasks:?}");
+    drop(a);
+    let asked_before = hub.check_task_requests().len();
+    let reported_before = hub.check_reports();
+    assert!(reported_before.is_empty(), "nothing was handed out yet");
+    hub.queue_check_tasks(&tasks);
+
+    let started = Instant::now();
+    let mut b = connect(&rt, &hub, None);
+    let world = stream_home(&mut b);
+    wait_for_reports(&mut b, 4);
+    let asks = hub.check_task_requests().split_off(asked_before);
+    // The first request asks for all 4, near the view's keys; none asks
+    // for more than 4 or names more than 16 keys.
+    assert_eq!(asks[0].max, 4, "{asks:?}");
+    assert!(!asks[0].near.is_empty(), "{asks:?}");
+    assert!(asks.iter().all(|a| a.max <= 4 && a.near.len() <= 16));
+    if started.elapsed() < Duration::from_secs(10) {
+        // Asked at most once every 10 s: the tasks past the first 4
+        // still wait at the hub.
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(hub.check_tasks_waiting(), tasks.len() - 4);
+        assert_eq!(hub.hub_requests()["check-tasks"] as usize, asked_before + 1);
+    }
+    let handed = (tasks.len() - hub.check_tasks_waiting()) as u64;
+    let s = b.fetcher.stats().worker;
+    assert_eq!(s.check_tasks_received, handed, "{s:?}");
+    assert!(
+        s.checks_reported >= 4 && s.checks_reported <= handed,
+        "{s:?}"
+    );
+    assert!(s.checks_matched >= 4, "{s:?}");
+    assert_eq!(s.checks_disputed, 0, "{s:?}");
+    // Each task is reported once.
+    let reports = hub.check_reports();
+    // The hub counts a report before the client does, and later tasks
+    // may still be reporting: every report the client counted is there.
+    let n = reports.len() as u64;
+    assert!(n >= s.checks_reported && n <= handed, "{reports:?}");
+    assert!(reports.values().all(|&n| n == 1), "{reports:?}");
+    assert_eq!(matter(&world), cells);
+}
+
+#[test]
+fn no_check_task_is_asked_at_a_compute_budget_of_zero() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    let cells = matter(&stream_home(&mut connect(&rt, &hub, None)));
+    hub.queue_check_tasks(&cells.keys().map(matter_task).collect::<Vec<_>>());
+    let asked_before = hub.check_task_requests().len();
+    let mut b = connect(&rt, &hub, None);
+    b.fetcher.set_compute_budget(0);
+    stream_home(&mut b);
+    for _ in 0..10 {
+        b.fetcher.wait_for_events(Duration::from_millis(20));
+    }
+    assert_eq!(hub.check_task_requests().len(), asked_before);
+    assert_eq!(b.fetcher.stats().worker.check_tasks_received, 0);
+}
+
+#[test]
+fn no_check_task_is_asked_while_the_views_computes_wait() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // The home view's cells, learned from another hub.
+    let first = rt.block_on(MockHub::start(space())).unwrap();
+    let cells: Vec<CellKey> = matter(&stream_home(&mut connect(&rt, &first, None)))
+        .into_keys()
+        .collect();
+    drop(first);
+    // A fresh hub: every cell is computed here, one compute at a time, and
+    // all are wanted at once, so the view's computes wait from the first
+    // moment. A client asking then would be seen with nothing computed.
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
+    hub.queue_check_tasks(&[matter_task(&cells[0])]);
+    let mut c = connect(&rt, &hub, None);
+    c.fetcher.set_compute_budget(1);
+    let extent = gx_core::units::Meters::new(common::ROOT_EXTENT);
+    c.fetcher
+        .set_wanted_cells(cells.iter().map(|k| (*k, extent, 1.0)).collect());
+    // Keys completed when the first request is seen at the hub.
+    let mut completed_at_first_ask = None;
+    let start = Instant::now();
+    while completed_at_first_ask.is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "no check tasks asked: {:?}",
+            c.fetcher.stats()
+        );
+        c.fetcher.wait(Duration::from_millis(1));
+        if !hub.check_task_requests().is_empty() {
+            completed_at_first_ask = Some(c.fetcher.stats().directions.keys_completed);
+        }
+    }
+    while c.fetcher.busy() {
+        assert!(start.elapsed() < Duration::from_secs(120), "the view hangs");
+        c.fetcher.wait(Duration::from_millis(1));
+    }
+    let s = c.fetcher.stats();
+    assert!(s.worker.sections_computed >= cells.len() as u64, "{s:?}");
+    // Every key of the view had completed: none was left to compute.
+    assert_eq!(
+        completed_at_first_ask,
+        Some(s.directions.keys_completed),
+        "{s:?}"
+    );
+}
+
+#[test]
+fn a_lying_section_is_disputed_and_drawn_in_the_clients_version() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space())).unwrap();
     let truth = matter(&stream_home(&mut connect(&rt, &hub, None)));
     // Replace one stored cell section with valid bytes that differ: the
     // same section with every density doubled.
-    let (address, lie) = hub
+    let (key, address, lie) = hub
         .sections()
         .into_iter()
         .find_map(|(a, bytes)| {
@@ -866,23 +979,24 @@ fn a_lying_section_is_replaced_by_the_computed_one_and_disputed() {
                 gx_core::matter::Section::new(k, s.origin(), s.edge(), s.resolution(), doubled)
                     .ok()?;
             let lie = gx_core::matter::encode(&lie, gx_core::matter::Compression::None);
-            (lie != bytes).then_some((a, lie))
+            (lie != bytes).then_some((k, a, lie))
         })
         .expect("a stored cell section");
     hub.replace_section(&address, lie);
+    hub.queue_check_tasks(&[matter_task(&key)]);
 
-    hub.set_check_rate(Some(1.0));
     let mut b = connect(&rt, &hub, None);
     // One world for the client's whole run, as the renderer has: a fresh
     // world on a fetcher another world used is not supported (known
     // issues: the fetcher keeps a finished key wanted until the next
     // wanted set, so a new world asking for it again waits forever).
     let mut world = stream_home(&mut b);
-    wait_for_checks(&mut b);
+    wait_for_reports(&mut b, 1);
     let s = b.fetcher.stats();
     assert_eq!(s.worker.checks_disputed, 1, "{s:?}");
     assert_eq!(hub.counts().checks_disputed, 1);
-    // The replaced key completes again with the computed section.
+    assert_eq!(hub.check_reports()[&address], 1);
+    // The key completes again with the computed section.
     let start = Instant::now();
     while matter(&world) != truth {
         assert!(

@@ -88,8 +88,13 @@ pub struct MatterStats {
     pub uploads_retried: u64,
     /// Requests to the links route.
     pub link_requests: u64,
-    /// Downloads chosen and queued for a check.
+    /// Check tasks the hub handed this client (`client-compute.md`
+    /// section 2.6).
+    pub check_tasks_received: u64,
+    /// Check tasks queued in the check lane.
     pub checks_queued: u64,
+    /// Check reports the hub answered.
+    pub checks_reported: u64,
     /// Checks whose recompute ran.
     pub checks_run: u64,
     /// Checks skipped (a full check lane, or not runnable here).
@@ -139,7 +144,9 @@ impl MatterStats {
             uploads_dropped_build: s.worker.uploads_dropped_build,
             uploads_retried: s.worker.uploads_retried,
             link_requests: s.worker.link_requests,
+            check_tasks_received: s.worker.check_tasks_received,
             checks_queued: s.worker.checks_queued,
+            checks_reported: s.worker.checks_reported,
             checks_run: s.worker.checks_run,
             checks_skipped: s.worker.checks_skipped,
             checks_matched: s.worker.checks_matched,
@@ -408,7 +415,9 @@ mod tests {
                 uploads_dropped_build: 0,
                 uploads_retried: 0,
                 link_requests: 1,
+                check_tasks_received: 2,
                 checks_queued: 2,
+                checks_reported: 2,
                 checks_run: 2,
                 checks_skipped: 0,
                 checks_matched: 2,
