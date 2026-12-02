@@ -212,6 +212,8 @@ pub struct World {
     /// The build's layers and the hidden ones (`rendering.md` section 7
     /// item 7).
     layer_view: crate::layers::LayerView,
+    /// Each layer's `overlay` and `exclusive` flags, in layer order.
+    layer_flags: Vec<(bool, bool)>,
     /// When the current selection was applied, while its cells are not
     /// all extracted for it yet; `None` once it is shown.
     building_since: Option<f64>,
@@ -269,6 +271,7 @@ impl World {
             shown: None,
             shown_switches: 0,
             layer_view: crate::layers::LayerView::default(),
+            layer_flags: Vec::new(),
             building_since: None,
             cache: CellCache::new(),
             pool: ExtractPool::new(threads),
@@ -790,10 +793,67 @@ impl World {
         hide: Option<&[String]>,
     ) -> Vec<String> {
         let (view, unknown) = crate::layers::LayerView::for_build(build, hide);
+        self.layer_flags = (build.layers.iter())
+            .map(|l| (l.overlay, l.exclusive))
+            .collect();
         self.set_hidden_layers(view.hidden.clone());
         self.surfaces.set_required_layers(build.required_layers());
         self.layer_view = view;
         unknown
+    }
+
+    /// Takes up `build`, a newer active build with another layer list
+    /// (`client-compute.md` section 2.3), whose layers the old ones map to
+    /// by `map` ([`crate::protocol::BuildDescription::layer_map`]). A
+    /// layer in both builds stays shown or hidden as it was; a new one
+    /// starts as the build's `shown` says. Every held cell drops a gone
+    /// layer's section and is composited again under the new indices, the
+    /// surface tiles do the same ([`crate::tiles::Surfaces::switch_layers`]),
+    /// and every cell and tile with an answer is asked for again while it
+    /// stays drawn, so a new layer's sections arrive. The view is not
+    /// [`World::ready`] until those the selection needs have.
+    pub fn switch_layers(
+        &mut self,
+        build: &crate::protocol::BuildDescription,
+        map: &[Option<usize>],
+    ) {
+        let moved = |l: usize| map.get(l).copied().flatten();
+        let initially = build.initially_hidden_layers();
+        let had: std::collections::BTreeSet<usize> = map.iter().flatten().copied().collect();
+        let hidden: std::collections::BTreeSet<usize> = (self.surfaces.hidden_layers().iter())
+            .filter_map(|&l| moved(l))
+            .chain(initially.into_iter().filter(|l| !had.contains(l)))
+            .collect();
+        let ids = build.layers.iter().map(|l| l.layer.clone()).collect();
+        self.layer_view = crate::layers::LayerView::new(ids, hidden.clone());
+        self.layer_flags = (build.layers.iter())
+            .map(|l| (l.overlay, l.exclusive))
+            .collect();
+        let cells: Vec<(CellKey, Arc<crate::stream::ReadyCell>)> = (self.cache.ready_cells())
+            .map(|(k, c)| (*k, Arc::clone(c)))
+            .collect();
+        for (key, cell) in cells {
+            let remapped = cell.remap_layers(map).and_then(|c| c.with_hidden(&hidden));
+            match remapped {
+                Ok(c) => {
+                    self.cache.replace_ready(&key, Arc::new(c));
+                    self.changes.push((key, self.cache.state(&key).cloned()));
+                    self.marks.push_back(Mark::Arrival(key));
+                }
+                Err(reason) => tracing::warn!(key = %key, "cell composite failed: {reason}"),
+            }
+        }
+        self.cache.refresh_all();
+        self.surfaces
+            .switch_layers(map, hidden, build.required_layers());
+        self.arrived_since_selection = true;
+    }
+
+    /// Each layer's `overlay` and `exclusive` flags, in layer order, as
+    /// the build in use declares them (`docs/api.md` section 7,
+    /// `layers()`); empty until [`World::start_layers`].
+    pub fn layer_flags(&self) -> &[(bool, bool)] {
+        &self.layer_flags
     }
 
     /// Applies the layer chooser's toggles
@@ -1194,6 +1254,7 @@ impl World {
         self.extraction_idle()
             && self.surfaces.settled()
             && self.cache.outstanding() == 0
+            && self.cache.refreshing() == 0
             && self.cache.selection().iter().all(|s| resolved(&s.key))
             && self
                 .cache
@@ -1216,6 +1277,8 @@ impl World {
             Some("surface tiles")
         } else if self.cache.outstanding() != 0 {
             Some("cells outstanding")
+        } else if self.cache.refreshing() != 0 {
+            Some("cells asked again after a build switch")
         } else if !self.cache.selection().iter().all(|s| resolved(&s.key)) {
             Some("selection not drawable")
         } else if !self
@@ -1251,6 +1314,7 @@ impl World {
             && self.surfaces.settled()
             && !self.arrived_since_selection
             && self.cache.outstanding() == 0
+            && self.cache.refreshing() == 0
             && self.cache.at_target()
             && self.cache.selection().iter().all(|s| self.drawable(&s.key))
             && self.cache.pinned().all(|k| self.arrived(k))

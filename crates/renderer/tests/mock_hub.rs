@@ -20,7 +20,9 @@
 //!   object, a gone one is computed, and a stale cached copy is deleted;
 //! - an epoch layer's sections take the manifest of their span (5.4);
 //! - with a kept startup and the hub down, a view still completes;
-//! - a newer active build is switched to once its description arrives;
+//! - a newer active build is switched to once its description arrives,
+//!   also one with a layer more or a layer fewer, without a restart, with
+//!   and without a local cache;
 //! - a revoked key's offers are counted as failed and never retried;
 //! - with a hub that never answers uploads, every wanted compute still
 //!   runs on the pool and finishes, and at most four uploads are in
@@ -529,6 +531,159 @@ fn a_newer_active_build_is_switched_to_once_its_description_arrives() {
     assert_eq!(kept.active_build().as_deref(), Some(next.build_id.as_str()));
     assert_eq!(kept.build(&next.build_id), Some(next));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shared space with a third layer, `dust`: the example module again
+/// with made-up values of its own, so its sections have their own
+/// addresses.
+fn space_with_dust() -> MockHubOptions {
+    let mut options = space();
+    let (dust, tiles) = example_matter_layer(
+        "dust",
+        EXAMPLE_MODULE,
+        &[
+            (common::ROOT, common::ROOT_EXTENT),
+            (common::CHILD, common::CHILD_EXTENT),
+        ],
+        MATTER_DEPTH,
+        7.0,
+        900.0,
+    );
+    options.layers.push(dust);
+    options.sources.extend(tiles);
+    options
+}
+
+/// The layer indices held by every ready cell of `world`, merged.
+fn drawn_layers(world: &World) -> std::collections::BTreeSet<usize> {
+    world
+        .cache()
+        .entries()
+        .filter_map(|(_, e)| match &e.state {
+            CellState::Ready(cell) => Some(cell.layers.iter().map(|(l, _)| *l)),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A client settles on a build, the hub's active build becomes one with
+/// the `dust` layer added (`add`) or removed, and after one active-build
+/// poll the client switches without a restart and settles again with the
+/// new layer list drawn (`client-compute.md` section 2.3). With `cached`
+/// the client reads its local cache before storage; without, memory and
+/// storage alone.
+fn switch_to_another_number_of_layers(add: bool, cached: bool) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hub = rt.block_on(MockHub::start(space_with_dust())).unwrap();
+    let with_dust = hub.build();
+    let mut without_dust = with_dust.clone();
+    without_dust.layers.retain(|l| l.layer != "dust");
+    let (mut first, mut next) = if add {
+        (without_dust, with_dust)
+    } else {
+        (with_dust, without_dust)
+    };
+    first.build_id = "00000000-0000-0000-0000-0000000000c1".into();
+    next.build_id = "00000000-0000-0000-0000-0000000000c2".into();
+    hub.publish_build(first.clone());
+    let dir = cache_dir(&format!("layers-{add}"));
+    let mut c = connect(&rt, &hub, cached.then_some(&dir));
+    assert_eq!(c.fetcher.build().build_id, first.build_id);
+    let mut world = settle_home(&mut c);
+    // The indices of the layers with matter, in `build`.
+    let with_matter = |build: &renderer::protocol::BuildDescription| {
+        (build.layers.iter().enumerate())
+            .filter(|(_, l)| l.layer != "frames")
+            .map(|(i, _)| i)
+            .collect::<std::collections::BTreeSet<usize>>()
+    };
+    assert_eq!(
+        first.layers.len() + 1,
+        next.layers.len() + 2 * usize::from(!add)
+    );
+    assert_eq!(drawn_layers(&world), with_matter(&first));
+    let cells_before = matter(&world);
+    let computed_before = c.fetcher.stats().worker.sections_computed;
+
+    hub.publish_build(next.clone());
+    rt.block_on(c.fetcher.client().check_active_build())
+        .expect("the active build is read");
+    let mut camera = Camera::home(&c.system);
+    camera.update_parent(&c.system);
+    let seen = Seen::instant(&c.system, &camera);
+    let start = Instant::now();
+    let mut switched = false;
+    loop {
+        let now = start.elapsed().as_secs_f64();
+        matter_step(&mut world, &mut c.fetcher, &seen, (WIDTH, HEIGHT), now);
+        switched |= c.fetcher.build().build_id == next.build_id;
+        if switched && world.settled() && world.layer_view().ids.len() == next.layers.len() {
+            break;
+        }
+        assert!(
+            now < 90.0,
+            "no switch ({switched}), or the view did not settle: {:?} {:?}",
+            world.unsettled(),
+            world.layer_view().ids
+        );
+        c.fetcher.wait_for_events(Duration::from_millis(20));
+    }
+    let ids: Vec<&str> = world.layer_view().ids.iter().map(String::as_str).collect();
+    let next_ids: Vec<&str> = next.layers.iter().map(|l| l.layer.as_str()).collect();
+    assert_eq!(ids, next_ids);
+    // With `add`, the new layer is drawn; without, the gone one is not.
+    assert_eq!(drawn_layers(&world), with_matter(&next));
+    assert_ne!(
+        matter(&world),
+        cells_before,
+        "the composite follows the layers"
+    );
+    let s = c.fetcher.stats();
+    assert_eq!(s.worker.jobs_failed, 0, "{s:?}");
+    assert_eq!(s.directions.keys_failed, 0, "{s:?}");
+    let start = Instant::now();
+    while c.fetcher.stats().worker.uploads_queued > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "uploads hang: {:?} {:?}",
+            c.fetcher.stats().worker,
+            hub.counts()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let n = hub.counts();
+    assert_eq!(n.uploads_refused, 0, "{n:?}");
+    // The matter layer's sections kept their addresses: none was computed
+    // again, so only the new layer's sections were.
+    let computed = s.worker.sections_computed - computed_before;
+    if add {
+        assert!(computed > 0, "the new layer is computed: {s:?}");
+    } else {
+        assert_eq!(computed, 0, "{s:?}");
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_build_with_one_more_layer_is_switched_to_without_a_restart() {
+    switch_to_another_number_of_layers(true, false);
+}
+
+#[test]
+fn a_build_with_one_layer_fewer_is_switched_to_without_a_restart() {
+    switch_to_another_number_of_layers(false, false);
+}
+
+#[test]
+fn a_build_with_one_more_layer_is_switched_to_reading_the_local_cache_first() {
+    switch_to_another_number_of_layers(true, true);
+}
+
+#[test]
+fn a_build_with_one_layer_fewer_is_switched_to_reading_the_local_cache_first() {
+    switch_to_another_number_of_layers(false, true);
 }
 
 #[test]

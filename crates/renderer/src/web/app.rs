@@ -139,6 +139,14 @@ fn matter_step(
             } => world.complete_surface(key, outcome, partial),
             FetchEvent::SurfaceBuilt { key, outcome } => world.complete_surface_build(key, outcome),
             FetchEvent::Registry(_) => {}
+            FetchEvent::Layers { build, map } => {
+                // As natively (`crate::app::matter_step`).
+                for (key, outcome) in cells.drain(..) {
+                    world.complete(key, outcome, now);
+                }
+                world.switch_layers(&build, &map);
+                fetcher.set_hidden_layers(world.hidden_layers().clone());
+            }
         }
     }
     let (requests, draw) = world.step(seen, size, now, cells, started);

@@ -546,6 +546,81 @@ impl Coordinator {
         self.answers.clear();
     }
 
+    /// Takes up a build with another layer list (`client-compute.md`
+    /// section 2.3): `map[i]` is old layer `i`'s index in the new build
+    /// ([`crate::protocol::BuildDescription::layer_map`]), `None` for a
+    /// layer that is gone, and the new build has `layers` layers, of which
+    /// `overlay_layers` are overlays. Every key in flight keeps the slots
+    /// of the layers in both builds, under their new indices; a gone
+    /// layer's slot is dropped, and a new layer's is decided at the next
+    /// [`Coordinator::poll`]. Work in flight for a gone layer finishes and
+    /// its result is dropped. The hidden set follows its layers. Kept
+    /// answers are forgotten and no finished key is held back any more, so
+    /// a key drawn from the old build that the driver wants again
+    /// completes with the new layer list: a layer whose address is
+    /// unchanged is found again in memory or the local cache.
+    pub fn switch_layers(
+        &mut self,
+        map: &[Option<usize>],
+        layers: usize,
+        overlay_layers: BTreeSet<usize>,
+    ) {
+        let moved = |l: usize| map.get(l).copied().flatten().filter(|&n| n < layers);
+        for e in self.keys.values_mut() {
+            if e.slots.is_empty() {
+                continue;
+            }
+            let mut slots = vec![Slot::Unknown; layers];
+            for (old, slot) in std::mem::take(&mut e.slots).into_iter().enumerate() {
+                if let Some(n) = moved(old) {
+                    slots[n] = slot;
+                }
+            }
+            e.slots = slots;
+            e.emitted = 0;
+        }
+        self.stream_queue = (std::mem::take(&mut self.stream_queue).into_iter())
+            .filter_map(|(k, l, a, h)| Some((k, moved(l)?, a, h)))
+            .collect();
+        self.read_queue = (std::mem::take(&mut self.read_queue).into_iter())
+            .filter_map(|(k, l)| Some((k, moved(l)?)))
+            .collect();
+        self.reads = (std::mem::take(&mut self.reads).into_iter())
+            .filter_map(|((k, l), w)| Some(((k, moved(l)?), w)))
+            .collect();
+        self.rereads = (std::mem::take(&mut self.rereads).into_iter())
+            .filter_map(|((k, l), r)| Some(((k, moved(l)?), r)))
+            .collect();
+        self.hidden_layers = (self.hidden_layers.iter())
+            .filter_map(|&l| moved(l))
+            .collect();
+        self.overlay_layers = overlay_layers;
+        self.answers.clear();
+        self.finished.clear();
+    }
+
+    /// The index `key`'s slot for a result of `layer` at `address` has
+    /// now: `layer` itself unless a build with another layer list moved
+    /// it ([`Coordinator::switch_layers`]), then the slot waiting on that
+    /// address, if any.
+    fn layer_of(&self, key: &ChunkKey, layer: usize, address: &[u8; 32]) -> usize {
+        let Some(e) = self.keys.get(key) else {
+            return layer;
+        };
+        let waits = |s: &Slot| match s {
+            Slot::StreamQueued(a, _)
+            | Slot::Streaming(a, _)
+            | Slot::ReadQueued(a)
+            | Slot::Reading(a)
+            | Slot::Computing(a) => a == address,
+            _ => false,
+        };
+        if e.slots.get(layer).is_some_and(waits) {
+            return layer;
+        }
+        e.slots.iter().position(waits).unwrap_or(usize::MAX)
+    }
+
     /// Puts `computed`, recomputed by a check task, in place of the
     /// stored section of `key`'s `layer` at `address`, which differs from
     /// it (`client-compute.md` section 2.6, "On the client"). Every later
@@ -1034,6 +1109,7 @@ impl Coordinator {
         result: StreamResult,
         now: f64,
     ) -> Vec<Action> {
+        let layer = self.layer_of(key, layer, &address);
         self.streams_in_flight = self.streams_in_flight.saturating_sub(1);
         if self
             .rereads
@@ -1321,6 +1397,7 @@ impl Coordinator {
         result: StreamResult,
         now: f64,
     ) -> Vec<Action> {
+        let layer = self.layer_of(key, layer, &address);
         self.streams_in_flight = self.streams_in_flight.saturating_sub(1);
         let mut out = Vec::new();
         let Some(entry) = self.keys.get_mut(key) else {
@@ -1365,6 +1442,7 @@ impl Coordinator {
         result: Result<Computed, WorkerError>,
         now: f64,
     ) -> Vec<Action> {
+        let layer = self.layer_of(key, layer, &address);
         let mut out = Vec::new();
         let Some(entry) = self.keys.get_mut(key) else {
             return out;
@@ -1566,6 +1644,74 @@ mod tests {
         let late = c.compute_done(&key, 0, address, Err(WorkerError::dropped()), wake);
         assert!(late.is_empty());
         assert_eq!(c.stats().sections_computed, 0);
+    }
+
+    /// A plan with one shared layer per id in `ids`, each attached to
+    /// every frame.
+    fn plan_of(ids: &[&str]) -> Plan {
+        let layers: Vec<String> = (ids.iter().enumerate())
+            .map(|(i, id)| {
+                format!(
+                    r#"{{"layer":"{id}","module":"{:064x}","sourceManifest":null,
+                    "attachment":"all","exclusive":false,"maxDepth":{{"*":20}},
+                    "spanSeconds":0,"usesOrigin":false}}"#,
+                    i + 1
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"buildId":"b","layers":[{}]}}"#, layers.join(","));
+        Plan::new(serde_json::from_str(&json).unwrap(), 0)
+    }
+
+    #[test]
+    fn a_build_with_another_layer_list_moves_work_in_flight_by_layer_id() {
+        // Layers `a` and `b`; the next build drops `a`, moves `b` to index
+        // 0, and adds `c` at index 1.
+        let old = plan_of(&["a", "b"]);
+        let next = plan_of(&["b", "c"]);
+        let mut c = Coordinator::new();
+        c.set_plan(old.clone());
+        let key = cell(1);
+        c.request(key, 0.0);
+        let reads = c.poll(0.0);
+        let addresses: Vec<(usize, [u8; 32])> = (reads.iter())
+            .map(|a| match a {
+                Action::Read { layer, address, .. } => (*layer, *address),
+                a => panic!("{a:?}"),
+            })
+            .collect();
+        assert_eq!(addresses.len(), 2);
+        c.switch_layers(
+            &old.build.layer_map(&next.build),
+            2,
+            next.build.overlay_layers(),
+        );
+        c.set_plan(next);
+        let bytes = || StreamResult::Bytes(Arrived::raw(Arc::from(vec![1u8])), Origin::Edge);
+        // The gone layer's read arrives and is dropped.
+        let (a_layer, a_address) = addresses[0];
+        assert!(c
+            .read_done(&key, a_layer, a_address, bytes(), 0.0)
+            .is_empty());
+        // `b`'s read arrives under its old index and lands at its new one.
+        let (b_layer, b_address) = addresses[1];
+        assert!(c
+            .read_done(&key, b_layer, b_address, bytes(), 0.0)
+            .is_empty());
+        // The new layer is decided and read like any other.
+        let reads = c.poll(0.0);
+        let [Action::Read {
+            layer: 1, address, ..
+        }] = reads[..]
+        else {
+            panic!("{reads:?}");
+        };
+        let out = c.read_done(&key, 1, address, bytes(), 0.0);
+        let [Action::Complete(done)] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(done.layers, [0, 1]);
+        assert!(!c.contains(&key));
     }
 
     #[test]

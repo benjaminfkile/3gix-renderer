@@ -531,6 +531,35 @@ impl DecodedTile {
         self.bases.first().map(|(_, b)| b)
     }
 
+    /// The tile under a build with another layer list
+    /// (`client-compute.md` section 2.3): `map[i]` is layer `i`'s index in
+    /// the new build. A gone layer's base, overlay, failure, or wait is
+    /// dropped.
+    pub fn remap_layers(self, map: &[Option<usize>]) -> DecodedTile {
+        let moved = |l: usize| map.get(l).copied().flatten();
+        let mut sections = self.sections.into_iter();
+        let mut kept_sections = Vec::new();
+        let mut bases = Vec::new();
+        for (l, g) in self.bases {
+            let section = sections.next();
+            if let Some(n) = moved(l) {
+                bases.push((n, g));
+                kept_sections.extend(section);
+            }
+        }
+        DecodedTile {
+            bases,
+            sections: kept_sections,
+            overlays: (self.overlays.into_iter())
+                .filter_map(|(l, o)| Some((moved(l)?, o)))
+                .collect(),
+            failed: (self.failed.into_iter())
+                .filter_map(|(l, r)| Some((moved(l)?, r)))
+                .collect(),
+            waiting: self.waiting.into_iter().filter_map(moved).collect(),
+        }
+    }
+
     /// The tile with `waiting` as the overlay layers still to come.
     pub fn waiting_on(mut self, waiting: Vec<usize>) -> DecodedTile {
         self.waiting = waiting;
@@ -831,6 +860,10 @@ pub struct Surfaces {
     /// Every tile the latest selection asked for (arrived or not):
     /// eviction keeps them.
     asked: std::collections::HashSet<SurfaceKey>,
+    /// Tiles with an answer that are asked for again while they stay
+    /// drawn: every one held when the build's layer list changed
+    /// ([`Surfaces::switch_layers`]).
+    refresh: std::collections::HashSet<SurfaceKey>,
 }
 
 impl Surfaces {
@@ -879,7 +912,10 @@ impl Surfaces {
                 self.requests.push(key);
             }
             std::collections::hash_map::Entry::Occupied(e) => {
-                if !matches!(e.get(), State::Requested) && !self.pending.contains(&key) {
+                if !matches!(e.get(), State::Requested)
+                    && !self.pending.contains(&key)
+                    && !self.refresh.contains(&key)
+                {
                     return;
                 }
             }
@@ -913,6 +949,54 @@ impl Surfaces {
         for frame in frames {
             self.update_has_surface(frame);
         }
+    }
+
+    /// Takes up a build with another layer list (`client-compute.md`
+    /// section 2.3): `map[i]` is layer `i`'s index in the new build
+    /// ([`crate::protocol::BuildDescription::layer_map`]), `hidden` and
+    /// `required` are the new build's hidden and required layers. Every
+    /// held tile drops a gone layer's base and overlay, takes its layers'
+    /// new indices, and is drawn again from what is left; then every tile
+    /// with an answer is asked for again while it stays drawn, so a new
+    /// layer arrives.
+    pub fn switch_layers(
+        &mut self,
+        map: &[Option<usize>],
+        hidden: BTreeSet<usize>,
+        required: BTreeSet<usize>,
+    ) {
+        let moved = |l: usize| map.get(l).copied().flatten();
+        self.hidden = hidden;
+        self.required = required;
+        let mut frames = BTreeSet::new();
+        for (key, l) in &mut self.layers {
+            l.bases = (std::mem::take(&mut l.bases).into_iter())
+                .filter_map(|b| {
+                    Some(Base {
+                        layer: moved(b.layer)?,
+                        ..b
+                    })
+                })
+                .collect();
+            l.overlays = (std::mem::take(&mut l.overlays).into_iter())
+                .filter_map(|(i, o)| Some((moved(i)?, o)))
+                .collect();
+            l.failed = l.failed.iter().filter_map(|&i| moved(i)).collect();
+            l.waiting = l.waiting.iter().filter_map(|&i| moved(i)).collect();
+            l.bases.sort_by_key(|b| b.layer);
+            l.overlays.sort_by_key(|(i, _)| *i);
+            self.tiles.insert(*key, l.state(&self.hidden));
+            frames.insert(key.frame_id);
+        }
+        for frame in frames {
+            self.update_has_surface(frame);
+        }
+        self.builds.clear();
+        self.building.clear();
+        self.refresh = (self.tiles.iter())
+            .filter(|(_, s)| !matches!(s, State::Requested))
+            .map(|(k, _)| *k)
+            .collect();
     }
 
     /// The `required` overlay layers, by index (`client-compute.md`
@@ -1103,6 +1187,7 @@ impl Surfaces {
             self.pending.insert(key);
         } else {
             self.pending.remove(&key);
+            self.refresh.remove(&key);
         }
         let held = self.layers.remove(&key);
         let state = match outcome {
@@ -1523,6 +1608,7 @@ impl Surfaces {
             && self.builds.is_empty()
             && self.building.is_empty()
             && !self.tiles.values().any(|s| matches!(s, State::Requested))
+            && !self.refresh.iter().any(|k| self.asked.contains(k))
     }
 
     /// Cached tiles, for the overlay.
