@@ -93,7 +93,7 @@ pub struct MatterStats {
     pub check_tasks_received: u64,
     /// Check tasks queued in the check lane.
     pub checks_queued: u64,
-    /// Check reports the hub answered.
+    /// Check reports the hub took (`match`, `disputed`, or `409`).
     pub checks_reported: u64,
     /// Checks whose recompute ran.
     pub checks_run: u64,
@@ -103,6 +103,9 @@ pub struct MatterStats {
     pub checks_matched: u64,
     /// Checks the hub answered `disputed`.
     pub checks_disputed: u64,
+    /// Check tasks finished without a report the hub took: not built,
+    /// not computed, not reported, or out of time.
+    pub checks_failed: u64,
     /// Directions requests sent.
     pub directions_requests: u64,
     /// 95th percentile of the frame thread's matter work per step over the
@@ -151,6 +154,7 @@ impl MatterStats {
             checks_skipped: s.worker.checks_skipped,
             checks_matched: s.worker.checks_matched,
             checks_disputed: s.worker.checks_disputed,
+            checks_failed: s.worker.checks_failed,
             directions_requests: s.directions.directions_requests,
             ..MatterStats::default()
         }
@@ -422,6 +426,7 @@ mod tests {
                 checks_skipped: 0,
                 checks_matched: 2,
                 checks_disputed: 0,
+                checks_failed: 0,
                 directions_requests: 5,
                 frame_step_p95_ms: None,
                 #[cfg(feature = "memory-report")]

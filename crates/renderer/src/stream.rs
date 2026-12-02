@@ -2562,10 +2562,9 @@ mod native {
                 let computed = match runner.run(&check.job) {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::debug!(key = %key, "check recompute failed: {e}");
-                        stats.check_skipped();
                         let _ = tx.send(Internal::CheckDone {
                             task,
+                            result: Err(format!("the recompute failed: {e}")),
                             replace: None,
                         });
                         return;
@@ -2576,22 +2575,18 @@ mod native {
                 let mut check = check;
                 check.job.inputs_sha256 = computed.inputs_sha256;
                 handle.spawn(async move {
-                    let outcome = match client.check(&check.job, &hash).await {
-                        Ok(status) => {
-                            stats.check_reported();
-                            CheckOutcome::from_status(status)
-                        }
-                        Err(e) => {
-                            tracing::debug!(key = %key, "check report failed: {e:#}");
-                            CheckOutcome::Failed
-                        }
-                    };
-                    stats.check_finished(outcome);
-                    let replace = (outcome == CheckOutcome::Disputed).then(|| {
+                    let result = (client.check(&check.job, &hash).await)
+                        .map_err(|e| format!("the report failed: {e:#}"));
+                    let disputed = matches!(result, Ok(s) if CheckOutcome::from_status(s) == CheckOutcome::Disputed);
+                    let replace = disputed.then(|| {
                         tracing::info!(key = %key, "a checked section differs; drawing the computed one");
                         (check.layer_index, check.job.address, computed)
                     });
-                    let _ = tx.send(Internal::CheckDone { task, replace });
+                    let _ = tx.send(Internal::CheckDone {
+                        task,
+                        result,
+                        replace,
+                    });
                 });
             }))
         }
@@ -2601,10 +2596,12 @@ mod native {
     enum Internal {
         /// A check-tasks answer.
         CheckTasks(Result<Vec<CheckTask>, String>),
-        /// A check task done; with the layer, the address, and the
+        /// A check task done: the status the hub answered its report, or
+        /// why it was not reported; with the layer, the address, and the
         /// recompute when the hub disputed it.
         CheckDone {
             task: CheckTask,
+            result: Result<u16, String>,
             replace: Option<(usize, [u8; 32], Computed)>,
         },
         Directions(Vec<ChunkKey>, Result<DirectionsResponse, String>),
@@ -3037,8 +3034,22 @@ mod native {
                     }
                     Vec::new()
                 }
-                Internal::CheckDone { task, replace } => {
-                    self.check_tasks.finished(&task);
+                Internal::CheckDone {
+                    task,
+                    result,
+                    replace,
+                } => {
+                    // A task dropped for its time was counted then.
+                    if self.check_tasks.finished(&task) {
+                        let stats = self.pool.stats_handle();
+                        let key = task.key.to_string();
+                        match result {
+                            Ok(status) => {
+                                stats.check_reported(&key, status);
+                            }
+                            Err(reason) => stats.check_failed(&key, &reason),
+                        }
+                    }
                     let Some((layer, address, computed)) = replace else {
                         return Vec::new();
                     };
@@ -3092,7 +3103,7 @@ mod native {
         fn ask_check_tasks(&mut self) {
             // Tasks are near what the view looks at: nothing is asked before
             // it wants a cell or a tile.
-            if !self.coordinator.wants_view_keys() {
+            if !self.coordinator.view_started() {
                 return;
             }
             let computing =
@@ -3124,17 +3135,37 @@ mod native {
                 None => crate::protocol::check_task_job(&self.build, &task, origin, &records),
             };
             let queued = match job {
-                Ok((layer_index, job)) => self.checks.push(CheckJob { job, layer_index }),
-                Err(e) => {
-                    tracing::debug!(key = %task.key, "check task: {e:#}");
-                    self.pool.stats_handle().check_skipped();
-                    false
+                Ok((layer_index, job)) => {
+                    if self.checks.push(CheckJob { job, layer_index }) {
+                        Ok(())
+                    } else {
+                        Err("the check lane is full or the layer is unshared".to_string())
+                    }
                 }
+                Err(e) => Err(format!("the job cannot be built: {e:#}")),
             };
-            if queued {
-                self.pool.wake();
-            } else {
-                self.check_tasks.finished(&task);
+            match queued {
+                Ok(()) => self.pool.wake(),
+                Err(reason) => {
+                    self.check_tasks.finished(&task);
+                    (self.pool.stats_handle()).check_failed(&task.key.to_string(), &reason);
+                }
+            }
+        }
+
+        /// Drops every task held past [`crate::check_tasks::TASK_TIMEOUT_SECONDS`]
+        /// (`client-compute.md` section 2.6): out of the check lane if it
+        /// waits there, finished, and counted as failed.
+        fn expire_check_tasks(&mut self) {
+            for task in self.check_tasks.expire(self.now()) {
+                self.checks.remove(&task.layer, &task.key, task.span_index);
+                (self.pool.stats_handle()).check_failed(
+                    &task.key.to_string(),
+                    &format!(
+                        "not finished within {} s of being received",
+                        crate::check_tasks::TASK_TIMEOUT_SECONDS
+                    ),
+                );
             }
         }
 
@@ -3153,6 +3184,7 @@ mod native {
                 }
                 actions = self.coordinator.poll(self.now());
             }
+            self.expire_check_tasks();
             self.ask_check_tasks();
         }
 

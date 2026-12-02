@@ -112,6 +112,10 @@ FLAGS:
     --wait-ready-seconds <f64>     headless: wait until every selected cell is ready, failing
                                    with a non-zero status after this many seconds
     --stats-json <path.json>       headless: write the overlay statistics as JSON
+    --stay-seconds <f64>           headless: after the view is ready and the screenshot is
+                                   written, keep running uploads, check tasks, and background
+                                   requests this many seconds before writing --stats-json and
+                                   exiting (default 0)
     --no-overlay                   headless: leave the overlay text, frame markers, and lines
                                    out of the image, drawing matter only
     --exposure-stops <f64>         fixed exposure, stops relative to the automatic exposure of a
@@ -293,6 +297,10 @@ pub struct Config {
     pub wait_ready_seconds: Option<f64>,
     /// Headless: write the overlay statistics to this JSON file.
     pub stats_json: Option<PathBuf>,
+    /// Headless: after the view is ready and the screenshot written, keep
+    /// the loop running this long, seconds (uploads, check tasks,
+    /// background requests), before writing the statistics and exiting.
+    pub stay_seconds: f64,
     /// Draw the overlay text, the frame markers, and the lines between them
     /// (headless; the window always draws them).
     pub overlay: bool,
@@ -398,6 +406,8 @@ pub struct Flags {
     pub wait_ready_seconds: Option<f64>,
     /// `--stats-json`.
     pub stats_json: Option<PathBuf>,
+    /// `--stay-seconds`.
+    pub stay_seconds: Option<f64>,
     /// `--no-overlay`.
     pub no_overlay: bool,
     /// `--hub-url`.
@@ -486,6 +496,15 @@ where
                 flags.wait_ready_seconds = Some(x)
             }
             "--stats-json" => flags.stats_json = Some(PathBuf::from(value(&name)?)),
+            "--stay-seconds" => {
+                let x = parse_f64(&name, &value(&name)?)?;
+                if x < 0.0 || !x.is_finite() {
+                    return Err(err(format!(
+                        "{name}: must be a finite number, not negative"
+                    )));
+                }
+                flags.stay_seconds = Some(x)
+            }
             "--no-overlay" => flags.no_overlay = true,
             "--hub-url" => flags.hub_url = Some(value(&name)?),
             "--space-id" => flags.space_id = Some(value(&name)?),
@@ -621,6 +640,7 @@ impl Config {
             height: flags.height.unwrap_or(DEFAULT_HEIGHT),
             wait_ready_seconds: flags.wait_ready_seconds,
             stats_json: flags.stats_json.clone(),
+            stay_seconds: flags.stay_seconds.unwrap_or(0.0),
             overlay: !flags.no_overlay,
             adapter: pick(&flags.adapter, ENV_ADAPTER).filter(|a| !a.trim().is_empty()),
             max_fps: flags.max_fps.unwrap_or(0),
@@ -720,6 +740,7 @@ mod tests {
         assert_eq!(c.options.view_distance_scale, 1.0);
         assert_eq!(c.wait_ready_seconds, None);
         assert_eq!(c.stats_json, None);
+        assert_eq!(c.stay_seconds, 0.0);
         assert!(c.overlay);
         assert_eq!(c.options.exposure_stops, None);
         assert_eq!(c.adapter, None);
@@ -802,6 +823,8 @@ mod tests {
             "120",
             "--stats-json",
             "s.json",
+            "--stay-seconds",
+            "180",
             "--no-overlay",
             "--exposure-stops=12.75",
         ])
@@ -820,6 +843,7 @@ mod tests {
         assert_eq!(c.options.view_distance_scale, 0.25);
         assert_eq!(c.wait_ready_seconds, Some(120.0));
         assert_eq!(c.stats_json, Some(PathBuf::from("s.json")));
+        assert_eq!(c.stay_seconds, 180.0);
         assert!(!c.overlay);
         assert_eq!(View::parse("0"), Some(View::Key(9)));
         assert_eq!(View::parse("1"), Some(View::Key(0)));
@@ -829,6 +853,8 @@ mod tests {
         assert!(parse_flags(["--view", "x"]).is_err());
         assert!(parse_flags(["--view-distance-scale", "0"]).is_err());
         assert!(parse_flags(["--wait-ready-seconds", "-1"]).is_err());
+        assert!(parse_flags(["--stay-seconds", "-1"]).is_err());
+        assert!(parse_flags(["--stay-seconds", "inf"]).is_err());
         assert!(parse_flags(["--start-on", "4:0,0,0"]).is_err());
         assert!(parse_flags(["--start-on", "4:1,2"]).is_err());
         assert!(parse_flags(["--start-on", "x:1,0,0"]).is_err());

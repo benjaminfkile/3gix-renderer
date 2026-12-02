@@ -37,7 +37,7 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `native` | The pool of worker threads running modules with `gx-module-host` (default: cores minus two, at least one), fetching by hash with single flight per name, caching, handing sections over, then offering `missing` sections to the upload lane | `client-compute.md` 1, 4 |
 | `queue` | The work order: the three lanes (computes, uploads, checks) and the compute queue, highest priority first, reprioritized and pruned by the wanted set | `client-compute.md` 2.8 |
 | `upload` | The upload queue over a small storage trait (`QueueStore`, `MemoryStore`), its 1 GB and 256 MB caps, oldest dropped when full, retries after 2, 4, 8 s up to 5 min, entries of other builds dropped, and the outcome of each try; `upload_disk` is the native queue directory | `client-compute.md` 2.5, 2.8 |
-| `check` | The check lane: bounded at 4 (the most check tasks a client holds), a new check skipped when full, and the outcome of each status (`200` match, `202` disputed) | `client-compute.md` 2.6, 2.8 |
+| `check` | The check lane: bounded at 4 (the most check tasks a client holds), a new check skipped when full, a waiting check removed when its task is dropped, and the outcome of each status (`200` match, `202` disputed) | `client-compute.md` 2.6, 2.8 |
 | `cache` | The native local cache directory, keyed by kind and hash or address, evicted least recently used by size (default 20 GB) | `client-compute.md` 6 |
 | `stats` | Counters for the overlay: modules loaded, module runs, sections computed, the upload queue (entries and bytes), uploads offered, sent, already stored, refused, dropped full, dropped for an old build, retried, link requests; check tasks received, checks queued, run, skipped, reported, matched, disputed, failed | |
 
@@ -107,9 +107,14 @@ runs, modules loaded, the upload queue (`uploads_queued`,
 `uploads_queued_bytes`) and uploads offered, sent, already stored,
 refused, dropped full, dropped for an old build, and retried, and
 `link_requests`, and `check_tasks_received`, checks queued, run,
-skipped, reported (`checks_reported`), matched, and disputed. `--no-overlay`
+skipped, reported (`checks_reported`), matched, disputed, and failed
+(`checks_failed`). `--no-overlay`
 leaves out the text, the frame markers, and the lines, so only matter is
-in the image.
+in the image. `--stay-seconds <s>` (default 0) keeps the run going after
+the image and the screenshot are written: the same matter step, the view
+held, for that many seconds (uploads, check tasks, and background
+requests go on), then the statistics are taken and written and the
+binary exits.
 
 `hub`, `mock_hub`, `app`, and `render::headless` are native only. The library
 builds for `wasm32-unknown-unknown` without them, with the `web` feature off
@@ -501,8 +506,11 @@ Checks (`client-compute.md` 2.6 and 2.8, `check_tasks`,
 nothing to check itself (the seeded random choice and `checkRate` are
 gone). Both clients ask `POST .../check-tasks` with `max` 4 minus the
 tasks they hold and `near` the 16 highest-priority wanted cells and
-surface tiles (`directions::Coordinator::near_keys`), only once the
-view wants a cell or a tile and while no compute for the view waits
+surface tiles (`directions::Coordinator::near_keys`; once the view is
+settled and its wanted set holds none, those of the last wanted set that
+held any), only once the view has wanted a cell or a tile
+(`directions::Coordinator::view_started`, which stays true after the view
+settles: a settled view still asks) and while no compute for the view waits
 (natively the pool's waiting computes, in the browser the page's job
 queue) and no key of the view is in flight (a read in flight can still
 miss and turn into a compute), with computing on and the origin known,
@@ -519,14 +527,31 @@ in the upload Web Worker and do not hold it back). Inputs are resolved
 as for a compute, and the report
 `POST .../section/{address}/check` (body `{"sha256"}`, headers `X-Layer`,
 `X-Key`, `X-Span-Index`, and `X-Inputs-Sha256` for a layer with inputs)
-is sent once per task. A task that cannot be built (an unshared layer, a
-layer the build lacks) is counted as skipped and dropped. When the hub
+is sent once per task. Every task held ends: reported, or finished at
+once and counted in `checks_failed` with its reason logged (natively
+through `tracing`, in the browser on the console) when it cannot be built
+(an unshared layer, a layer the build lacks), queued, recomputed, or
+reported (no answer, or an answer other than `200`, `202`, or `409`); a
+task not finished within 5 minutes of being received
+(`check_tasks::TASK_TIMEOUT_SECONDS`) is taken out of the check lane if
+it waits there, finished, and counted as failed, and a later end of it is
+not counted again. When the hub
 answers `disputed`, the computed section takes the stored one's place
 for that address (`directions::Coordinator::replace`): a read of the
 address (not a correction's object) draws the computed section, and a
 cell or tile the view still wants completes again with it. The counts
-are `check_tasks_received`, `checks_reported`, `checks_matched`, and
-`checks_disputed` (with `checks_queued`, `checks_run`, `checks_skipped`).
+are `check_tasks_received`, `checks_reported` (reports the hub took:
+`match`, `disputed`, or `409`), `checks_matched`, `checks_disputed`, and
+`checks_failed`, in the headless JSON and the API's `stats` event (with
+`checks_queued`, `checks_run`, `checks_skipped` in the headless JSON).
+Received tasks end as `checks_reported` plus `checks_failed`.
+
+`tests/mock_hub.rs`,
+`check_tasks_for_registry_and_frame_keys_after_the_view_settled_are_reported`,
+holds the hub's answer until the view settled, hands out tasks for the
+registry key and frame keys of layers the view draws, then a second
+round that needs a new request from the settled view, whose wanted set
+is empty.
 
 The local cache (`client-compute.md` 6) holds modules, manifests, tiles,
 and sections keyed by kind and hash or address. Natively it is a

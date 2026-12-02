@@ -45,7 +45,9 @@
 //!   more than 16 `near` keys; else `200 {"tasks": [...]}` with at most
 //!   `max` of the tasks queued by [`MockHub::queue_check_tasks`], oldest
 //!   first, each handed out once (possibly none). Every request is kept
-//!   ([`MockHub::check_task_requests`]).
+//!   ([`MockHub::check_task_requests`]). After
+//!   [`MockHub::hold_check_tasks`] a request waits for its answer until
+//!   [`MockHub::release_check_tasks`].
 //! - `POST /space/{s}/build/{b}/section/{address}/check` (section 2.6)
 //!   with body `{"sha256"}` and the headers of 2.5 but `X-Content-Sha256`:
 //!   `403` for a revoked key or an unshared layer, `400` as for uploads,
@@ -476,6 +478,11 @@ struct State {
     hub_down: std::sync::atomic::AtomicBool,
     /// Section reads from storage answer `502`.
     sections_failing: std::sync::atomic::AtomicBool,
+    /// Check-tasks requests wait for their answer
+    /// ([`MockHub::hold_check_tasks`]).
+    check_tasks_held: std::sync::atomic::AtomicBool,
+    /// Wakes the held check-tasks requests.
+    check_tasks_released: tokio::sync::Notify,
     /// Builds published after the first, by id, and the active build id.
     builds: Mutex<(BTreeMap<String, BuildDescription>, String)>,
     /// Layers ordered by id, as the hub lists them.
@@ -548,6 +555,8 @@ impl MockHub {
             storage_missing: AtomicU64::new(0),
             hub_down: std::sync::atomic::AtomicBool::new(false),
             sections_failing: std::sync::atomic::AtomicBool::new(false),
+            check_tasks_held: std::sync::atomic::AtomicBool::new(false),
+            check_tasks_released: tokio::sync::Notify::new(),
             builds: Mutex::new((BTreeMap::new(), options.build_id.clone())),
             sources: options
                 .sources
@@ -664,6 +673,19 @@ impl MockHub {
                 span_index: *span_index,
             });
         }
+    }
+
+    /// Holds every check-tasks request from now on without an answer
+    /// until [`MockHub::release_check_tasks`]: the answer is decided then,
+    /// from the tasks queued by that time.
+    pub fn hold_check_tasks(&self) {
+        self.state.check_tasks_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Answers the held check-tasks requests, and every later one at once.
+    pub fn release_check_tasks(&self) {
+        self.state.check_tasks_held.store(false, Ordering::SeqCst);
+        self.state.check_tasks_released.notify_waiters();
     }
 
     /// Check tasks queued and not handed out yet.
@@ -1106,6 +1128,13 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
             json(&mut stream, status, &answer).await
         }
         "POST" if path == format!("{build}/check-tasks") => {
+            loop {
+                let released = state.check_tasks_released.notified();
+                if !state.check_tasks_held.load(Ordering::SeqCst) {
+                    break;
+                }
+                released.await;
+            }
             let (status, answer) = check_tasks(&state, &body);
             json(&mut stream, status, &answer).await
         }
