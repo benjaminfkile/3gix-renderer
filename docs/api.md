@@ -28,7 +28,7 @@ Approved 2026-11-22. This file holds the API's items; the rules they follow are 
 | Item | Behavior |
 |---|---|
 | `create(target, connection, options)` | Connects to the hub (`hubUrl`, `apiKey`, `spaceId`, `buildId` may be empty; the optional `storageUrl` and `sourceStorageUrl` override the space's client config, as `--edge-url` and `--source-storage-url` natively), loads the registry, starts the loop. `options` are today's view and time options (`startOn`, `timeScale`, `exposureStops`, `hideLayers`, ...) parsed by `options.rs`, unchanged. Resolves (JS promise, Rust `Result`) once the loop runs. Native target: a window or a headless size; web target: a canvas element or its id. |
-| `destroy()` | Stops the loop, the module workers, and uploads; frees GPU memory. Any later setter or query is an error; getters return the state as of the last tick. The page or process may create a new renderer afterward. |
+| `destroy()` | Stops the loop, the module workers, and uploads (in a browser the upload Web Worker stops and its queue stays in IndexedDB for the next renderer); frees GPU memory. Any later setter or query is an error; getters return the state as of the last tick. The page or process may create a new renderer afterward. |
 | `pause()` / `resume()` | Paused: no drawing, no streaming, no computing; simulation time stays where it was and resumes from there. |
 | `resize(width, height, pixelRatio)` | For hosts that size the surface themselves. The browser build also follows canvas size changes on its own, as now. |
 
@@ -89,7 +89,7 @@ Rust: `Api::events()` drains the queue each tick. JS: `on(name, fn)` returns an 
 | `frameChanged` | `{ from, to }` | The camera's frame changed. |
 | `settled` | `{ seconds }` | Everything the current view asked for has arrived and is drawn; the same condition the budget harness waits for. Fires again after each later settle. |
 | `hit` | a `raycast` result or null, plus `{ x, y, button }` | A click (press and release within 4 px). Fired in both control modes. |
-| `stats` | `{ fps, tilesDrawn, triangles, cellsDrawn, streaming, computing, uploading }`: `streaming` cells still waiting for sections, `computing` module runs so far this session, `uploading` sections in the upload queue, waiting or being sent (`client-compute.md` 2.5; the headless stats name the queue's counters `uploads_queued`, `uploads_queued_bytes`, `uploads_offered`, `uploads_sent`, `uploads_already_stored`, `uploads_refused`, `uploads_dropped_full`, `uploads_dropped_build`, `uploads_retried`, and `link_requests`; `uploads_pending`, `uploads_stored`, `uploads_matched`, `uploads_disputed`, `uploads_dropped`, and `uploads_failed` are removed), `fromStorage` sections read from storage through the CDN so far (corrected objects included), `correctionsApplied` layers whose section the corrections decided so far, `readsFailed` storage reads that failed with anything but `404` so far (each started the compute at once); `fps` 0 where nothing is drawn | Once a second. |
+| `stats` | `{ fps, tilesDrawn, triangles, cellsDrawn, streaming, computing, uploading }`: `streaming` cells still waiting for sections, `computing` module runs so far this session, `uploading` sections in the upload queue, waiting or being sent (`client-compute.md` 2.5; in a browser the upload Web Worker posts its counters to the page once a second and this is its latest count; the headless stats name the queue's counters `uploads_queued`, `uploads_queued_bytes`, `uploads_offered`, `uploads_sent`, `uploads_already_stored`, `uploads_refused`, `uploads_dropped_full`, `uploads_dropped_build`, `uploads_retried`, and `link_requests`; `uploads_pending`, `uploads_stored`, `uploads_matched`, `uploads_disputed`, `uploads_dropped`, and `uploads_failed` are removed), `fromStorage` sections read from storage through the CDN so far (corrected objects included), `correctionsApplied` layers whose section the corrections decided so far, `readsFailed` storage reads that failed with anything but `404` so far (each started the compute at once); `fps` 0 where nothing is drawn | Once a second. |
 
 ## 9. The JS package
 
@@ -97,7 +97,7 @@ Rust: `Api::events()` drains the queue each tick. JS: `on(name, fn)` returns an 
 
 - A `Renderer` class over the wasm-bindgen class, with TypeScript types for every item above.
 - A React component `GxRenderer` (React as a peer dependency) with props `connection`, `options`, `camera` (applied with `setCamera` when it changes), `controls`, `hud`, `computeBudget`, `shownLayers`, and callbacks `onReady`, `onError`, `onCamera`, `onFrameChanged`, `onSettled`, `onHit`, `onStats`; a ref gives the `Renderer`.
-- The wasm, `module-worker.js`, and `module-runner.js` inside the package, resolved relative to the package so no consumer copies files by hand.
+- The wasm, `module-worker.js`, `module-runner.js`, and `upload-worker.js` inside the package, resolved relative to the package so no consumer copies files by hand.
 - A demo page that uses only the package's public surface.
 
 ## 10. Not exposed

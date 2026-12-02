@@ -11,8 +11,9 @@
 //! - [`hub`]: the hub client over `fetch`.
 //! - [`cache`]: the local cache in the Cache API.
 //! - [`worker`]: modules run in a dedicated Web Worker.
-//! - [`fetch`]: the client loop (directions, streams, compute, and the
-//!   upload queue) on the page's event loop.
+//! - [`upload`]: the upload queue in its own Web Worker.
+//! - [`fetch`]: the client loop (directions, streams, compute, and
+//!   handing sections to the upload Web Worker) on the page's event loop.
 //! - [`app`]: the canvas frame loop, driving the [`crate::api::Api`].
 //! - [`host`]: the page's one event loop, which runs every renderer the
 //!   page creates, one after another or side by side.
@@ -29,6 +30,7 @@ pub mod cache;
 pub mod fetch;
 pub mod host;
 pub mod hub;
+pub mod upload;
 pub mod value;
 pub mod worker;
 

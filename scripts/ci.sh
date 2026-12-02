@@ -5,6 +5,8 @@
 # (banned words and banned numbers) and its own test, the
 # browser worker's module runner under Node (V8, standing in for the
 # browser) against the example module's conformance hashes, the browser's
+# upload worker's queue and retry rules under Node with a fake IndexedDB
+# and a fake fetch, the browser's
 # view options from config.js and the query string, the
 # wasm32 builds with the web feature off and on, the memory-report
 # feature's clippy and tests (natively and for the browser), and the browser package
@@ -61,6 +63,7 @@ fi
 step "6. browser worker under Node"
 node --version
 node scripts/worker-node-check.mjs
+node scripts/upload-worker-check.mjs
 node scripts/web-options-check.mjs
 
 step "7. cargo build wasm32 (library, web feature off)"
@@ -90,7 +93,7 @@ step "10. packages/3gix-renderer"
     npm test
     list=$(npm pack --dry-run 2>&1)
     printf '%s\n' "$list"
-    for f in dist/wasm/renderer_bg.wasm dist/wasm/module-worker.js dist/wasm/module-runner.js; do
+    for f in dist/wasm/renderer_bg.wasm dist/wasm/module-worker.js dist/wasm/module-runner.js dist/wasm/upload-worker.js; do
         if ! printf '%s\n' "$list" | grep -q " $f\$"; then
             echo "npm pack does not list $f" >&2
             exit 1

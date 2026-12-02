@@ -388,6 +388,12 @@ impl WebHub {
         &self.routes
     }
 
+    /// The API key, for the upload Web Worker's requests
+    /// ([`super::upload::UploadWorker`]).
+    pub fn api_key(&self) -> &str {
+        self.api_key.expose()
+    }
+
     /// The build this client reads.
     pub fn build_id(&self) -> &str {
         &self.build.build_id
@@ -565,96 +571,6 @@ impl WebHub {
             .await
             .map_err(|e| anyhow!("{what}: {}", e.without_url()))?;
         Ok(Some(body.to_vec()))
-    }
-
-    /// Asks for upload links for at most [`gx_worker::LINK_BATCH`] queued
-    /// sections of `build_id` (`client-compute.md` section 2.5), as the
-    /// native [`crate::hub::HubClient::upload_links`]. `None` for `429`.
-    pub async fn upload_links(
-        &self,
-        build_id: &str,
-        sections: &[gx_worker::EntryMeta],
-    ) -> Result<Option<Vec<crate::protocol::LinkResult>>> {
-        let body = crate::protocol::LinksRequest {
-            sections: sections
-                .iter()
-                .map(crate::protocol::LinkRequest::of)
-                .collect(),
-        };
-        let resp = self
-            .http
-            .post(self.routes.upload_links(build_id))
-            .header(API_KEY_HEADER, self.api_key.expose())
-            .header("Content-Type", "application/json")
-            .body(serde_json::to_vec(&body).context("upload links: encoding the request")?)
-            .send()
-            .await
-            .map_err(|e| anyhow!("upload links: {}", e.without_url()))?;
-        let status = resp.status().as_u16();
-        if status == 429 {
-            return Ok(None);
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| anyhow!("upload links: {}", e.without_url()))?;
-        if let Some(p) = status_problem(status) {
-            bail!("upload links: {p}");
-        }
-        let answer: crate::protocol::LinksResponse =
-            serde_json::from_slice(&bytes).context("upload links: decoding the answer")?;
-        if answer.results.len() != sections.len() {
-            bail!(
-                "upload links: {} results for {} sections",
-                answer.results.len(),
-                sections.len()
-            );
-        }
-        Ok(Some(answer.results))
-    }
-
-    /// Sends `bytes` with a link: `PUT url` with exactly `headers`
-    /// (`client-compute.md` section 2.5). Returns storage's status.
-    pub async fn put_link(
-        &self,
-        url: &str,
-        headers: &BTreeMap<String, String>,
-        bytes: Vec<u8>,
-    ) -> Result<u16> {
-        let mut req = self.http.put(url);
-        for (name, value) in headers {
-            req = req.header(name.as_str(), value.as_str());
-        }
-        let resp = req
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|e| anyhow!("upload: {}", e.without_url()))?;
-        Ok(resp.status().as_u16())
-    }
-
-    /// Reports the hash of a queued section the links route answered
-    /// `stored` with another hash (`client-compute.md` sections 2.5 and
-    /// 2.6). Returns the status.
-    pub async fn report_queued(&self, build_id: &str, meta: &gx_worker::EntryMeta) -> Result<u16> {
-        let address = to_hex(&meta.address);
-        let mut req = self
-            .http
-            .post(self.routes.check(build_id, &address))
-            .header(API_KEY_HEADER, self.api_key.expose())
-            .header("Content-Type", "application/json");
-        for (name, value) in crate::protocol::queued_check_headers(meta) {
-            req = req.header(name, value);
-        }
-        let body = serde_json::to_vec(&crate::protocol::CheckRequest {
-            sha256: to_hex(&meta.sha256),
-        })?;
-        let resp = req
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| anyhow!("check {address}: {}", e.without_url()))?;
-        Ok(resp.status().as_u16())
     }
 
     /// Reports the hash of a recomputed section for `job` once

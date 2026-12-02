@@ -38,7 +38,8 @@ pub const LINK_BATCH: usize = 64;
 pub const NATIVE_QUEUE_BYTES: u64 = 1_000_000_000;
 
 /// The queue's cap in a browser, bytes (`client-compute.md` section 2.5:
-/// 256 MB).
+/// 256 MB). The browser's queue lives in its upload Web Worker
+/// (`web/upload-worker.js`, `QUEUE_BYTES`), which keeps this number.
 pub const BROWSER_QUEUE_BYTES: u64 = 256_000_000;
 
 /// The wait after the first failed try, milliseconds.
