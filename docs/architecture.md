@@ -386,8 +386,18 @@ config once after a kept start, and every 5 minutes reads the corrections
 and the active build. A newer build's description is read and kept, then
 switched to at the fetcher's next pump (`stream::Fetcher::switch_build`):
 work in flight finishes, keys decided from then on take the new build's
-addresses, and what is drawn stays drawn. A build with another number of
-layers is used after a restart. With the hub down and a kept copy, the
+addresses, and what is drawn stays drawn. A build with another layer list
+(more, fewer, or other layers, matched by layer id) is switched to the
+same way, in both clients: the coordinator keeps each key's layers that
+are in both builds under their new indices
+(`directions::Coordinator::switch_layers`), a gone layer's work in flight
+finishes and its result is dropped and never uploaded, and
+`FetchEvent::Layers` tells the driver, whose world moves every held cell
+and surface tile to the new indices, keeps the shown or hidden state of
+each layer in both builds, and asks for every cell and tile again while
+it stays drawn (`world::World::switch_layers`), so a new layer's sections
+arrive and a gone layer's are no longer drawn. A layer whose address is
+unchanged is found again in memory or the local cache. With the hub down and a kept copy, the
 client draws from its cache, storage, and computes, and keeps retrying the
 hub in the background. The layer configs drive the depth limit of each
 frame: the deepest of the registry's `max_depth` and every attached

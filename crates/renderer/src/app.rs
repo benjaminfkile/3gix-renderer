@@ -99,6 +99,15 @@ pub fn matter_step(
             FetchEvent::SurfaceBuilt { key, outcome } => world.complete_surface_build(key, outcome),
             // Loaded once at startup, before the integrator.
             FetchEvent::Registry(_) => {}
+            FetchEvent::Layers { build, map } => {
+                // Cells that arrived before the switch take its indices
+                // first, then the world takes the new layer list.
+                for (key, outcome) in cells.drain(..) {
+                    world.complete(key, outcome, now);
+                }
+                world.switch_layers(&build, &map);
+                fetcher.set_hidden_layers(world.hidden_layers().clone());
+            }
         }
     }
     let (requests, draw) = world.step(seen, view_px, now, cells, started);

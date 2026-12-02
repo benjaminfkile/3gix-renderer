@@ -1049,6 +1049,21 @@ impl Api {
             })
             .collect();
         self.system = Some(system.clone());
+        // A build with another layer list was switched to
+        // (`client-compute.md` section 2.3): `layers()` lists its layers.
+        let ids = &world.layer_view().ids;
+        let same =
+            ids.len() == self.layers.len() && ids.iter().zip(&self.layers).all(|(a, b)| *a == b.id);
+        if !ids.is_empty() && !same {
+            self.layers = (ids.iter().zip(world.layer_flags()))
+                .map(|(id, &(overlay, exclusive))| Layer {
+                    id: id.clone(),
+                    overlay,
+                    exclusive,
+                    shown: true,
+                })
+                .collect();
+        }
         let hidden = world.hidden_layers();
         for (i, l) in self.layers.iter_mut().enumerate() {
             l.shown = !hidden.contains(&i);

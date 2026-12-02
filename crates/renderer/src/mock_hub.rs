@@ -1010,6 +1010,19 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await?;
     let path = head.path.split('?').next().unwrap_or("").to_string();
+    // The build routes serve every published build too
+    // ([`MockHub::publish_build`]), so a client that switched builds
+    // still uploads and checks.
+    let build = {
+        let prefix = format!("/space/{}/build/", o.space_id);
+        let id = path.strip_prefix(&prefix).and_then(|r| r.split('/').next());
+        match id {
+            Some(id) if state.builds.lock().expect("builds").0.contains_key(id) => {
+                format!("{prefix}{id}")
+            }
+            _ => build,
+        }
+    };
     if head.method == "GET" {
         if path.starts_with("/storage/sections/") && state.sections_failing.load(Ordering::SeqCst) {
             return respond(&mut stream, "502 Bad Gateway", &[NO_STORE], b"").await;

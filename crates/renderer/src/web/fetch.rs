@@ -57,7 +57,7 @@ use gx_worker::{
     WorkerError, WorkerStats,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -152,6 +152,10 @@ pub struct WebFetcher {
     plan: Option<Rc<Plan>>,
     /// `true` while a newer build's epoch indexes are being read.
     switching: Rc<Cell<bool>>,
+    /// The layer ids of the build in use: a section computed for any
+    /// other layer (a job in flight for a layer a switch removed) is not
+    /// offered.
+    layer_ids: Rc<RefCell<BTreeSet<String>>>,
 }
 
 /// The browser's module workers: one Web Worker, the most a compute
@@ -200,6 +204,7 @@ impl WebFetcher {
         let overlay_layers = hub.build().overlay_layers();
         let hidden_layers = hub.build().initially_hidden_layers();
         let routes = hub.routes();
+        let layer_ids = build.layers.iter().map(|l| l.layer.clone()).collect();
         let uploads = UploadWorker::start(
             &routes.hub,
             hub.api_key(),
@@ -239,6 +244,7 @@ impl WebFetcher {
             build,
             plan: None,
             switching: Rc::default(),
+            layer_ids: Rc::new(RefCell::new(layer_ids)),
         }
     }
 
@@ -296,19 +302,8 @@ impl WebFetcher {
     }
 
     /// Reads the epoch indexes of `build`, a newer active build, then
-    /// switches to it ([`Internal::NewBuild`]). A build with another
-    /// number of layers is used after a reload.
+    /// switches to it ([`Internal::NewBuild`]), whatever its layers.
     fn start_switch(&mut self, build: crate::protocol::BuildDescription) {
-        if build.layers.len() != self.build.layers.len() {
-            web_sys::console::warn_1(
-                &format!(
-                    "gx-renderer: build {} has another number of layers; it is used after a reload",
-                    build.build_id
-                )
-                .into(),
-            );
-            return;
-        }
         self.switching.set(true);
         let (hub, cache, inbox, switching) = (
             self.hub.clone(),
@@ -331,12 +326,37 @@ impl WebFetcher {
 
     /// Switches to `build` with its epoch indexes: work in flight
     /// finishes, keys decided from then on take the new build's
-    /// addresses.
+    /// addresses. A build with another layer list is taken as natively
+    /// ([`crate::stream::Fetcher::switch_build`]): finished cells waiting
+    /// to be composited are composited first, under the old indices, then
+    /// the coordinator moves to the new ones, queued builds (old indices)
+    /// are dropped, and [`FetchEvent::Layers`] tells the driver.
     fn switch_build(
         &mut self,
         build: crate::protocol::BuildDescription,
         epochs: BTreeMap<[u8; 32], gx_core::epochs::EpochIndex>,
     ) {
+        *self.layer_ids.borrow_mut() = build.layers.iter().map(|l| l.layer.clone()).collect();
+        if !self.build.same_layers(&build) {
+            while let Some((key, done, extent, round_trip)) = self.completed.pop_front() {
+                let bytes = done.sections.iter().map(|s| s.len() as u64).sum();
+                let outcome = cell_from_arrived(&key, &done.sections, &done.layers, extent);
+                self.out.push(FetchEvent::Completed {
+                    key,
+                    outcome,
+                    bytes,
+                    round_trip,
+                });
+            }
+            self.builds.clear();
+            let map = self.build.layer_map(&build);
+            self.coordinator
+                .switch_layers(&map, build.layers.len(), build.overlay_layers());
+            self.out.push(FetchEvent::Layers {
+                build: Arc::new(build.clone()),
+                map,
+            });
+        }
         self.build = Rc::new(build.clone());
         self.uploads.set_build(&build.build_id);
         self.coordinator.set_overlay_layers(build.overlay_layers());
@@ -661,6 +681,7 @@ impl WebFetcher {
             self.build.clone(),
         );
         let (inbox, running) = (self.inbox.clone(), self.job_running.clone());
+        let layer_ids = self.layer_ids.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let mut job = job;
             let address = job.address;
@@ -710,7 +731,7 @@ impl WebFetcher {
             if let Some(c) = &cache {
                 let _ = c.put(BlobKind::Section, &job.address_hex(), &section).await;
             }
-            if job.share {
+            if job.share && layer_ids.borrow().contains(&job.layer) {
                 job.inputs_sha256 = inputs_sha256;
                 uploads.offer(&job, &section, &build.build_id);
             }

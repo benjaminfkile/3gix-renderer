@@ -411,6 +411,23 @@ pub struct BuildDescription {
 }
 
 impl BuildDescription {
+    /// Where each of this build's layers is in `next`, by layer id
+    /// (`client-compute.md` section 2.3, switching to a newer active
+    /// build): `map[i]` is layer `i`'s index in `next`, `None` for a layer
+    /// `next` does not have.
+    pub fn layer_map(&self, next: &BuildDescription) -> Vec<Option<usize>> {
+        (self.layers.iter())
+            .map(|l| next.layers.iter().position(|n| n.layer == l.layer))
+            .collect()
+    }
+
+    /// `true` when `next` has the same layer ids in the same order, so
+    /// every index into the layer list means the same layer in both.
+    pub fn same_layers(&self, next: &BuildDescription) -> bool {
+        self.layers.len() == next.layers.len()
+            && (self.layers.iter().zip(&next.layers)).all(|(a, b)| a.layer == b.layer)
+    }
+
     /// The indices of the overlay layers, in layer order.
     pub fn overlay_layers(&self) -> BTreeSet<usize> {
         (self.layers.iter().enumerate())

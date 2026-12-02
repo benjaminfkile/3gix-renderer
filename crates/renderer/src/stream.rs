@@ -562,6 +562,28 @@ impl ReadyCell {
         Ok(cell)
     }
 
+    /// The cell under a build with another layer list
+    /// (`client-compute.md` section 2.3): `map[i]` is layer `i`'s index in
+    /// the new build ([`crate::protocol::BuildDescription::layer_map`]).
+    /// A gone layer's section is dropped and the rest composited again
+    /// with every layer shown. A cell built from a composite alone is
+    /// returned as it is.
+    pub fn remap_layers(&self, map: &[Option<usize>]) -> Result<ReadyCell, String> {
+        if self.layers.is_empty() {
+            return Ok(self.clone());
+        }
+        let kept: Vec<(usize, Arc<Section>)> = (self.layers.iter())
+            .filter_map(|(l, s)| Some((map.get(*l).copied().flatten()?, Arc::clone(s))))
+            .collect();
+        let mut sorted = kept;
+        sorted.sort_by_key(|(l, _)| *l);
+        let old = ReadyCell {
+            layers: sorted,
+            ..self.clone()
+        };
+        old.with_hidden(&BTreeSet::new())
+    }
+
     /// Bytes held by the cell's decoded samples: its composite and every
     /// layer's section not shared with it, at [`SAMPLE_BYTES`] per sample.
     pub fn sample_bytes(&self) -> usize {
@@ -1381,6 +1403,10 @@ pub struct CellCache {
     /// Over the memory budget: cells asked ahead (whose parent has not
     /// arrived, [`AHEAD_DEPTHS`]) are not requested (`crate::budget`).
     hold_ahead: bool,
+    /// Cells with an answer that are asked for again while they stay
+    /// drawn: every one held when the build's layer list changed
+    /// ([`CellCache::refresh_all`]).
+    refresh: CellSet,
 }
 
 impl CellCache {
@@ -1647,9 +1673,11 @@ impl CellCache {
         }
         let mut out: Vec<(CellKey, f64)> = Vec::new();
         let mut seen = CellSet::default();
+        let refresh = &self.refresh;
         let candidates: Vec<(CellKey, f64)> = self
             .needed
             .iter()
+            .chain(self.target.iter().filter(|c| refresh.contains(&c.key)))
             .map(|c| (c.key, c.projected_px))
             .chain(
                 self.pinned
@@ -1681,6 +1709,7 @@ impl CellCache {
                     }
                 }
                 CellState::Requested => {}
+                _ if self.refresh.contains(&k) => {}
                 _ => continue,
             }
             e.last_used = now;
@@ -1697,8 +1726,29 @@ impl CellCache {
         Some(out)
     }
 
+    /// Asks again for every cell with an answer, each drawn as it is
+    /// until its new answer arrives: the build's layer list changed
+    /// (`client-compute.md` section 2.3).
+    pub fn refresh_all(&mut self) {
+        self.refresh = (self.entries.iter())
+            .filter(|(_, e)| !matches!(e.state, CellState::Missing | CellState::Requested))
+            .map(|(k, _)| *k)
+            .collect();
+        self.wanted_changed = true;
+    }
+
+    /// Cells asked for again and still drawn from the old build
+    /// ([`CellCache::refresh_all`]) that the latest target or a pin holds.
+    pub fn refreshing(&self) -> usize {
+        (self.target.iter().map(|c| &c.key))
+            .chain(self.pinned.iter())
+            .filter(|k| self.refresh.contains(k))
+            .count()
+    }
+
     /// Applies the result of a request for `key`.
     pub fn complete(&mut self, key: CellKey, outcome: FetchOutcome, now: f64) {
+        self.refresh.remove(&key);
         let e = self
             .entries
             .entry(key)
@@ -1776,6 +1826,7 @@ impl CellCache {
         gone.sort();
         for k in &gone {
             self.entries.remove(k);
+            self.refresh.remove(k);
         }
         gone
     }
@@ -2049,6 +2100,70 @@ pub enum FetchEvent {
         /// The built bases.
         outcome: crate::tiles::BuildOutcome,
     },
+    /// The fetcher switched to a newer active build with another layer
+    /// list (`client-compute.md` section 2.3). Every event after this one
+    /// gives layer indices in `build`; the driver applies it to its world
+    /// ([`crate::world::World::switch_layers`]) before the events after
+    /// it.
+    Layers {
+        /// The build switched to.
+        build: Arc<crate::protocol::BuildDescription>,
+        /// `map[i]` is the old build's layer `i`'s index in `build`,
+        /// `None` for a layer that is gone.
+        map: Vec<Option<usize>>,
+    },
+}
+
+impl FetchEvent {
+    /// The event with its layer indices moved by `map`, for an event made
+    /// under a build whose layers map to the current one's by `map`
+    /// (`client-compute.md` section 2.3): a gone layer's section, tile, or
+    /// overlay is dropped.
+    pub fn remap_layers(self, map: &[Option<usize>]) -> FetchEvent {
+        match self {
+            FetchEvent::Completed {
+                key,
+                outcome: FetchOutcome::Decoded(Some(cell)),
+                bytes,
+                round_trip,
+            } => FetchEvent::Completed {
+                key,
+                outcome: match cell.remap_layers(map) {
+                    Ok(c) => FetchOutcome::Decoded(Some(Arc::new(c))),
+                    Err(reason) => FetchOutcome::Invalid(reason),
+                },
+                bytes,
+                round_trip,
+            },
+            FetchEvent::Surface {
+                key,
+                outcome,
+                partial,
+                bytes,
+            } => FetchEvent::Surface {
+                key,
+                outcome: outcome.map(|d| d.remap_layers(map)),
+                partial,
+                bytes,
+            },
+            FetchEvent::SurfaceBuilt { key, outcome } => FetchEvent::SurfaceBuilt {
+                key,
+                outcome: outcome.map(|b| {
+                    let moved = |l: usize| map.get(l).copied().flatten();
+                    crate::tiles::BuiltTile {
+                        bases: (b.bases.into_iter())
+                            .filter_map(|(l, g)| Some((moved(l)?, g)))
+                            .collect(),
+                        hidden: b.hidden.into_iter().filter_map(moved).collect(),
+                        // Composited again from the tile's own layers.
+                        overlays: usize::MAX,
+                        drawn: b.drawn,
+                    }
+                }),
+            },
+            e => e,
+        }
+    }
 }
 
 /// Running totals over finished cell requests, for the overlay and the
@@ -2364,6 +2479,10 @@ mod native {
 
     impl Uploader for HubUploader {
         fn offer(&self, job: &ComputeJob, section: Arc<[u8]>) {
+            if !(self.sender.active_layers.lock().expect("layers")).contains(&job.layer) {
+                tracing::debug!(layer = job.layer, "not uploading a section of a gone layer");
+                return;
+            }
             let build = self.sender.active_build.lock().expect("build").clone();
             (self.sender.queue).push(job, &section, &build, wall_utc_ms());
             self.sender.wake.notify_one();
@@ -2394,6 +2513,10 @@ mod native {
         stopped: AtomicBool,
         /// The active build: entries of any other are dropped.
         active_build: Mutex<String>,
+        /// The active build's layer ids: a section computed for any other
+        /// layer (work in flight for a layer a switch removed) is not
+        /// queued.
+        active_layers: Mutex<std::collections::BTreeSet<String>>,
         /// Wakes the task: a new entry, a finished upload, a budget or
         /// build change, or the end.
         wake: tokio::sync::Notify,
@@ -2624,7 +2747,9 @@ mod native {
             address: [u8; 32],
             result: StreamResult,
         },
-        Event(FetchEvent),
+        /// An event made under layer generation `.0` (one per switch to
+        /// a build with another layer list).
+        Event(usize, FetchEvent),
     }
 
     /// Fetches cells and the registry through the hub on a tokio runtime,
@@ -2650,6 +2775,10 @@ mod native {
         extents: BTreeMap<CellKey, Meters>,
         out: Vec<FetchEvent>,
         decoding: usize,
+        /// One layer map per switch to a build with another layer list
+        /// ([`Fetcher::switch_build`]): an event decoded before a switch
+        /// is moved through every map after it.
+        layer_maps: Vec<Vec<Option<usize>>>,
         started: Instant,
         wanted_utc_ms: Option<i64>,
         tally: FetchTally,
@@ -2695,6 +2824,11 @@ mod native {
                 sending: AtomicBool::new(true),
                 stopped: AtomicBool::new(false),
                 active_build: Mutex::new(client.build_id().to_string()),
+                active_layers: Mutex::new(
+                    (client.build().layers.iter())
+                        .map(|l| l.layer.clone())
+                        .collect(),
+                ),
                 wake: tokio::sync::Notify::new(),
                 slots: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS_IN_FLIGHT)),
             });
@@ -2754,6 +2888,7 @@ mod native {
                 extents: BTreeMap::new(),
                 out: Vec::new(),
                 decoding: 0,
+                layer_maps: Vec::new(),
                 started: Instant::now(),
                 wanted_utc_ms: None,
                 tally: FetchTally::default(),
@@ -2818,14 +2953,15 @@ mod native {
         /// arrived (`client-compute.md` section 2.3): its epoch indexes are
         /// read, then every key is decided from it. Work in flight finishes;
         /// keys answered from then on take the new build's addresses.
+        ///
+        /// A build with another layer list (more, fewer, or other layers)
+        /// is taken the same way: the coordinator keeps each key's layers
+        /// that are in both builds under their new indices
+        /// ([`Coordinator::switch_layers`]), a gone layer's work in flight
+        /// finishes and its result is dropped, computes for a gone layer
+        /// are not uploaded, and [`FetchEvent::Layers`] tells the driver,
+        /// whose world then asks for every drawn key again.
         pub fn switch_build(&mut self, build: crate::protocol::BuildDescription) {
-            if build.layers.len() != self.build.layers.len() {
-                tracing::warn!(
-                    build = %build.build_id,
-                    "the new build has another number of layers; it is used after a restart"
-                );
-                return;
-            }
             let epochs = match self.handle.block_on(epoch_indexes(
                 &self.client,
                 self.cache.as_deref(),
@@ -2839,7 +2975,19 @@ mod native {
             };
             tracing::info!(build = %build.build_id, "switching builds");
             *self.uploads.active_build.lock().expect("build") = build.build_id.clone();
+            *self.uploads.active_layers.lock().expect("layers") =
+                build.layers.iter().map(|l| l.layer.clone()).collect();
             self.uploads.wake.notify_one();
+            if !self.build.same_layers(&build) {
+                let map = self.build.layer_map(&build);
+                self.coordinator
+                    .switch_layers(&map, build.layers.len(), build.overlay_layers());
+                self.layer_maps.push(map.clone());
+                self.out.push(FetchEvent::Layers {
+                    build: Arc::new(build.clone()),
+                    map,
+                });
+            }
             self.build = Arc::new(build.clone());
             self.coordinator.set_overlay_layers(build.overlay_layers());
             if let Some(plan) = self.coordinator.plan_mut() {
@@ -2988,13 +3136,17 @@ mod native {
         pub fn build_surfaces(&mut self, builds: Vec<crate::tiles::BuildRequest>) {
             for req in builds {
                 let tx = self.tx.clone();
+                let generation = self.layer_maps.len();
                 self.decoding += 1;
                 self.handle.spawn_blocking(move || {
                     let outcome = crate::tiles::build_tile(&req);
-                    let _ = tx.send(Internal::Event(FetchEvent::SurfaceBuilt {
-                        key: req.key,
-                        outcome,
-                    }));
+                    let _ = tx.send(Internal::Event(
+                        generation,
+                        FetchEvent::SurfaceBuilt {
+                            key: req.key,
+                            outcome,
+                        },
+                    ));
                 });
             }
         }
@@ -3088,8 +3240,11 @@ mod native {
                 } => self
                     .coordinator
                     .read_done(&key, layer, address, result, now),
-                Internal::Event(e) => {
+                Internal::Event(generation, mut e) => {
                     self.decoding = self.decoding.saturating_sub(1);
+                    for map in self.layer_maps.iter().skip(generation) {
+                        e = e.remap_layers(map);
+                    }
                     self.out.push(e);
                     Vec::new()
                 }
@@ -3303,21 +3458,26 @@ mod native {
                             Duration::from_secs_f64((self.now() - done.requested_at).max(0.0));
                         let bytes = done.sections.iter().map(|s| s.len() as u64).sum();
                         let tx = self.tx.clone();
+                        let generation = self.layer_maps.len();
                         self.decoding += 1;
                         self.handle.spawn_blocking(move || {
                             let outcome =
                                 cell_from_arrived(&key, &done.sections, &done.layers, extent);
-                            let _ = tx.send(Internal::Event(FetchEvent::Completed {
-                                key,
-                                outcome,
-                                bytes,
-                                round_trip,
-                            }));
+                            let _ = tx.send(Internal::Event(
+                                generation,
+                                FetchEvent::Completed {
+                                    key,
+                                    outcome,
+                                    bytes,
+                                    round_trip,
+                                },
+                            ));
                         });
                     }
                     ChunkKey::Surface(key) => {
                         let bytes = done.sections.iter().map(|s| s.len() as u64).sum();
                         let tx = self.tx.clone();
+                        let generation = self.layer_maps.len();
                         let overlays = self.build.overlay_layers();
                         self.decoding += 1;
                         self.handle.spawn_blocking(move || {
@@ -3330,12 +3490,15 @@ mod native {
                                 &overlays,
                             )
                             .map(|d| d.waiting_on(done.waiting));
-                            let _ = tx.send(Internal::Event(FetchEvent::Surface {
-                                key,
-                                outcome,
-                                partial: done.partial,
-                                bytes,
-                            }));
+                            let _ = tx.send(Internal::Event(
+                                generation,
+                                FetchEvent::Surface {
+                                    key,
+                                    outcome,
+                                    partial: done.partial,
+                                    bytes,
+                                },
+                            ));
                         });
                     }
 
