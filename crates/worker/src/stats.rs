@@ -1,7 +1,8 @@
 //! Running counts of what the worker did, for the overlay
 //! (`client-compute.md` section 1: sections computed here, modules
 //! loaded; sections 2.5 and 2.8: the upload queue, sections sent, already
-//! stored, refused, dropped, and retried, and link requests; section 2.6:
+//! stored, refused, dropped, and retried, link requests, and holds of
+//! the upload lane; section 2.6:
 //! check tasks received, checks queued, run, skipped, reported, matched,
 //! disputed, and failed).
 
@@ -25,6 +26,7 @@ pub struct WorkerStats {
     uploads_dropped_build: AtomicU64,
     uploads_retried: AtomicU64,
     link_requests: AtomicU64,
+    upload_link_holds: AtomicU64,
     check_tasks_received: AtomicU64,
     checks_queued: AtomicU64,
     checks_reported: AtomicU64,
@@ -67,6 +69,9 @@ pub struct WorkerSnapshot {
     pub uploads_retried: u64,
     /// Requests to the links route.
     pub link_requests: u64,
+    /// Holds of the whole upload lane: links requests answered `429`
+    /// (`client-compute.md` section 2.5, [`crate::LinkHold`]).
+    pub upload_link_holds: u64,
     /// Check tasks the hub handed this client (`client-compute.md`
     /// section 2.6).
     pub check_tasks_received: u64,
@@ -185,6 +190,11 @@ impl WorkerStats {
         self.link_requests.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a links request answered `429`: the upload lane holds.
+    pub fn upload_link_held(&self) {
+        self.upload_link_holds.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records `n` check tasks the hub handed out.
     pub fn check_tasks_received(&self, n: u64) {
         self.check_tasks_received.fetch_add(n, Ordering::Relaxed);
@@ -261,6 +271,7 @@ impl WorkerStats {
             uploads_dropped_build: l(&self.uploads_dropped_build),
             uploads_retried: l(&self.uploads_retried),
             link_requests: l(&self.link_requests),
+            upload_link_holds: l(&self.upload_link_holds),
             check_tasks_received: l(&self.check_tasks_received),
             checks_queued: l(&self.checks_queued),
             checks_reported: l(&self.checks_reported),

@@ -22,7 +22,9 @@
 //!   `201` once stored. `Expect: 100-continue` is answered with `100
 //!   Continue` before the body is read.
 //! - `POST /space/{s}/build/{b}/upload-links` (section 2.5): `429` for
-//!   the whole request after [`MockHub::limit_links`]; per section, in
+//!   the whole request after [`MockHub::limit_links`] and while
+//!   [`MockHub::limit_links_for`] holds (with its `Retry-After`, if
+//!   any); per section, in
 //!   order, `refused` `403` for a revoked key, `400` for an unknown layer,
 //!   a bad key, a key the layer is `empty` for, or an address that is not
 //!   the one the fields name, `403` for an unshared layer, `409` while
@@ -410,6 +412,11 @@ struct Space {
     link_ttl_ms: i64,
     /// Links requests answered before `429`.
     link_limit: u64,
+    /// Links requests are answered `429` until this time, UTC
+    /// milliseconds.
+    links_limited_until_utc_ms: i64,
+    /// The `Retry-After` header, seconds, sent with those `429`s.
+    links_retry_after_s: Option<u64>,
     /// Links requests answered so far.
     link_answers: u64,
     /// Permits by id: the section a link may upload.
@@ -581,6 +588,8 @@ impl MockHub {
                 refusing_inputs: false,
                 link_ttl_ms: 3_600_000,
                 link_limit: u64::MAX,
+                links_limited_until_utc_ms: i64::MIN,
+                links_retry_after_s: None,
                 link_answers: 0,
                 permits: BTreeMap::new(),
                 next_permit: 0,
@@ -653,6 +662,15 @@ impl MockHub {
     /// as the hub does for a key over its hourly limit.
     pub fn limit_links(&self, requests: u64) {
         self.state.space.lock().expect("space").link_limit = requests;
+    }
+
+    /// Answers every links request with `429` for the next `ms`
+    /// milliseconds, with `Retry-After: retry_after_s` when given, as the
+    /// hub does for a key over its hourly limit; then links again.
+    pub fn limit_links_for(&self, ms: i64, retry_after_s: Option<u64>) {
+        let mut space = self.state.space.lock().expect("space");
+        space.links_limited_until_utc_ms = now_utc_ms() + ms;
+        space.links_retry_after_s = retry_after_s;
     }
 
     /// Holds every later upload to storage: the request is read and the
@@ -1153,7 +1171,17 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> std::io::Result<()>
         }
         "POST" if path == format!("{build}/upload-links") => {
             let (status, answer) = upload_links(&state, &body);
-            json(&mut stream, status, &answer).await
+            let retry_after = (status.starts_with("429"))
+                .then(|| state.space.lock().expect("space").links_retry_after_s)
+                .flatten()
+                .map(|s| s.to_string());
+            match retry_after {
+                Some(s) => {
+                    let headers = [JSON, NO_STORE, ("Retry-After", s.as_str())];
+                    respond(&mut stream, status, &headers, answer.to_string().as_bytes()).await
+                }
+                None => json(&mut stream, status, &answer).await,
+            }
         }
         "POST" if path.starts_with(&format!("{build}/section/")) && path.ends_with("/check") => {
             let address = &path[build.len() + "/section/".len()..path.len() - "/check".len()];
@@ -1587,7 +1615,7 @@ fn upload_links(state: &State, body: &[u8]) -> (&'static str, serde_json::Value)
     }
     let mut space = state.space.lock().expect("space");
     space.link_answers += 1;
-    if space.link_answers > space.link_limit {
+    if space.link_answers > space.link_limit || now_utc_ms() < space.links_limited_until_utc_ms {
         return ("429 Too Many Requests", refusal("over the link limit"));
     }
     let origin = space.origin.unwrap_or(0);

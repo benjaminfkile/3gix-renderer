@@ -6,7 +6,8 @@
 // oldest dropped and counted, the queue kept across a restart, nothing
 // sent at a compute budget of 0, old builds dropped, links in batches of
 // up to 64, at most 4 uploads in flight with exactly the link's headers,
-// the stored, refused, and failed answers, and the waits between tries.
+// the stored, refused, and failed answers, the waits between tries, and
+// the whole lane held while the links route answers 429.
 //
 // Usage: node scripts/upload-worker-check.mjs
 
@@ -145,6 +146,7 @@ function fakeNet() {
         inFlight: 0,
         mostInFlight: 0,
         linksStatus: 200,
+        retryAfter: null,
         answer: (s) => ({ address: s.address, result: "link", url: `https://storage.test/staging/${s.address}`, headers: { "x-test-sha256": s.sha256 } }),
         putStatus: () => 200,
     };
@@ -156,7 +158,10 @@ function fakeNet() {
             assert.equal(init.headers["X-API-Key"], "test-key");
             const body = JSON.parse(init.body);
             net.linkBatches.push({ url, sections: body.sections });
-            if (net.linksStatus !== 200) return { status: net.linksStatus, json: async () => ({}) };
+            if (net.linksStatus !== 200) {
+                const headers = new Map(net.retryAfter === null ? [] : [["Retry-After", net.retryAfter]]);
+                return { status: net.linksStatus, headers, json: async () => ({}) };
+            }
             return { status: 200, json: async () => ({ results: body.sections.map(net.answer) }) };
         }
         if (url.endsWith("/check")) {
@@ -313,26 +318,32 @@ await check("stored, refused, and failed answers, and the waits between tries", 
     // Not due yet: nothing is asked.
     await u.pump();
     assert.equal(net.linkBatches.length, 1);
-    // Due: a 429 for the whole request waits as a failure does.
+    // Due: a 429 for the whole request holds the lane and counts no try.
     t += 2_000;
     net.linksStatus = 429;
     await u.pump();
     assert.equal(net.linkBatches.length, 2);
     assert.deepEqual(u.entries().map((e) => [e.tries, e.nextTryUtcMs]), [
-        [2, t + 4_000],
-        [2, t + 4_000],
+        [1, t],
+        [1, t],
     ]);
-    // A network failure is a failed try too.
-    t += 4_000;
+    assert.equal(u.stats().uploadLinkHolds, 1);
+    assert.equal(u.stats().uploadsRetried, 2);
+    // Held for 2 seconds: nothing is asked although both are due.
+    t += 1_999;
+    await u.pump();
+    assert.equal(net.linkBatches.length, 2);
+    // A network failure is a failed try.
+    t += 1;
     net.linksStatus = 200;
     net.offline = true;
     await u.pump();
     assert.deepEqual(u.entries().map((e) => [e.tries, e.nextTryUtcMs]), [
-        [3, t + 8_000],
-        [3, t + 8_000],
+        [2, t + 4_000],
+        [2, t + 4_000],
     ]);
     // Then both go.
-    t += 8_000;
+    t += 4_000;
     net.offline = false;
     net.answer = (x) => ({ address: x.address, result: "link", url: `https://storage.test/${x.key}`, headers: {} });
     net.putStatus = () => 200;
@@ -340,6 +351,77 @@ await check("stored, refused, and failed answers, and the waits between tries", 
     s = u.stats();
     assert.equal(s.uploadsSent, 3);
     assert.equal(s.uploadsQueued, 0);
+});
+
+await check("429 for 20 s holds the whole lane, then everything is sent", async () => {
+    const net = fakeNet();
+    const u = await make(fakeIndexedDB(), net, w.QUEUE_BYTES);
+    await u.handle(config(1));
+    net.linksStatus = 429;
+    const start = t;
+    // A new section every 100 ms for 20 s, each due at once, and the
+    // worker's once-a-second pump.
+    for (let i = 1; i <= 200; i++) {
+        t += 100;
+        await u.handle(section(i, 4));
+        if (i % 10 === 0) await u.pump();
+    }
+    assert.equal(t - start, 20_000);
+    const during = net.linkBatches.length;
+    console.log(`  links requests during 20 s of 429: ${during}`);
+    assert.ok(during <= 6, `at most a handful of links requests: ${during}`);
+    let s = u.stats();
+    assert.equal(s.uploadLinkHolds, during);
+    assert.equal(s.uploadsRetried, 0, "a 429 counts no try");
+    assert.equal(s.uploadsSent, 0);
+    // Links again: the hold runs out and the lane sends everything.
+    net.linksStatus = 200;
+    for (let i = 0; i < 60 && u.stats().uploadsQueued > 0; i++) {
+        t += 1_000;
+        await u.pump();
+    }
+    s = u.stats();
+    assert.equal(s.uploadsSent, 200);
+    assert.equal(s.uploadsQueued, 0);
+    assert.equal(s.uploadsRetried, 0);
+});
+
+await check("Retry-After sets the hold, and an answer that is not 429 clears it", async () => {
+    const net = fakeNet();
+    const u = await make(fakeIndexedDB(), net, w.QUEUE_BYTES);
+    await u.handle(config(0));
+    await u.handle(section(1, 4));
+    net.linksStatus = 429;
+    net.retryAfter = "7";
+    await u.handle({ op: "budget", budget: 1 });
+    assert.equal(net.linkBatches.length, 1);
+    t += 6_999;
+    await u.pump();
+    assert.equal(net.linkBatches.length, 1, "held for the Retry-After");
+    t += 1;
+    net.retryAfter = null;
+    await u.pump();
+    assert.equal(net.linkBatches.length, 2);
+    // The second 429 in a row without Retry-After: 4 seconds.
+    t += 3_999;
+    await u.pump();
+    assert.equal(net.linkBatches.length, 2);
+    t += 1;
+    net.linksStatus = 200;
+    await u.pump();
+    assert.equal(u.stats().uploadsSent, 1);
+    // Cleared: the next 429 holds 2 seconds again.
+    net.linksStatus = 429;
+    await u.handle(section(2, 4));
+    t += 1_999;
+    await u.pump();
+    assert.equal(net.linkBatches.length, 4);
+    t += 1;
+    net.linksStatus = 200;
+    await u.pump();
+    assert.equal(u.stats().uploadsSent, 2);
+    assert.equal(w.retryAfterMs(" 3 "), 3_000);
+    assert.equal(w.retryAfterMs("soon"), null);
 });
 
 await check("budget 0 between the links and the upload sends nothing", async () => {

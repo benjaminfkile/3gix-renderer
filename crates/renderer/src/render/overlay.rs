@@ -88,6 +88,8 @@ pub struct MatterStats {
     pub uploads_retried: u64,
     /// Requests to the links route.
     pub link_requests: u64,
+    /// Holds of the whole upload lane: links requests answered `429`.
+    pub upload_link_holds: u64,
     /// Check tasks the hub handed this client (`client-compute.md`
     /// section 2.6).
     pub check_tasks_received: u64,
@@ -147,6 +149,7 @@ impl MatterStats {
             uploads_dropped_build: s.worker.uploads_dropped_build,
             uploads_retried: s.worker.uploads_retried,
             link_requests: s.worker.link_requests,
+            upload_link_holds: s.worker.upload_link_holds,
             check_tasks_received: s.worker.check_tasks_received,
             checks_queued: s.worker.checks_queued,
             checks_reported: s.worker.checks_reported,
@@ -419,6 +422,7 @@ mod tests {
                 uploads_dropped_build: 0,
                 uploads_retried: 0,
                 link_requests: 1,
+                upload_link_holds: 0,
                 check_tasks_received: 2,
                 checks_queued: 2,
                 checks_reported: 2,

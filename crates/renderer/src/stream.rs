@@ -116,7 +116,9 @@
 //! ([`gx_worker::MAX_UPLOADS_IN_FLIGHT`]), never on a pool thread and never
 //! waiting for computes. Storage's `200` and the hub's `stored` and
 //! `refused` (`400`, `403`, `409`) end an entry; anything else tries it
-//! again after 2, 4, 8 seconds and so on up to 5 minutes. Entries of a
+//! again after 2, 4, 8 seconds and so on up to 5 minutes. A `429` from the
+//! links route holds the whole lane instead ([`gx_worker::LinkHold`]): no
+//! links request until the hold ends, the batch back untried. Entries of a
 //! build that is no longer active are dropped, and nothing is sent at a
 //! compute budget of 0. Compute jobs start highest priority first, and on every new
 //! wanted set the waiting ones are reprioritized and those whose key left
@@ -2304,7 +2306,7 @@ mod native {
     };
     use crate::check_tasks::{CheckTasks, MAX_NEAR_KEYS};
     use crate::directions::{Action, Arrived, Coordinator, Origin, StreamResult};
-    use crate::hub::HubClient;
+    use crate::hub::{HubClient, LinksAnswer};
     use crate::protocol::CheckTask;
     use crate::protocol::DirectionsResponse;
     use anyhow::{anyhow, Result};
@@ -2317,8 +2319,8 @@ mod native {
     use gx_worker::job::check_blob;
     use gx_worker::{
         BlobKind, Blobs, CheckJob, CheckLane, CheckOutcome, CheckRunner, ComputeJob, Computed,
-        DiskCache, Lane, LaneSource, UploadOutcome, UploadQueue, Uploader, WorkerError, WorkerPool,
-        WorkerStats, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, NATIVE_QUEUE_BYTES,
+        DiskCache, Lane, LaneSource, LinkHold, UploadOutcome, UploadQueue, Uploader, WorkerError,
+        WorkerPool, WorkerStats, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, NATIVE_QUEUE_BYTES,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicBool;
@@ -2522,6 +2524,9 @@ mod native {
         wake: tokio::sync::Notify,
         /// Upload slots, [`MAX_UPLOADS_IN_FLIGHT`].
         slots: Arc<tokio::sync::Semaphore>,
+        /// The lane's hold after `429` from the links route: no links are
+        /// asked for until it ends.
+        hold: Mutex<LinkHold>,
     }
 
     impl UploadSender {
@@ -2537,9 +2542,19 @@ mod native {
                     self.wake.notified().await;
                     continue;
                 }
+                let now = wall_utc_ms();
+                let held = self.hold.lock().expect("hold").held_until(now);
+                if let Some(until) = held {
+                    // The key is over its link limit: nothing asks until
+                    // the hold ends, whatever arrives meanwhile.
+                    tokio::select! {
+                        _ = self.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis((until - now) as u64)) => {}
+                    }
+                    continue;
+                }
                 let build = self.active_build.lock().expect("build").clone();
                 self.queue.drop_other_builds(&build);
-                let now = wall_utc_ms();
                 let batch = self.queue.take_due(now, LINK_BATCH);
                 if batch.is_empty() {
                     let wait =
@@ -2559,12 +2574,15 @@ mod native {
         async fn send_batch(self: &Arc<Self>, build: &str, batch: Vec<gx_worker::EntryMeta>) {
             self.stats.link_requested();
             let results = match self.client.upload_links(build, &batch).await {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    tracing::debug!("upload links: over the limit (429); waiting");
-                    return self.retry_all(&batch);
+                Ok(LinksAnswer::Links(r)) => {
+                    self.hold.lock().expect("hold").clear();
+                    r
+                }
+                Ok(LinksAnswer::OverLimit { retry_after_ms }) => {
+                    return self.hold_lane(&batch, retry_after_ms);
                 }
                 Err(e) => {
+                    self.hold.lock().expect("hold").clear();
                     tracing::debug!("upload links failed, tried again later: {e:#}");
                     return self.retry_all(&batch);
                 }
@@ -2640,6 +2658,22 @@ mod native {
                         .queue
                         .finish(meta.seq, UploadOutcome::Retry, wall_utc_ms()),
                 }
+            }
+        }
+
+        /// The links route answered `429`: the limit is the API key's, so
+        /// the whole lane holds ([`LinkHold`]) and `batch` goes back
+        /// without counting a try (section 2.5).
+        fn hold_lane(&self, batch: &[gx_worker::EntryMeta], retry_after_ms: Option<i64>) {
+            let now = wall_utc_ms();
+            let until = (self.hold.lock().expect("hold")).limited(now, retry_after_ms);
+            self.stats.upload_link_held();
+            tracing::debug!(
+                hold_ms = until - now,
+                "upload links: over the limit (429); the upload lane holds"
+            );
+            for m in batch {
+                self.queue.release(m.seq);
             }
         }
 
@@ -2831,6 +2865,7 @@ mod native {
                 ),
                 wake: tokio::sync::Notify::new(),
                 slots: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS_IN_FLIGHT)),
+                hold: Mutex::new(LinkHold::default()),
             });
             handle.spawn(Arc::clone(&uploads).run());
             let pool = WorkerPool::with_stats(

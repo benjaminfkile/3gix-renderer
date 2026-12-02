@@ -78,9 +78,14 @@ from one codebase). The browser-only code is the `web` module
   `PUT url` with exactly the link's headers, at most four in flight. A
   `stored` answer leaves the queue (a different hash is reported through
   the check route), `refused` with `400`, `403`, or `409` drops the entry,
-  and anything else (`429`, a failed or timed out `PUT`, a network
-  failure) is tried again after 2, 4, 8 seconds and so on up to 5
-  minutes: the native queue's rules (`gx-worker::upload`). Once a second
+  and anything else (a failed or timed out `PUT`, a network failure) is
+  tried again after 2, 4, 8 seconds and so on up to 5 minutes. A `429`
+  from the links route holds the whole lane instead: the batch goes back
+  without counting a try and no links are asked for until the hold ends
+  (2 seconds, doubling with each `429` in a row up to 5 minutes, or the
+  hub's `Retry-After`; the first answer that is not `429` clears it;
+  counted as `uploadLinkHolds`). These are the native queue's rules
+  (`gx-worker::upload`). Once a second
   it posts its counters to the page, which reports them in the overlay
   and the `stats` event (`uploading`). Where IndexedDB cannot be opened
   the queue stays in the Web Worker's memory.

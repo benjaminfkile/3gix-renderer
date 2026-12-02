@@ -18,6 +18,11 @@
 //! leave the queue; anything else is tried again after
 //! [`backoff_ms`]. Entries of a build that is no longer active are
 //! dropped before sending ([`UploadQueue::drop_other_builds`]).
+//!
+//! A `429` from the links route is the API key's limit, not any one
+//! section's: the sender puts the batch back untried
+//! ([`UploadQueue::release`]) and holds the whole lane with a
+//! [`LinkHold`], asking for no links until the hold ends.
 
 use crate::job::{parse_hash, ComputeJob};
 use crate::stats::WorkerStats;
@@ -48,11 +53,65 @@ pub const FIRST_RETRY_MS: i64 = 2_000;
 /// The longest wait between tries, milliseconds (5 minutes).
 pub const MAX_RETRY_MS: i64 = 300_000;
 
+/// The shortest hold a `Retry-After` header sets, milliseconds
+/// ([`LinkHold`]).
+pub const MIN_RETRY_AFTER_MS: i64 = 1_000;
+
 /// The wait before the next try after `tries` failed ones: 2, 4, 8 seconds
 /// and so on, at most [`MAX_RETRY_MS`].
 pub fn backoff_ms(tries: u32) -> i64 {
     let shift = tries.saturating_sub(1).min(20);
     (FIRST_RETRY_MS << shift).min(MAX_RETRY_MS)
+}
+
+/// The upload lane's hold after `429` answers from the links route
+/// (`client-compute.md` sections 2.5 and 2.8): the limit is the API
+/// key's, so no links are asked for, for any entry, until the hold ends.
+/// The hold is 2 seconds after the first `429` and doubles with each one
+/// in a row up to [`MAX_RETRY_MS`]; the hub's `Retry-After`, when it sends
+/// one, sets it instead (at least [`MIN_RETRY_AFTER_MS`], so a hub that
+/// says 0 cannot make the lane ask without pause). The first answer that is not `429` clears it.
+/// The browser's upload Web Worker (`web/upload-worker.js`) keeps the
+/// same rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkHold {
+    /// `429` answers in a row.
+    in_a_row: u32,
+    /// The end of the hold, UTC milliseconds, or `None` when not held.
+    until_utc_ms: Option<i64>,
+}
+
+impl LinkHold {
+    /// Records a `429` at `now_utc_ms`, with the hub's `Retry-After` in
+    /// milliseconds when it sent one, and returns the hold's end, UTC
+    /// milliseconds.
+    pub fn limited(&mut self, now_utc_ms: i64, retry_after_ms: Option<i64>) -> i64 {
+        self.in_a_row = self.in_a_row.saturating_add(1);
+        let wait = retry_after_ms.map_or_else(
+            || backoff_ms(self.in_a_row),
+            |ms| ms.max(MIN_RETRY_AFTER_MS),
+        );
+        let until = now_utc_ms.saturating_add(wait);
+        self.until_utc_ms = Some(until);
+        until
+    }
+
+    /// Clears the hold: the links route answered something other than
+    /// `429`.
+    pub fn clear(&mut self) {
+        *self = LinkHold::default();
+    }
+
+    /// The hold's end, UTC milliseconds, when it is later than
+    /// `now_utc_ms`; `None` when links may be asked for.
+    pub fn held_until(&self, now_utc_ms: i64) -> Option<i64> {
+        self.until_utc_ms.filter(|&t| t > now_utc_ms)
+    }
+
+    /// `429` answers in a row so far.
+    pub fn in_a_row(&self) -> u32 {
+        self.in_a_row
+    }
 }
 
 /// One waiting section's metadata: what the links route needs and the
@@ -546,6 +605,25 @@ mod tests {
         let waits: Vec<i64> = (1..=10).map(backoff_ms).collect();
         assert_eq!(&waits[..4], &[2_000, 4_000, 8_000, 16_000]);
         assert_eq!(waits[9], MAX_RETRY_MS);
+    }
+
+    #[test]
+    fn a_link_hold_doubles_takes_retry_after_and_clears() {
+        let mut h = LinkHold::default();
+        assert_eq!(h.held_until(0), None);
+        assert_eq!(h.limited(1_000, None), 3_000);
+        assert_eq!(h.held_until(2_999), Some(3_000));
+        assert_eq!(h.held_until(3_000), None);
+        assert_eq!(h.limited(3_000, None), 7_000);
+        assert_eq!(h.limited(7_000, Some(30_000)), 37_000);
+        assert_eq!(h.limited(0, Some(0)), MIN_RETRY_AFTER_MS);
+        for _ in 0..20 {
+            h.limited(0, None);
+        }
+        assert_eq!(h.held_until(0), Some(MAX_RETRY_MS));
+        h.clear();
+        assert_eq!((h.held_until(0), h.in_a_row()), (None, 0));
+        assert_eq!(h.limited(0, None), FIRST_RETRY_MS);
     }
 
     #[test]

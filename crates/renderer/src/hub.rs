@@ -66,6 +66,27 @@ use std::time::{Duration, Instant};
 /// background, seconds (`client-compute.md` sections 2.3 and 2.7).
 pub const BACKGROUND_SECONDS: f64 = 300.0;
 
+/// The hub's answer to a links request ([`HubClient::upload_links`]).
+#[derive(Clone, Debug)]
+pub enum LinksAnswer {
+    /// One result per section asked for, in order.
+    Links(Vec<crate::protocol::LinkResult>),
+    /// `429` for the whole request: the API key is over its link limit,
+    /// with the hub's `Retry-After` in milliseconds when it sent one.
+    OverLimit {
+        /// The `Retry-After` header, milliseconds.
+        retry_after_ms: Option<i64>,
+    },
+}
+
+/// A `Retry-After` header's delay in seconds as milliseconds; `None` for
+/// any other form (an HTTP date is not read: the client's own doubling
+/// applies).
+pub fn retry_after_ms(value: &str) -> Option<i64> {
+    let seconds: i64 = value.trim().parse().ok()?;
+    (seconds >= 0).then(|| seconds.saturating_mul(1_000))
+}
+
 /// How long one upload to storage may take before it counts as failed
 /// and is tried again (`client-compute.md` section 2.5).
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -806,14 +827,14 @@ impl HubClient {
     }
 
     /// Asks for upload links for at most [`gx_worker::LINK_BATCH`] queued
-    /// sections of `build_id` (`client-compute.md` section 2.5). `None`
-    /// when the hub answered `429` for the whole request; any other
-    /// failure is an error.
+    /// sections of `build_id` (`client-compute.md` section 2.5).
+    /// [`LinksAnswer::OverLimit`] when the hub answered `429` for the
+    /// whole request; any other failure is an error.
     pub async fn upload_links(
         &self,
         build_id: &str,
         sections: &[gx_worker::EntryMeta],
-    ) -> Result<Option<Vec<crate::protocol::LinkResult>>> {
+    ) -> Result<LinksAnswer> {
         let body = crate::protocol::LinksRequest {
             sections: sections
                 .iter()
@@ -832,7 +853,10 @@ impl HubClient {
             .map_err(|e| anyhow!("upload links: {}", e.without_url()))?;
         let status = resp.status().as_u16();
         if status == 429 {
-            return Ok(None);
+            let retry_after_ms = (resp.headers().get("Retry-After"))
+                .and_then(|v| v.to_str().ok())
+                .and_then(retry_after_ms);
+            return Ok(LinksAnswer::OverLimit { retry_after_ms });
         }
         let bytes = resp
             .bytes()
@@ -851,7 +875,7 @@ impl HubClient {
                 sections.len()
             );
         }
-        Ok(Some(answer.results))
+        Ok(LinksAnswer::Links(answer.results))
     }
 
     /// Sends `bytes` with a link: `PUT url` with exactly `headers`
