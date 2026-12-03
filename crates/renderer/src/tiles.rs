@@ -1013,6 +1013,11 @@ pub struct TileDrawInfo {
     /// rhythms; empty for a tile without rhythms (`crate::rhythm`,
     /// [`crate::rhythm::Rhythms::evaluate`] fills it each tick).
     pub rhythms: Vec<Option<Arc<crate::rhythm::RhythmGrids>>>,
+    /// The agitation pattern's uniforms for the tile's frame at the time
+    /// the view shows (`crate::agitation::Bands`), `None` when no sheet
+    /// mesh of the tile is agitated (`rendering.md` section 7 item 13;
+    /// filled each tick with the rhythms).
+    pub agitation: Option<Arc<crate::agitation::Bands>>,
 }
 
 impl TileDrawInfo {
@@ -1932,6 +1937,7 @@ impl Surfaces {
             morph,
             indices,
             rhythms: Vec::new(),
+            agitation: None,
         });
     }
 
@@ -4055,6 +4061,20 @@ pub(crate) mod tests {
                 targets[v] = q;
             }
         }
+        // The agitation pattern moves it as `vs_sheet` does, from the
+        // stored top.
+        if let (Some(n), Some(b)) = (mesh.checked_sub(1), &t.agitation) {
+            let m = &g.sheets[n];
+            let shape = &g.tile_shape.shape;
+            let (a, c) = (shape.radius_xy, shape.radius_z);
+            for v in 0..positions.len() {
+                let [p, q] = crate::agitation::moved(m, v, b.time, b.gravity, a, c);
+                for k in 0..3 {
+                    positions[v][k] += p[k] - m.positions[v][k];
+                    targets[v][k] += q[k] - m.targets[v][k];
+                }
+            }
+        }
         let [m0, m1] = t.morph.map(f64::from);
         positions
             .iter()
@@ -4182,6 +4202,43 @@ pub(crate) mod tests {
             2,
             &moving,
             &times,
+            None,
+        );
+    }
+
+    /// [`drawn_tiles_meet_without_gaps`] for an agitated fluid sheet
+    /// (`rendering.md` 7.13) whose top the pattern moves, at several
+    /// times: the agitation is one made-up function of position, as a
+    /// compiler's overlays of every level would give it, long enough for
+    /// several levels to displace bands and short enough for others not
+    /// to: every level change still closes.
+    #[test]
+    fn an_agitated_sheet_meets_without_gaps() {
+        let level = |k: SurfaceKey| {
+            vec![(
+                1,
+                synthetic_sheet(k, &|d| (40.0 + 30.0 * (9.0 * d[0]).sin()) as f32, &|_| true),
+            )]
+        };
+        let agitate = |p: [f64; 3]| {
+            let d = crate::rhythm::up(p, RADIUS_XY, RADIUS_Z);
+            let along = [0.3 - d[0] * 0.0, 0.5, 0.8];
+            overlay::Agitation {
+                height: (6.0 + 3.0 * (7.0 * d[1]).sin()) as f32,
+                length: (300.0 + 200.0 * (5.0 * d[2]).cos()) as f32,
+                direction: along.map(|x| x as f32),
+            }
+        };
+        let times = [0.0, 41.5, 3.0e7 + 0.25];
+        meet_without_gaps_at(
+            focal_px(720.0, FIELD_OF_VIEW_Y),
+            4,
+            20,
+            9,
+            2,
+            &level,
+            &times,
+            Some(&agitate),
         );
     }
 
@@ -4288,11 +4345,15 @@ pub(crate) mod tests {
         steps: i64,
         sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
     ) {
-        meet_without_gaps_at(focal, face, i0, j0, steps, sheets, &[0.0]);
+        meet_without_gaps_at(focal, face, i0, j0, steps, sheets, &[0.0], None);
     }
 
     /// [`meet_without_gaps`] with the sheets' rhythms at each span time
-    /// of `times`, seconds.
+    /// of `times`, seconds, and, given `agitate`, the sheets agitated by
+    /// it at each vertex position (its direction taken along the top as
+    /// `crate::sheet_mesh` takes it) and moved by the pattern at those
+    /// times under a made-up gravity.
+    #[allow(clippy::too_many_arguments)]
     fn meet_without_gaps_at(
         focal: f64,
         face: u8,
@@ -4301,6 +4362,7 @@ pub(crate) mod tests {
         steps: i64,
         sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
         times: &[f64],
+        agitate: Option<&dyn Fn([f64; 3]) -> overlay::Agitation>,
     ) {
         let (a, c) = (RADIUS_XY, RADIUS_Z);
         let n = TILE_VERTICES;
@@ -4308,6 +4370,7 @@ pub(crate) mod tests {
             .flat_map(|i| [i, i + n * (n - 1), n * i, n * i + n - 1])
             .collect();
         let mut checked = 0usize;
+        let (mut displaced, mut undisplaced) = (0usize, 0usize);
         let mut levels = std::collections::BTreeSet::new();
         // Each tile is built once for every camera.
         let mut built = HashMap::new();
@@ -4364,6 +4427,46 @@ pub(crate) mod tests {
             for (&time, mesh) in times.iter().flat_map(|t| (0..meshes).map(move |m| (t, m))) {
                 let mut drawn = drawn.clone();
                 crate::rhythm::Rhythms::new().evaluate(&mut drawn, &|_, _| time, &|_| 0.0);
+                if let Some(agitate) = agitate {
+                    for t in drawn.iter_mut() {
+                        let mut geo = (*t.geometry).clone();
+                        for m in geo.sheets.iter_mut() {
+                            let mut sm = (**m).clone();
+                            sm.agitation = (sm.positions.iter())
+                                .map(|&p| {
+                                    let mut g = agitate(p);
+                                    let u = crate::rhythm::up(p, a, c);
+                                    let d = g.direction.map(f64::from);
+                                    let dn = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+                                    let along: [f64; 3] =
+                                        core::array::from_fn(|k| d[k] - dn * u[k]);
+                                    let l = (along[0] * along[0]
+                                        + along[1] * along[1]
+                                        + along[2] * along[2])
+                                        .sqrt();
+                                    g.direction = along.map(|x| (x / l) as f32);
+                                    g
+                                })
+                                .collect();
+                            sm.agitation_peak = sm
+                                .agitation
+                                .iter()
+                                .fold([0.0f32; 2], |m, g| [m[0].max(g.height), m[1].max(g.length)]);
+                            *m = Arc::new(sm);
+                        }
+                        t.geometry = Arc::new(geo);
+                        let b = crate::agitation::Bands::new(t.anchor.position, time, 6.1);
+                        t.agitation = Some(Arc::new(b));
+                    }
+                    displaced += drawn
+                        .iter()
+                        .filter(|t| t.geometry.sheets.iter().any(|m| m.displaces()))
+                        .count();
+                    undisplaced += drawn
+                        .iter()
+                        .filter(|t| t.geometry.sheets.iter().any(|m| !m.displaces()))
+                        .count();
+                }
                 let placed: Vec<Vec<[f64; 3]>> =
                     drawn.iter().map(|t| morphed_mesh(t, mesh, cam)).collect();
                 let edges: Vec<[Edge; 4]> = placed.iter().map(|v| tile_edges(v)).collect();
@@ -4392,6 +4495,13 @@ pub(crate) mod tests {
             "{checked} boundary vertices checked"
         );
         assert!(levels.len() >= 5, "levels {levels:?}");
+        if agitate.is_some() {
+            println!("{displaced} tiles displaced, {undisplaced} not");
+            assert!(
+                displaced > 0 && undisplaced > 0,
+                "{displaced} tiles displaced, {undisplaced} not"
+            );
+        }
     }
 
     #[test]

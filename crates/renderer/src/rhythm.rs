@@ -345,6 +345,7 @@ mod tests {
             morph: [f32::INFINITY; 2],
             indices: WHOLE_INDICES,
             rhythms: Vec::new(),
+            agitation: None,
         }
     }
 
@@ -458,6 +459,7 @@ mod tests {
             morph: [f32::INFINITY; 2],
             indices: WHOLE_INDICES,
             rhythms: Vec::new(),
+            agitation: None,
         }];
         let half_period = std::f64::consts::PI / rate;
         let mut r = Rhythms::new();

@@ -41,11 +41,14 @@
 //! AGITATION_ONLY tile leaves them alone). On a fluid sheet the same
 //! overlays give per vertex the agitation by
 //! `gx_core::overlay::composite_agitation` ([`SheetMesh::agitation`]), its
-//! direction reduced to its part along the top, normalized, or none; a
-//! solid sheet ignores agitation. In this version the top is never moved:
-//! everywhere the roughness used for the mirror reflection grows by the
-//! slope the pattern would have ([`mirror_roughness`],
-//! [`SLOPE_TO_ALPHA`]).
+//! direction reduced to its part along the top (about the reference
+//! ellipsoid's normal at the vertex), normalized, or none; a
+//! solid sheet ignores agitation. The top is moved by the bands of the
+//! pattern (`crate::agitation`) whose cells are at least four of the
+//! tile's quads long ([`SheetMesh::displaced_from`], in `vs_sheet`); the
+//! roughness used for the mirror reflection grows by the slope of the
+//! finer bands' share of the height ([`SheetMesh::mirror_roughness`],
+//! [`mirror_roughness`], [`SLOPE_TO_ALPHA`]).
 
 use crate::tiles::{build_grid, parent_corners, TileGeometry};
 use gx_core::key::SurfaceKey;
@@ -133,6 +136,14 @@ pub struct SheetMesh {
     /// the part along the top, normalized, or zero for none. Empty for a
     /// solid sheet and where no overlay gives any agitation height.
     pub agitation: Vec<Agitation>,
+    /// The finest band of the agitation pattern this tile's quads carry,
+    /// own and the parent's (`crate::agitation::displaced_from` of the
+    /// level's nominal quad length): bands from it up move the top, finer
+    /// ones only widen the roughness (`rendering.md` section 7 item 13).
+    pub displaced_from: [i32; 2],
+    /// The largest agitation height and length over the vertices, meters,
+    /// zero without agitation (for the redraw rule).
+    pub agitation_peak: [f32; 2],
     /// Radiating temperature of the top per vertex, kelvin.
     pub temperature: Vec<f32>,
     /// Mirror reflectance of the top at normal incidence, from the tile's
@@ -175,12 +186,36 @@ impl SheetMesh {
     }
 
     /// The roughness the mirror reflection uses at vertex `v`: the top's
-    /// roughness widened by its agitation ([`mirror_roughness`]).
+    /// roughness widened by the share of its agitation in the bands the
+    /// quads cannot carry ([`mirror_roughness`],
+    /// `crate::agitation::undisplaced_height`).
     pub fn mirror_roughness(&self, v: usize) -> f32 {
         match self.agitation.get(v) {
-            Some(g) => mirror_roughness(self.roughness[v], g),
+            Some(g) => {
+                let fine = crate::agitation::undisplaced_height(
+                    f64::from(g.height),
+                    f64::from(g.length),
+                    self.displaced_from[0],
+                );
+                let g = Agitation {
+                    height: fine as f32,
+                    ..*g
+                };
+                mirror_roughness(self.roughness[v], &g)
+            }
             None => self.roughness[v],
         }
+    }
+
+    /// Whether any band of this mesh's agitation moves its top, own or
+    /// the parent's.
+    pub fn displaces(&self) -> bool {
+        let [h, l] = self.agitation_peak;
+        if h <= 0.0 || l <= 0.0 {
+            return false;
+        }
+        let top = crate::agitation::band_weights(f64::from(l))[2].0;
+        top >= self.displaced_from[0].min(self.displaced_from[1])
     }
 }
 
@@ -190,7 +225,8 @@ pub type Targeted<'a> = [(usize, &'a OverlayTile)];
 
 /// The albedo and roughness of `t` after the overlays of `targeted` that
 /// target `layer`, in order, and, for a fluid sheet, its agitation
-/// (module docs), with `normals` the top's unit normals.
+/// (module docs), with `normals` the unit normals of the reference
+/// ellipsoid at the top's vertices.
 fn material(
     layer: usize,
     t: &SheetTile,
@@ -338,7 +374,19 @@ pub fn with_sheets(
             *b = sheet::below(*b, &[(parent_present[p], t.parent_top(k, m))]);
         }
         hides.push(hiding);
-        let (albedo, roughness, agitation) = material(layer, t, &grid.normals, targeted);
+        // The direction's part along the top, taken about the reference
+        // ellipsoid's normal at the vertex: a function of the position
+        // only, so a vertex shared by two tiles of any levels travels
+        // alike in both.
+        let ups: Vec<[f32; 3]> = (grid.positions.iter())
+            .map(|&p| crate::rhythm::up(p, a, c).map(|x| x as f32))
+            .collect();
+        let (albedo, roughness, agitation) = material(layer, t, &ups, targeted);
+        let quad = crate::agitation::quad_length(a, key.level);
+        let from = crate::agitation::displaced_from(quad);
+        let peak = agitation
+            .iter()
+            .fold([0.0f32; 2], |m, g| [m[0].max(g.height), m[1].max(g.length)]);
         meshes.push(SheetMesh {
             layer,
             positions: grid.positions,
@@ -351,6 +399,8 @@ pub fn with_sheets(
             extinction,
             roughness,
             agitation,
+            displaced_from: [from, from + 1],
+            agitation_peak: peak,
             temperature: t.temperature.clone(),
             mirror: sheet::mirror_reflectance(t.refractive_index),
             depth_above: Vec::new(),

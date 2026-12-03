@@ -46,10 +46,11 @@ const TOP: f32 = 10.0;
 const HEIGHT: f64 = 600.0;
 /// The sheet's roughness code.
 const ROUGHNESS: u8 = 80;
-/// The overlay's agitation height code: about 0.2 m.
-const HEIGHT_CODE: u8 = 165;
-/// The overlay's agitation length code: 10 m.
-const LENGTH_CODE: u8 = 100;
+/// The overlay's agitation height code: about 0.01 m.
+const HEIGHT_CODE: u8 = 101;
+/// The overlay's agitation length code: about 0.5 m, too short for the
+/// quads of the tiles drawn to carry (none of its bands is displaced).
+const LENGTH_CODE: u8 = 35;
 /// The overlay layer's index (the build orders layers by id: `frames`,
 /// `main`, `sheet`, then `stir`).
 const STIR: usize = 3;
@@ -183,6 +184,11 @@ fn picture(headless: &mut Headless, state: State, stir: bool, hidden: &[usize]) 
     assert!(
         (scene.tiles.iter()).any(|t| !t.tile.geometry.sheets.is_empty()),
         "the sheet is drawn"
+    );
+    // Where the shape cannot show: no band of the pattern moves the top.
+    assert!(
+        (scene.tiles.iter()).all(|t| t.tile.geometry.sheets.iter().all(|m| !m.displaces())),
+        "no band is displaced"
     );
     headless.render(&scene, None).unwrap();
     headless.read_radiance().unwrap()

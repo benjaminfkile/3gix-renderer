@@ -107,12 +107,15 @@ const LUMINANCE_BLOCK: u32 = 16;
 const MODEL_STRIDE: u64 = 256;
 
 /// Bytes between two sheet meshes' rhythm uniforms ([`RhythmGpu`]).
-const RHYTHM_STRIDE: u64 = 512;
+const RHYTHM_STRIDE: u64 = 1536;
 
 /// A sheet mesh's rhythms as the vertex stage reads them (`Rhythm` in
 /// `shaders/surface.wgsl`, [`crate::rhythm`]): its own and parent offset
-/// grids, the frame's anchor, and the reference ellipsoid's radii. All
-/// zero (the first entry of the buffer) for a sheet without rhythms.
+/// grids, the frame's anchor, and the reference ellipsoid's radii; and
+/// the agitation pattern's uniforms (`crate::agitation::Bands::flat`)
+/// with the finest band displaced, own and the parent's, and whether the
+/// pattern is on. All zero (the first entry of the buffer) for a sheet
+/// without rhythms or agitation.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct RhythmGpu {
@@ -120,6 +123,8 @@ struct RhythmGpu {
     parent: [f32; 28],
     anchor: [f32; 4],
     radii: [f32; 4],
+    agit: [f32; 4],
+    bands: [[f32; 4]; 3 * crate::agitation::BANDS],
 }
 
 /// Frames a mesh or volume may go undrawn before its GPU buffers are
@@ -321,10 +326,11 @@ struct SheetGpuVertex {
     /// agitation (`crate::sheet_mesh::SheetMesh::mirror_roughness`).
     roughness: f32,
     emission_index: u32,
-    /// Presence, own and the parent's, 0 to 1.
-    presence: [f32; 2],
-    /// Thickness, own and the parent's, meters.
-    thickness: [f32; 2],
+    /// Presence, own and the parent's, 0 to 1; thickness, own and the
+    /// parent's, meters.
+    presence_thickness: [f32; 4],
+    /// The agitation at the vertex, packed (`crate::agitation::pack`).
+    agitation: [f32; 4],
     /// Extinction per band, per meter.
     extinction: [f32; 3],
     /// Optical depth along the normal of the sheets above, own and the
@@ -332,6 +338,12 @@ struct SheetGpuVertex {
     depth_above: [[f32; 3]; 2],
     /// Mirror reflectance at normal incidence.
     mirror: f32,
+    /// Half the vector between the parent's two vertices whose mean is
+    /// the target, zero at an even vertex (`crate::tiles::parent_corners`):
+    /// the pattern moves the target by the mean of its moves there.
+    corner_half: [f32; 3],
+    /// The agitation at those two vertices, packed.
+    corner_agitation: [[f32; 4]; 2],
 }
 
 /// A surface tile uploaded to the GPU for one anchor: the base and each
@@ -1043,12 +1055,15 @@ impl Renderer {
                             4 => Float32x3,
                             5 => Float32,
                             6 => Uint32,
-                            7 => Float32x2,
-                            8 => Float32x2,
+                            7 => Float32x4,
+                            8 => Float32x4,
                             9 => Float32x3,
                             10 => Float32x3,
                             11 => Float32x3,
-                            12 => Float32
+                            12 => Float32,
+                            13 => Float32x3,
+                            14 => Float32x4,
+                            15 => Float32x4
                         ],
                     })],
                     compilation_options: Default::default(),
@@ -2029,17 +2044,29 @@ impl Renderer {
                 let shape = &t.geometry.tile_shape.shape;
                 let a = t.anchor.position;
                 (0..t.geometry.sheets.len())
-                    .map(|n| match t.rhythms.get(n).and_then(Option::as_ref) {
-                        Some(g) => {
-                            let mut e = RhythmGpu::zeroed();
+                    .map(|n| {
+                        let m = &t.geometry.sheets[n];
+                        let rhythms = t.rhythms.get(n).and_then(Option::as_ref);
+                        let bands = (t.agitation.as_ref())
+                            .filter(|_| !m.agitation.is_empty() && m.displaces());
+                        if rhythms.is_none() && bands.is_none() {
+                            return 0;
+                        }
+                        let mut e = RhythmGpu::zeroed();
+                        e.anchor = [a[0] as f32, a[1] as f32, a[2] as f32, 0.0];
+                        e.radii = [shape.radius_xy as f32, shape.radius_z as f32, 0.0, 0.0];
+                        if let Some(g) = rhythms {
                             e.own[..g.own.len()].copy_from_slice(&g.own);
                             e.parent[..g.parent.len()].copy_from_slice(&g.parent);
-                            e.anchor = [a[0] as f32, a[1] as f32, a[2] as f32, 0.0];
-                            e.radii = [shape.radius_xy as f32, shape.radius_z as f32, 0.0, 0.0];
-                            rhythm_entries.push(e);
-                            (rhythm_entries.len() - 1) as u32
+                            e.radii[2] = 1.0;
                         }
-                        None => 0,
+                        if let Some(b) = bands {
+                            let [own, parent] = m.displaced_from;
+                            e.agit = [own as f32, parent as f32, 1.0, 0.0];
+                            e.bands.copy_from_slice(&b.flat());
+                        }
+                        rhythm_entries.push(e);
+                        (rhythm_entries.len() - 1) as u32
                     })
                     .collect()
             })
@@ -2545,22 +2572,39 @@ fn sheet_vertices(
     emission: &mut EmissionTable,
 ) -> Vec<SheetGpuVertex> {
     let rel = |p: &[f64; 3]| -> [f32; 3] { core::array::from_fn(|n| (p[n] - anchor[n]) as f32) };
+    let packed =
+        |v: usize| -> [f32; 4] { m.agitation.get(v).map_or([0.0; 4], crate::agitation::pack) };
+    let side = gx_core::surface::TILE_VERTICES;
     (0..m.positions.len())
-        .map(|i| SheetGpuVertex {
-            position: rel(&m.positions[i]),
-            target: rel(&m.targets[i]),
-            normal: m.normals[i],
-            target_normal: m.target_normals[i],
-            albedo: m.albedo[i],
-            // The mirror reflection's roughness, widened by agitation
-            // (`rendering.md` section 7 item 13).
-            roughness: m.mirror_roughness(i),
-            emission_index: emission.index_for(f64::from(m.temperature[i])),
-            presence: m.presence[i],
-            thickness: m.thickness[i],
-            extinction: m.extinction[i],
-            depth_above: m.depth_above[i],
-            mirror: m.mirror,
+        .map(|i| {
+            let (vi, vj) = ((i % side) as i64, (i / side) as i64);
+            let c = crate::tiles::parent_corners(vi, vj)
+                .map(|(k, n)| (2 * k) as usize + side * (2 * n) as usize);
+            let (c0, c1) = (m.targets[c[0]], m.targets[c[1]]);
+            SheetGpuVertex {
+                position: rel(&m.positions[i]),
+                target: rel(&m.targets[i]),
+                normal: m.normals[i],
+                target_normal: m.target_normals[i],
+                albedo: m.albedo[i],
+                // The mirror reflection's roughness, widened by the
+                // agitation the quads cannot carry (`rendering.md`
+                // section 7 item 13).
+                roughness: m.mirror_roughness(i),
+                emission_index: emission.index_for(f64::from(m.temperature[i])),
+                presence_thickness: [
+                    m.presence[i][0],
+                    m.presence[i][1],
+                    m.thickness[i][0],
+                    m.thickness[i][1],
+                ],
+                agitation: packed(i),
+                extinction: m.extinction[i],
+                depth_above: m.depth_above[i],
+                mirror: m.mirror,
+                corner_half: core::array::from_fn(|n| (0.5 * (c1[n] - c0[n])) as f32),
+                corner_agitation: [packed(c[0]), packed(c[1])],
+            }
         })
         .collect()
 }
@@ -2660,6 +2704,7 @@ mod tile_vertex_tests {
             morph: [1.0e5, 2.0e5],
             indices: crate::tiles::WHOLE_INDICES,
             rhythms: Vec::new(),
+            agitation: None,
         };
         let bytes = |t: &TileDrawInfo| -> Vec<u8> {
             bytemuck::cast_slice(&tile_vertices(t, &mut EmissionTable::new())).to_vec()

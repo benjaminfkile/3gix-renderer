@@ -1477,6 +1477,38 @@ impl World {
                 &|n| lags[n],
             );
         }
+        // The agitation pattern's uniforms per frame and anchor at the time
+        // the frame is seen (`rendering.md` section 7 item 13); nothing for
+        // a view without agitated sheets.
+        let agitated = |t: &crate::tiles::TileDrawInfo| {
+            (t.geometry.sheets.iter()).any(|m| !m.agitation.is_empty() && m.displaces())
+        };
+        if tiles.iter().any(agitated) {
+            let mut bands: BTreeMap<(u64, [u64; 3]), Arc<crate::agitation::Bands>> =
+                BTreeMap::new();
+            for t in tiles.iter_mut() {
+                if !agitated(t) {
+                    continue;
+                }
+                let frame = t.geometry.key.frame_id;
+                let anchor = t.anchor.position;
+                let Some(f) = system.tree().get(frame) else {
+                    continue;
+                };
+                let a = t.geometry.tile_shape.shape.radius_xy;
+                let b = bands
+                    .entry((frame, anchor.map(f64::to_bits)))
+                    .or_insert_with(|| {
+                        let g = crate::agitation::frame_gravity(f.mass.value(), a);
+                        Arc::new(crate::agitation::Bands::new(
+                            anchor,
+                            seen.shown_time(frame),
+                            g,
+                        ))
+                    });
+                t.agitation = Some(Arc::clone(b));
+            }
+        }
         for t in &tiles {
             lit(t.geometry.key.frame_id);
         }

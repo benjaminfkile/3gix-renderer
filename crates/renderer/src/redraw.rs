@@ -18,6 +18,11 @@
 //! - a sheet's rhythms moved any vertex of a drawn tile by [`MOVE_PX`] or
 //!   more, bounded by the largest change of the tile's offsets seen from
 //!   its nearest distance ([`rhythm_moved`]);
+//! - the agitation pattern's displaced bands moved any vertex of a drawn
+//!   tile by [`MOVE_PX`] or more, bounded by
+//!   [`crate::agitation::largest_move`] over the time between the two
+//!   scenes, seen from its nearest distance ([`agitation_moved`]); a view
+//!   where no band is displaced carries no pattern and rests;
 //! - a light seen from a drawn item turned by [`LIGHT_TURN`] radians or
 //!   more, or any intensity, radiance, or weight changed by
 //!   [`RELATIVE_CHANGE`] or more of itself;
@@ -249,6 +254,38 @@ pub fn rhythm_moved(
     change / nearest.max(f64::MIN_POSITIVE) * focal >= MOVE_PX
 }
 
+/// Whether the agitation pattern moved any vertex of tile `b` by
+/// [`MOVE_PX`] or more since `a` was drawn (`rendering.md` section 7 item
+/// 13 and section 4): the bound of [`crate::agitation::largest_move`] for
+/// each displacing sheet mesh over the time between the two, seen from
+/// `nearest`, the tile's nearest distance (meters), by a view of focal
+/// length `focal` pixels. A tile gaining or losing the pattern changed.
+pub fn agitation_moved(
+    a: &crate::tiles::TileDrawInfo,
+    b: &crate::tiles::TileDrawInfo,
+    nearest: f64,
+    focal: f64,
+) -> bool {
+    let (ga, gb) = match (&a.agitation, &b.agitation) {
+        (None, None) => return false,
+        (Some(ga), Some(gb)) => (ga, gb),
+        _ => return true,
+    };
+    if Arc::ptr_eq(ga, gb) {
+        return false;
+    }
+    let dt = gb.time - ga.time;
+    let change = (b.geometry.sheets.iter())
+        .filter(|m| !m.agitation.is_empty() && m.displaces())
+        .map(|m| {
+            let [h, l] = m.agitation_peak.map(f64::from);
+            let j = m.displaced_from[0].min(m.displaced_from[1]);
+            crate::agitation::largest_move(h, l, j, gb.gravity, dt)
+        })
+        .fold(0.0f64, f64::max);
+    change > 0.0 && change / nearest.max(f64::MIN_POSITIVE) * focal >= MOVE_PX
+}
+
 /// Whether a light seen from an item at `t` (camera axes) turned by
 /// [`LIGHT_TURN`] or more: `la`, `lb` are the light positions, camera
 /// relative, root axes, before and after.
@@ -361,6 +398,9 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
         let nearest = (len(pb.t) - pb.rho).max(near);
         if rhythm_moved(&a.tile, &b.tile, nearest, focal) {
             return Some("rhythm");
+        }
+        if agitation_moved(&a.tile, &b.tile, nearest, focal) {
+            return Some("agitation");
         }
     }
     for (a, b) in prev.volumes.iter().zip(&next.volumes) {

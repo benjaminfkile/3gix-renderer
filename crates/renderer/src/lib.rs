@@ -87,6 +87,7 @@ macro_rules! timed {
 // The API drives the built-in controls' state, so it is built where they
 // are: native, and the browser build (`web` feature).
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]
+pub mod agitation;
 pub mod api;
 pub mod budget;
 pub mod camera;

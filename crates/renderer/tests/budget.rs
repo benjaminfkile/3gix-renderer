@@ -873,6 +873,8 @@ fn rhythm_tile(
         extinction: Vec::new(),
         roughness: Vec::new(),
         agitation: Vec::new(),
+        displaced_from: [0; 2],
+        agitation_peak: [0.0; 2],
         temperature: Vec::new(),
         mirror: 0.0,
         depth_above: Vec::new(),
@@ -896,6 +898,7 @@ fn rhythm_tile(
         morph: [f32::INFINITY; 2],
         indices: renderer::tiles::WHOLE_INDICES,
         rhythms: Vec::new(),
+        agitation: None,
     }
 }
 

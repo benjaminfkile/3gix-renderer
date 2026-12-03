@@ -111,8 +111,15 @@ struct Rhythm {
     parent: array<vec4<f32>, 7>,
     // xyz: the frame's anchor, frame coordinates, meters; w unused.
     anchor: vec4<f32>,
-    // x, y: the reference ellipsoid's radii a and c, meters; zw unused.
+    // x, y: the reference ellipsoid's radii a and c, meters; z: 1 when
+    // the sheet has rhythms; w unused.
     radii: vec4<f32>,
+    // The agitation pattern (src/agitation.rs): x, y the finest band
+    // displaced, own and the parent's; z 1 when the pattern is on.
+    agit: vec4<f32>,
+    // Per band from AGIT_J_LOW: phase a (whole cell, travel in cells),
+    // phase b (the same), the anchor's fraction and phase a's weight.
+    bands: array<vec4<f32>, 60>,
 };
 
 @group(2) @binding(0) var<uniform> rhythm: Rhythm;
@@ -149,6 +156,116 @@ fn rhythm_up(p: vec3<f32>) -> vec3<f32> {
     let a = rhythm.radii.x;
     let c = rhythm.radii.y;
     return normalize(vec3<f32>(q.x / a / a, q.y / a / a, q.z / c / c));
+}
+
+// The agitation pattern (src/agitation.rs, the reference, and
+// docs/architecture.md, "The agitation pattern"): the same function in
+// f32 through the anchor's split.
+const AGIT_J_LOW: i32 = -5;
+const AGIT_BANDS: i32 = 20;
+const AGIT_NOISE_RMS: f32 = 0.2699;
+// Frame axes to lattice axes (TURN in src/agitation.rs), by columns.
+const AGIT_TURN: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(0.483366733, 0.688176353, -0.541082164),
+    vec3<f32>(-0.188376754, 0.685370741, 0.703406814),
+    vec3<f32>(0.854909820, -0.238076152, 0.460921844),
+);
+
+fn agit_hash(x: u32) -> u32 {
+    var h = x;
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+fn agit_cell_hash(c: vec3<i32>, j: i32) -> u32 {
+    var h = agit_hash(u32(j + 64));
+    h = agit_hash(h ^ u32(c.x & 4095));
+    h = agit_hash(h ^ u32(c.y & 4095));
+    return agit_hash(h ^ u32(c.z & 4095));
+}
+
+// The gradient of hash h (one of twelve cube edge midpoints) dotted
+// with d.
+fn agit_grad(h: u32, d: vec3<f32>) -> f32 {
+    let k = h % 12u;
+    let s1 = select(1.0, -1.0, (k & 1u) != 0u);
+    let s2 = select(1.0, -1.0, (k & 2u) != 0u);
+    let g = k / 4u;
+    let a = select(d.y, d.x, g < 2u);
+    let b = select(d.z, d.y, g == 0u);
+    return s1 * a + s2 * b;
+}
+
+fn agit_noise(c: vec3<i32>, f: vec3<f32>, j: i32) -> f32 {
+    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    var sum = 0.0;
+    for (var k = 0u; k < 8u; k++) {
+        let o = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+        let d = f - vec3<f32>(o);
+        let wt = select(vec3<f32>(1.0) - w, w, o == vec3<i32>(1));
+        sum += wt.x * wt.y * wt.z * agit_grad(agit_cell_hash(c + o, j), d);
+    }
+    return sum;
+}
+
+// The pattern's height at rel (relative to the anchor, frame axes) for
+// the packed agitation g (src/agitation.rs, pack), bands j >= j_min.
+fn pattern(rel: vec3<f32>, g: vec4<f32>, j_min: i32) -> f32 {
+    if g.x <= 0.0 || g.y == 0.0 {
+        return 0.0;
+    }
+    var u = vec3<f32>(0.0);
+    if g.z <= 1.5 {
+        let z = sqrt(max(1.0 - g.z * g.z - g.w * g.w, 0.0));
+        u = vec3<f32>(g.z, g.w, select(z, -z, g.y < 0.0));
+    }
+    let r = AGIT_TURN * rel;
+    u = AGIT_TURN * u;
+    let l = log2(abs(g.y));
+    let j0f = floor(l);
+    let f = l - j0f;
+    let j0 = i32(j0f);
+    let c = vec3<f32>(0.5 * (1.0 - f), (1.0 - f) + 0.5 * f, f);
+    let scale = g.x / (length(c) * AGIT_NOISE_RMS);
+    var sum = 0.0;
+    for (var n = 0; n < 3; n++) {
+        let j = j0 - 1 + n;
+        let b = j - AGIT_J_LOW;
+        if j < j_min || b < 0 || b >= AGIT_BANDS {
+            continue;
+        }
+        let pa = rhythm.bands[3 * b];
+        let pb = rhythm.bands[3 * b + 1];
+        let fr = rhythm.bands[3 * b + 2];
+        let inv = exp2(-f32(j));
+        let xa = fr.xyz + r * inv - u * pa.w;
+        let fa = floor(xa);
+        let va = agit_noise(vec3<i32>(pa.xyz) + vec3<i32>(fa), xa - fa, j);
+        let xb = fr.xyz + r * inv - u * pb.w;
+        let fb = floor(xb);
+        let vb = agit_noise(vec3<i32>(pb.xyz) + vec3<i32>(fb), xb - fb, j);
+        let wa = fr.w;
+        let wb = 1.0 - wa;
+        sum += scale * c[n] * (wa * va + wb * vb) / sqrt(wa * wa + wb * wb);
+    }
+    return sum;
+}
+
+// The unit normal of a top of unit normal n moved by the pattern along
+// it: n tilted by the pattern's gradient along the top, by finite
+// differences of step delta from p, where the pattern is h0.
+fn agit_normal(p: vec3<f32>, n: vec3<f32>, g: vec4<f32>, j_min: i32, h0: f32) -> vec3<f32> {
+    let delta = exp2(f32(j_min)) / 16.0;
+    let side = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.7);
+    let t1 = normalize(cross(n, side));
+    let t2 = cross(n, t1);
+    let g1 = (pattern(p + delta * t1, g, j_min) - h0) / delta;
+    let g2 = (pattern(p + delta * t2, g, j_min) - h0) / delta;
+    return normalize(n - g1 * t1 - g2 * t2);
 }
 
 struct VsIn {
@@ -244,10 +361,11 @@ struct SheetIn {
     @location(4) albedo: vec3<f32>,
     @location(5) roughness: f32,
     @location(6) emission_index: u32,
-    // Presence, own (x) and the parent's (y), 0 to 1.
-    @location(7) presence: vec2<f32>,
-    // Thickness, own and the parent's, meters (for seeing through).
-    @location(8) thickness: vec2<f32>,
+    // Presence, own (x) and the parent's (y), 0 to 1; thickness, own (z)
+    // and the parent's (w), meters (for seeing through).
+    @location(7) presence_thickness: vec4<f32>,
+    // The agitation at the vertex, packed (src/agitation.rs, pack).
+    @location(8) agitation: vec4<f32>,
     // Extinction per band, per meter.
     @location(9) extinction: vec3<f32>,
     // Optical depth along the normal of the sheets above, own and the
@@ -256,6 +374,11 @@ struct SheetIn {
     @location(11) parent_depth_above: vec3<f32>,
     // Mirror reflectance at normal incidence.
     @location(12) mirror: f32,
+    // Half the vector between the parent's two vertices whose mean is the
+    // target, and the agitation at each, packed.
+    @location(13) corner_half: vec3<f32>,
+    @location(14) corner_agitation0: vec4<f32>,
+    @location(15) corner_agitation1: vec4<f32>,
 };
 
 // VsOut's fields and the presence, thickness, and optical depth above,
@@ -289,12 +412,33 @@ fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
     var tile: TileIn;
     tile.position = in.position;
     tile.target_position = in.target_position;
-    if rhythm.radii.x > 0.0 {
+    if rhythm.radii.z > 0.0 {
         tile.position = in.position + own * rhythm_up(in.position);
         tile.target_position = in.target_position + parent * rhythm_up(in.target_position);
     }
     tile.normal = in.normal;
     tile.target_normal = in.target_normal;
+    // The agitation pattern moves the top along the reference ellipsoid's
+    // normal by the bands the quads carry (rendering.md section 7 item
+    // 13), as a function of the stored top's position and the time only;
+    // the target by the mean of its moves at the parent's two vertices.
+    var own_move = 0.0;
+    var parent_move = 0.0;
+    if rhythm.agit.z > 0.0 {
+        let jo = i32(rhythm.agit.x);
+        let jp = i32(rhythm.agit.y);
+        own_move = pattern(in.position, in.agitation, jo);
+        tile.position += own_move * rhythm_up(in.position);
+        tile.normal = agit_normal(in.position, in.normal, in.agitation, jo, own_move);
+        let c0 = in.target_position - in.corner_half;
+        let c1 = in.target_position + in.corner_half;
+        let m0 = pattern(c0, in.corner_agitation0, jp);
+        let m1 = pattern(c1, in.corner_agitation1, jp);
+        tile.target_position += 0.5 * (m0 * rhythm_up(c0) + m1 * rhythm_up(c1));
+        parent_move = 0.5 * (m0 + m1);
+        let mt = pattern(in.target_position, in.corner_agitation0, jp);
+        tile.target_normal = agit_normal(in.target_position, in.target_normal, in.corner_agitation0, jp, mt);
+    }
     tile.albedo = in.albedo;
     tile.roughness = in.roughness;
     tile.emission_index = in.emission_index;
@@ -310,15 +454,16 @@ fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
     out.roughness = v.roughness;
     out.emission = v.emission;
     out.weight = v.weight;
-    out.presence = mix(in.presence.x, in.presence.y, k);
-    // The moving top's thickness: the stored one plus the offset where
-    // the sheet has matter (src/rhythm.rs).
-    var thickness = in.thickness;
+    out.presence = mix(in.presence_thickness.x, in.presence_thickness.y, k);
+    // The moving top's thickness: the stored one plus the rhythms' and the
+    // pattern's moves where the sheet has matter (src/rhythm.rs,
+    // src/agitation.rs).
+    var thickness = in.presence_thickness.zw;
     if thickness.x > 0.0 {
-        thickness.x = max(thickness.x + own, 0.0);
+        thickness.x = max(thickness.x + own + own_move, 0.0);
     }
     if thickness.y > 0.0 {
-        thickness.y = max(thickness.y + parent, 0.0);
+        thickness.y = max(thickness.y + parent + parent_move, 0.0);
     }
     out.thickness = mix(thickness.x, thickness.y, k);
     out.extinction = in.extinction;
