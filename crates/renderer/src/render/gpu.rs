@@ -288,10 +288,42 @@ struct TileGpuVertex {
     emission_index: u32,
 }
 
-/// A surface tile uploaded to the GPU for one anchor.
+/// One vertex of a sheet mesh as the GPU reads it (`crate::sheet_mesh`):
+/// the surface tile vertex's fields for the sheet's top and material, and
+/// what decides where it shows and what seeing through it needs.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct SheetGpuVertex {
+    /// Relative to the frame's anchor, frame axes, meters.
+    position: [f32; 3],
+    /// The parent's top at this vertex, relative to the anchor.
+    target: [f32; 3],
+    normal: [f32; 3],
+    target_normal: [f32; 3],
+    albedo: [f32; 3],
+    roughness: f32,
+    emission_index: u32,
+    /// Presence, own and the parent's, 0 to 1.
+    presence: [f32; 2],
+    /// Thickness, own and the parent's, meters.
+    thickness: [f32; 2],
+    /// Extinction per band, per meter.
+    extinction: [f32; 3],
+}
+
+/// A surface tile uploaded to the GPU for one anchor: the base and each
+/// shown sheet's mesh, in layer order.
 struct GpuTile {
     vertices: wgpu::Buffer,
+    sheets: Vec<wgpu::Buffer>,
     last_drawn: u64,
+}
+
+impl GpuTile {
+    /// Bytes of the copy's vertex buffers.
+    fn bytes(&self) -> u64 {
+        self.vertices.size() + self.sheets.iter().map(wgpu::Buffer::size).sum::<u64>()
+    }
 }
 
 /// What a GPU tile copy was made from: the tile, its geometry's identity,
@@ -397,6 +429,10 @@ pub struct FrameStats {
     pub volumes: usize,
     /// Point sprites drawn.
     pub sprites: usize,
+    /// Surface tile bases and sheet meshes left out because a sheet above
+    /// them hides them over the whole tile (`rendering.md` section 7 item
+    /// 11).
+    pub hidden_below: usize,
 }
 
 /// The size-dependent targets: depth, the float radiance target, and the
@@ -439,6 +475,9 @@ pub struct Renderer {
     emission_uploaded: usize,
     meshes: BTreeMap<CellKey, GpuMesh>,
     tile_pipeline: wgpu::RenderPipeline,
+    /// Sheet meshes (`crate::sheet_mesh`): the tiles' vertex stage with
+    /// presence, the surfaces' lighting, discarded where not present.
+    sheet_pipeline: wgpu::RenderPipeline,
     tile_indices: wgpu::Buffer,
     tile_index_count: u32,
     tiles: std::collections::HashMap<TileCopyKey, GpuTile>,
@@ -872,6 +911,54 @@ impl Renderer {
             cache: None,
             multiview_mask: None,
         });
+        // Sheet meshes (`crate::sheet_mesh`): the tile layout with
+        // presence, thickness, and extinction; opaque, depth tested and
+        // written, drawn after the bases.
+        let sheet_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sheets"),
+            layout: Some(&surface_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &surface_shader,
+                entry_point: Some("vs_sheet"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SheetGpuVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x3,
+                        3 => Float32x3,
+                        4 => Float32x3,
+                        5 => Float32,
+                        6 => Uint32,
+                        7 => Float32x2,
+                        8 => Float32x2,
+                        9 => Float32x3
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(depth_test.clone()),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &surface_shader,
+                entry_point: Some("fs_sheet"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: RADIANCE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            cache: None,
+            multiview_mask: None,
+        });
         let tile_index_list = crate::tiles::TileGeometry::indices();
         let tile_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("surface tile indices"),
@@ -1177,6 +1264,7 @@ impl Renderer {
             emission_uploaded: 0,
             meshes: BTreeMap::new(),
             tile_pipeline,
+            sheet_pipeline,
             tile_indices,
             tile_index_count: tile_index_list.len() as u32,
             tiles: std::collections::HashMap::new(),
@@ -1451,6 +1539,17 @@ impl Renderer {
     /// Uploads a surface tile relative to its frame's anchor.
     fn upload_tile(&mut self, t: &crate::tiles::TileDrawInfo) -> GpuTile {
         let vertices = tile_vertices(t, &mut self.emission);
+        let sheets = (t.geometry.sheets.iter())
+            .map(|m| {
+                let v = sheet_vertices(m, t.anchor.position, &mut self.emission);
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("sheet vertices"),
+                        contents: bytemuck::cast_slice(&v),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    })
+            })
+            .collect();
         GpuTile {
             vertices: self
                 .device
@@ -1459,6 +1558,7 @@ impl Renderer {
                     contents: bytemuck::cast_slice(&vertices),
                     usage: wgpu::BufferUsages::VERTEX,
                 }),
+            sheets,
             last_drawn: self.frame,
         }
     }
@@ -1856,14 +1956,53 @@ impl Renderer {
                         &self.model_bind,
                         &[((first_tile + i) as u64 * MODEL_STRIDE) as u32],
                     );
-                    pass.set_vertex_buffer(0, g.vertices.slice(..));
                     // The whole index list or one quarter's range
                     // (`crate::tiles::quarter_indices`).
                     let range = t.indices.start.min(self.tile_index_count)
                         ..t.indices.end.min(self.tile_index_count);
+                    if t.geometry.base_hidden {
+                        stats.hidden_below += 1;
+                        continue;
+                    }
+                    pass.set_vertex_buffer(0, g.vertices.slice(..));
                     stats.triangles += range.len() / 3;
                     pass.draw_indexed(range, 0, 0..1);
                     stats.meshes += 1;
+                }
+                // Sheets after every base, each tile's in layer order, with
+                // the depth test and writes on and the same index ranges
+                // (`crate::sheet_mesh`).
+                pass.set_pipeline(&self.sheet_pipeline);
+                for (i, draw) in scene.tiles.iter().enumerate() {
+                    let t = &draw.tile;
+                    if t.geometry.sheets.is_empty() {
+                        continue;
+                    }
+                    let copy = (
+                        t.geometry.key,
+                        std::sync::Arc::as_ptr(&t.geometry) as usize,
+                        t.anchor.generation,
+                    );
+                    let Some(g) = self.tiles.get(&copy) else {
+                        continue;
+                    };
+                    pass.set_bind_group(
+                        1,
+                        &self.model_bind,
+                        &[((first_tile + i) as u64 * MODEL_STRIDE) as u32],
+                    );
+                    let range = t.indices.start.min(self.tile_index_count)
+                        ..t.indices.end.min(self.tile_index_count);
+                    for (m, buffer) in t.geometry.sheets.iter().zip(&g.sheets) {
+                        if m.hidden_below {
+                            stats.hidden_below += 1;
+                            continue;
+                        }
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        stats.triangles += range.len() / 3;
+                        pass.draw_indexed(range.clone(), 0, 0..1);
+                        stats.meshes += 1;
+                    }
                 }
             }
         }
@@ -2053,7 +2192,7 @@ impl Renderer {
         let tile_keys: Vec<TileCopyKey> = self.tiles.keys().copied().collect();
         for (i, k) in tile_keys.iter().enumerate() {
             let t = &self.tiles[k];
-            let b = t.vertices.size();
+            let b = t.bytes();
             total += b;
             if t.last_drawn == frame {
                 drawn += b;
@@ -2083,7 +2222,7 @@ impl Renderer {
 
     /// Bytes of mesh and tile buffers on the GPU now.
     pub fn gpu_cache_bytes(&self) -> u64 {
-        self.tiles.values().map(|t| t.vertices.size()).sum::<u64>()
+        self.tiles.values().map(GpuTile::bytes).sum::<u64>()
             + self
                 .meshes
                 .values()
@@ -2159,6 +2298,30 @@ fn tile_vertices(
         .collect()
 }
 
+/// A sheet mesh's vertices as the GPU reads them, relative to its
+/// frame's anchor `anchor` (`crate::sheet_mesh`).
+fn sheet_vertices(
+    m: &crate::sheet_mesh::SheetMesh,
+    anchor: [f64; 3],
+    emission: &mut EmissionTable,
+) -> Vec<SheetGpuVertex> {
+    let rel = |p: &[f64; 3]| -> [f32; 3] { core::array::from_fn(|n| (p[n] - anchor[n]) as f32) };
+    (0..m.positions.len())
+        .map(|i| SheetGpuVertex {
+            position: rel(&m.positions[i]),
+            target: rel(&m.targets[i]),
+            normal: m.normals[i],
+            target_normal: m.target_normals[i],
+            albedo: m.albedo[i],
+            roughness: m.roughness[i],
+            emission_index: emission.index_for(f64::from(m.temperature[i])),
+            presence: m.presence[i],
+            thickness: m.thickness[i],
+            extinction: m.extinction[i],
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tile_vertex_tests {
     use super::*;
@@ -2210,6 +2373,8 @@ mod tile_vertex_tests {
             tile_shape: Arc::new(TileShape::clone(&base.tile_shape)),
             albedo: base.albedo.clone(),
             roughness: base.roughness.clone(),
+            sheets: Vec::new(),
+            base_hidden: false,
         };
         for v in 0..out.albedo.len() {
             let samples: Vec<overlay::OverlaySample> = overlays

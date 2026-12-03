@@ -54,7 +54,7 @@ pub struct SurfaceSpec {
     pub radius_z: f64,
     /// The heights, meters.
     pub height: HeightFn,
-    /// The largest height the function gives, meters.
+    /// The largest height the function gives either way of 0, meters.
     pub max_height: f64,
     /// The deepest level with tiles.
     pub max_level: u8,
@@ -185,7 +185,8 @@ pub fn tile_bytes(s: &SurfaceSpec, key: &SurfaceKey) -> Vec<u8> {
         key: *key,
         radius_xy: a,
         radius_z: c,
-        height_floor: -1.0,
+        // Heights stay within the largest height either way of 0.
+        height_floor: -1.0 - s.max_height,
         heights,
         parent_heights,
         albedo: vec![[150, 150, 150]; VERTEX_COUNT],
@@ -324,12 +325,16 @@ pub const VIEW: (u32, u32) = (160, 90);
 impl Universe {
     /// Starts a mock hub serving `bodies` and loads its registry.
     pub fn start(bodies: Vec<Body>) -> Universe {
+        Universe::start_with(bodies, Vec::new())
+    }
+
+    /// [`Universe::start`] with `extra` layers after the bodies' own.
+    pub fn start_with(bodies: Vec<Body>, extra: Vec<MockLayer>) -> Universe {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut layers = layers_of(&bodies);
+        layers.extend(extra);
         let hub = rt
-            .block_on(MockHub::start(MockHubOptions::new(
-                layers_of(&bodies),
-                Vec::new(),
-            )))
+            .block_on(MockHub::start(MockHubOptions::new(layers, Vec::new())))
             .unwrap();
         let client = rt
             .block_on(HubClient::open(
