@@ -351,7 +351,13 @@ fn seeing_through_a_sheet_follows_the_rule() {
                 if middle {
                     close(p, q, 2.0e-3, "no extinction");
                 } else {
-                    assert!(p <= q * 1.002 && p >= 0.7 * q, "({x}, {y}): {p} {q}");
+                    // Toward the edge of the body `n . v` falls to 0 and
+                    // `1 - F` with it, so a pixel on the very edge may be
+                    // nearly dark: only the inner part has a lower bound.
+                    let inner =
+                        x.abs_diff(VIEW.0 / 2) < VIEW.0 / 4 && y.abs_diff(VIEW.1 / 2) < VIEW.1 / 4;
+                    assert!(p <= q * 1.002, "({x}, {y}): {p} {q}");
+                    assert!(!inner || p >= 0.7 * q, "({x}, {y}): {p} {q}");
                 }
             }
         }
