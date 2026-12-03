@@ -159,8 +159,8 @@ reflects of the other frames' lights:
   selection range (`gx_core::lod` culls cells farther than
   `4 * root_extent`), so a far hot frame keeps lighting the rest.
 - **Reflected**: the active lights of other frames reflected by a
-  Lambertian ball of the matter's radius `R` with the mass-weighted mean
-  albedo `a` of the cell:
+  Lambertian ball of the matter's radius `R` with the albedo `a` of the
+  far view (below):
   `E = sum (2/3) a E_l R^2 phi(alpha) / D^2`, with `E_l` the irradiance from
   the light at the frame, `alpha` the phase angle (at the frame, between the
   light and the camera), and `phi(alpha) = (sin alpha + (pi - alpha)
@@ -170,6 +170,26 @@ reflects of the other frames' lights:
   shows its lit crescent as a dim dot; with no light it is nothing. (Before
   D5 the model was a disc facing each light, `a E_l R^2 max(0, cos theta) /
   D^2`, which put every frame seen past a right angle at exactly 0.)
+
+The albedo of the far view (`rendering.md` section 7 item 15,
+`World::far_field_cell`): for a frame without surface tiles, the
+mass-weighted mean albedo of its depth-0 cell. For a frame with surface
+tiles, once each of its six level-0 tiles has arrived with every shown
+overlay and sheet it waits for, the mean per band, weighted by the area
+each vertex stands for, of what each vertex shows looking along the
+normal (`tiles::Surfaces::far_albedo`): the base albedo after the shown
+overlays, then each shown sheet from the lowest up, `(1 - T(d)) a_s +
+T(d) below`, with `d` its thickness from its stored top and `T` its
+transmittance (`n . v = 1`; the mirror terms are left out). A vertex
+stands for a quarter of each quad it is a corner of, a quad's area being
+that of its two triangles from the core library's vertex positions
+(`tiles::vertex_areas`). Until then the depth-0 cell's albedo is used.
+The radius, the emission, and everything else stay the cell's. The mean
+is worked out again only when a level-0 tile's drawn geometry changes (a
+tile, overlay, or sheet arrives, or a layer is shown or hidden); per
+frame it is a look-up of the six tiles. The same value lies behind the
+sprite and behind the light the frame reflects: the renderer has no other
+path for light reflected by one frame onto another.
 
 The sprite is a disc `s` pixels across, `s = 2 + log10(Y / 1e-8 W m^-2)`
 clamped to 2 to 6 (`Y` the luminance-weighted irradiance), with a flat

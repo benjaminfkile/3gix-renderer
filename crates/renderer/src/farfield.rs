@@ -47,8 +47,12 @@
 //!   intensity `band_power / (4 pi)`: `I / D^2` ([`hot_irradiance`]);
 //! - and it reflects every active light of another frame as a Lambertian
 //!   ball of the volume its matter fills (radius `R` from the depth-0
-//!   cell's occupancy, [`matter_radius`]) with the mass-weighted mean
-//!   albedo `a` of its depth-0 cell: `(2/3) a E_l R^2 phi(alpha) / D^2` per light, with
+//!   cell's occupancy, [`matter_radius`]) with the albedo `a` of the far
+//!   view: the mass-weighted mean albedo of its depth-0 cell, or, for a
+//!   frame with surface tiles, the mean its level-0 tiles show once they
+//!   have arrived (`rendering.md` section 7 item 15,
+//!   `crate::world::World::far_field_cell`):
+//!   `(2/3) a E_l R^2 phi(alpha) / D^2` per light, with
 //!   `E_l = I_l / d_l^2` the irradiance from the light, `alpha` the phase
 //!   angle (at the frame, between the light and the camera), and
 //!   `phi(alpha) = (sin alpha + (pi - alpha) cos alpha) / pi` the phase
@@ -259,7 +263,9 @@ pub fn depth_zero_key(frame_id: u64) -> CellKey {
 pub struct FarFieldCell {
     /// The light its matter emits, as one emitter, if any.
     pub emitter: Option<Emitter>,
-    /// Mass-weighted mean albedo of its samples, three bands.
+    /// Mass-weighted mean albedo of its samples, three bands; for a
+    /// frame with surface tiles, the mean its level-0 tiles show once that
+    /// exists (`crate::world::World::far_field_cell`).
     pub mean_albedo: [f64; 3],
     /// Radius of the ball of the volume its matter fills, meters
     /// ([`matter_radius`]).

@@ -797,7 +797,9 @@ wanted built for `tiles::BUILT_GRACE_SECONDS` (2 s) goes back to compact.
    arrives, the ball around its cube) projects to under 2 px has no cells selected
    and is a point sprite instead; between 2 and 8 px the sprite fades out
    as the cells fade in. The sprite's brightness comes from the frame's
-   pinned depth-0 cell (`docs/shading.md`).
+   pinned depth-0 cell, with the albedo of a frame with surface tiles the
+   mean its level-0 tiles show once they and their shown overlays and
+   sheets have arrived (`World::far_field_cell`, `docs/shading.md`).
 7. **Placement** (`render::scene::add_matter`). A mesh is uploaded once
    with positions relative to its cell origin in `f32`. Per frame, the cell
    origin is made relative to the camera in `f64` with
