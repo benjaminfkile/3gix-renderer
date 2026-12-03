@@ -10,7 +10,9 @@
 mod common;
 
 use gx_core::units::Seconds;
-use renderer::api::{Api, Controls, Event, Exposure, FlightInput, Kind, MeshMode, Pose, Target};
+use renderer::api::{
+    Api, Controls, Event, Exposure, FlightInput, Kind, LayerKind, MeshMode, Pose, Target,
+};
 use renderer::app::{matter_step, set_fetch_time};
 use renderer::camera::{Camera, SPEED_LIMITS};
 use renderer::config::ApiKey;
@@ -663,6 +665,54 @@ fn transform_round_trips_points_and_directions() {
 }
 
 #[test]
+fn layers_have_their_kind_and_an_overlay_its_target() {
+    let frames = &[(common::CHILD, common::CHILD_EXTENT)];
+    let made = |id: &str| example_matter_layer(id, EXAMPLE_MODULE, frames, 1, 20.0, 6000.0);
+    let (matter, tiles) = made("matter");
+    let (mut sheet, _) = made("made-up-sheet");
+    sheet.sheet = true;
+    let (mut over_sheet, _) = made("made-up-sheet-paint");
+    over_sheet.overlay = true;
+    over_sheet.target = Some("made-up-sheet".to_string());
+    let (mut over_base, _) = made("made-up-base-paint");
+    over_base.overlay = true;
+    let l = Loop::with(
+        vec![
+            registry_layer("frames", &common::registry_bytes()),
+            matter,
+            sheet,
+            over_sheet,
+            over_base,
+        ],
+        tiles,
+    );
+    let got: Vec<(String, LayerKind, Option<String>)> = (l.api.layers().into_iter())
+        .map(|x| (x.id, x.kind, x.target))
+        .collect();
+    let want = [
+        ("frames", LayerKind::Plain, None),
+        ("made-up-base-paint", LayerKind::Overlay, None),
+        ("made-up-sheet", LayerKind::Sheet, None),
+        (
+            "made-up-sheet-paint",
+            LayerKind::Overlay,
+            Some("made-up-sheet"),
+        ),
+        ("matter", LayerKind::Plain, None),
+    ]
+    .map(|(id, kind, target)| (id.to_string(), kind, target.map(str::to_string)));
+    assert_eq!(got, want);
+    assert_eq!(LayerKind::Sheet.name(), "sheet");
+    // Nothing drawn yet: no sheet top, and a plain layer has none.
+    for layer in ["made-up-sheet", "matter", "no-such-layer"] {
+        assert_eq!(
+            l.api.sheet_top(common::CHILD, layer, [1.0, 0.0, 0.0]),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
 fn layers_and_set_shown_take_the_chooser_path() {
     let mut l = Loop::new();
     l.tick();
@@ -670,6 +720,9 @@ fn layers_and_set_shown_take_the_chooser_path() {
     let ids: Vec<&str> = layers.iter().map(|x| x.id.as_str()).collect();
     assert_eq!(ids, ["frames", "matter"]);
     assert!(layers.iter().all(|x| x.shown && !x.overlay));
+    assert!(layers
+        .iter()
+        .all(|x| x.kind == LayerKind::Plain && x.target.is_none()));
     l.api.set_shown("matter", false).unwrap();
     l.tick();
     assert!(!l.api.layers()[1].shown);

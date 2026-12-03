@@ -4,8 +4,10 @@
 // one), and every event of section 8 is in its RendererEvent type; and
 // the same of the JS package's types (section 9): its Renderer class in
 // packages/3gix-renderer/dist/renderer.d.ts and the events of its
-// RendererEvents interface in dist/types.d.ts. Fails with the missing
-// names. Run after web/build.sh and the package build.
+// RendererEvents interface in dist/types.d.ts; and that the package's
+// value types carry the fields section 6 and 7 name for sheets and layer
+// kinds. Fails with the missing names. Run after web/build.sh and the
+// package build.
 //
 // Usage: node scripts/api-surface-check.mjs [renderer.d.ts [package dist]]
 
@@ -94,7 +96,31 @@ const pkgEvents = new Set(
     eventsInterface ? [...eventsInterface[1].matchAll(/^\s+([A-Za-z]+):/gm)].map((m) => m[1]) : [],
 );
 
+// Fields of the package's value types (sections 6 and 7) beyond the
+// method names: each interface must declare each field, and each listed
+// string literal must appear in it.
+const fields = {
+    SheetTop: ["height", "thickness", "state", "level", "finer", '"solid"', '"fluid"'],
+    RaycastHit: ["frameId", "position", "distance", "kind", "layer", '"surface"', '"cells"', '"sheet"'],
+    LayerInfo: ["id", "overlay", "exclusive", "kind", "target", "shown", '"plain"', '"overlay"', '"sheet"'],
+};
+const fieldsMissing = [];
+for (const [name, wanted] of Object.entries(fields)) {
+    const body = pkgTypes.match(new RegExp(`export interface ${name} \\{([^}]*)\\}`));
+    if (!body) {
+        fieldsMissing.push(`${pkgTypesPath}: no interface ${name}`);
+        continue;
+    }
+    for (const w of wanted) {
+        const found = w.startsWith('"') ? body[1].includes(w) : new RegExp(`^\\s+${w}\\??:`, "m").test(body[1]);
+        if (!found) {
+            fieldsMissing.push(`${pkgTypesPath}: ${name}.${w}`);
+        }
+    }
+}
+
 const missing = [
+    ...fieldsMissing,
     ...missingFrom(dtsPath, dts, "export class Renderer {", bindingEvents),
     ...missingFrom(pkgClassPath, readFileSync(pkgClassPath, "utf8"), "export declare class Renderer {", pkgEvents),
 ];

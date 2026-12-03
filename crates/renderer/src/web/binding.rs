@@ -130,7 +130,7 @@ impl Shared {
             Event::Hit { hit, x, y, button } => {
                 let scale = self.scale.get();
                 let o = Object::new();
-                Reflect::set(&o, &"hit".into(), &value::hit_to_js(*hit)?)?;
+                Reflect::set(&o, &"hit".into(), &value::hit_to_js(hit.clone())?)?;
                 Reflect::set(&o, &"x".into(), &JsValue::from_f64(x / scale))?;
                 Reflect::set(&o, &"y".into(), &JsValue::from_f64(y / scale))?;
                 Reflect::set(&o, &"button".into(), &JsValue::from(*button))?;
@@ -340,8 +340,23 @@ impl Renderer {
         Ok(value::surface_height_to_js(h))
     }
 
+    /// `sheetTop(frameId, layer, direction)`: `{ height, thickness, state,
+    /// level, finer }` or null.
+    #[wasm_bindgen(js_name = sheetTop)]
+    pub fn sheet_top(
+        &self,
+        frame_id: JsValue,
+        layer: &str,
+        direction: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let id = value::frame_id(&frame_id)?;
+        let d = value::numbers(&direction, "direction")?;
+        let t = self.api().sheet_top(id, layer, d).map_err(api_error)?;
+        Ok(value::sheet_top_to_js(t))
+    }
+
     /// `raycast(x, y)`: from a CSS pixel, `{ frameId, position, distance,
-    /// kind }` or null.
+    /// kind }` with `layer` for a sheet, or null.
     pub fn raycast(&self, x: f64, y: f64) -> Result<JsValue, JsValue> {
         let s = self.shared.scale.get();
         let hit = self.api().raycast(x * s, y * s).map_err(api_error)?;
@@ -356,7 +371,7 @@ impl Renderer {
         Ok(value::projected_to_js(projected, self.shared.scale.get()))
     }
 
-    /// `layers()`: `[{ id, overlay, exclusive, shown }]`.
+    /// `layers()`: `[{ id, overlay, exclusive, kind, target, shown }]`.
     pub fn layers(&self) -> Array {
         self.api().layers().iter().map(value::layer_to_js).collect()
     }

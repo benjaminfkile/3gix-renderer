@@ -212,8 +212,9 @@ pub struct World {
     /// The build's layers and the hidden ones (`rendering.md` section 7
     /// item 7).
     layer_view: crate::layers::LayerView,
-    /// Each layer's `overlay` and `exclusive` flags, in layer order.
-    layer_flags: Vec<(bool, bool)>,
+    /// Each layer's config, in layer order (for `layers()`,
+    /// `docs/api.md` section 7).
+    layer_configs: Vec<crate::protocol::LayerConfig>,
     /// Each layer's `usesOrigin`, in layer order: where its span time
     /// counts from ([`crate::rhythm::span_seconds`]).
     uses_origin: Vec<bool>,
@@ -276,7 +277,7 @@ impl World {
             shown: None,
             shown_switches: 0,
             layer_view: crate::layers::LayerView::default(),
-            layer_flags: Vec::new(),
+            layer_configs: Vec::new(),
             uses_origin: Vec::new(),
             rhythms: crate::rhythm::Rhythms::new(),
             building_since: None,
@@ -800,9 +801,7 @@ impl World {
         hide: Option<&[String]>,
     ) -> Vec<String> {
         let (view, unknown) = crate::layers::LayerView::for_build(build, hide);
-        self.layer_flags = (build.layers.iter())
-            .map(|l| (l.overlay, l.exclusive))
-            .collect();
+        self.layer_configs = build.layers.clone();
         self.uses_origin = build.layers.iter().map(|l| l.uses_origin).collect();
         self.set_hidden_layers(view.hidden.clone());
         self.surfaces.set_required_layers(build.required_layers());
@@ -835,9 +834,7 @@ impl World {
             .collect();
         let ids = build.layers.iter().map(|l| l.layer.clone()).collect();
         self.layer_view = crate::layers::LayerView::new(ids, hidden.clone());
-        self.layer_flags = (build.layers.iter())
-            .map(|l| (l.overlay, l.exclusive))
-            .collect();
+        self.layer_configs = build.layers.clone();
         self.uses_origin = build.layers.iter().map(|l| l.uses_origin).collect();
         let cells: Vec<(CellKey, Arc<crate::stream::ReadyCell>)> = (self.cache.ready_cells())
             .map(|(k, c)| (*k, Arc::clone(c)))
@@ -860,11 +857,11 @@ impl World {
         self.arrived_since_selection = true;
     }
 
-    /// Each layer's `overlay` and `exclusive` flags, in layer order, as
-    /// the build in use declares them (`docs/api.md` section 7,
+    /// Each layer's config, in layer order, as the build in use declares
+    /// it (`docs/api.md` section 7,
     /// `layers()`); empty until [`World::start_layers`].
-    pub fn layer_flags(&self) -> &[(bool, bool)] {
-        &self.layer_flags
+    pub fn layer_configs(&self) -> &[crate::protocol::LayerConfig] {
+        &self.layer_configs
     }
 
     /// Applies the layer chooser's toggles

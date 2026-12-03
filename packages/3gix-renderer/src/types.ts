@@ -98,10 +98,24 @@ export interface FrameInfo {
 /** Whether `transform` moves a point or a direction (section 5). */
 export type TransformKind = "point" | "direction";
 
-/** The drawn surface height along a direction (section 6). */
+/** The drawn base surface's height along a direction (section 6), also under a sheet. */
 export interface SurfaceHeight {
     /** Meters above the reference ellipsoid. */
     height: number;
+    /** The tile level it came from. */
+    level: number;
+    /** Whether a finer tile there is still on its way. */
+    finer: boolean;
+}
+
+/** A sheet layer's top along a direction (section 6). */
+export interface SheetTop {
+    /** Meters above the reference ellipsoid at the moment drawn, rhythms and the morph included, agitation not. */
+    height: number;
+    /** The sheet's thickness there, meters. */
+    thickness: number;
+    /** The sheet's state. */
+    state: "solid" | "fluid";
     /** The tile level it came from. */
     level: number;
     /** Whether a finer tile there is still on its way. */
@@ -117,7 +131,9 @@ export interface RaycastHit {
     /** Meters from the camera. */
     distance: number;
     /** What was hit. */
-    kind: "surface" | "cells";
+    kind: "surface" | "cells" | "sheet";
+    /** The sheet layer's id, for a `"sheet"` hit only. */
+    layer?: string;
 }
 
 /** A point projected into the view (section 6), CSS pixels. */
@@ -138,6 +154,10 @@ export interface LayerInfo {
     overlay: boolean;
     /** Whether showing it hides the other exclusive layers. */
     exclusive: boolean;
+    /** What the layer's sections under surface keys are. */
+    kind: "plain" | "overlay" | "sheet";
+    /** For an overlay of a sheet, that sheet layer's id; null otherwise. */
+    target: string | null;
     /** Whether it is shown as currently applied. */
     shown: boolean;
 }

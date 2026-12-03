@@ -1,6 +1,6 @@
 # Renderer API
 
-The renderer is a component other applications embed. It draws a universe and answers questions about it in runtime terms only: the camera, frames, surfaces over a frame's reference ellipsoid, layers, light, and time. Every convention of one body (coordinate names, place names, how an application likes to fly over a surface) belongs to the application that embeds the renderer, never to this API.
+The renderer is a component other applications embed. It draws a universe and answers questions about it in runtime terms only: the camera, frames, surfaces and sheets over a frame's reference ellipsoid, layers, light, and time. Every convention of one body (coordinate names, place names, how an application likes to fly over a surface) belongs to the application that embeds the renderer, never to this API.
 
 Approved 2026-11-22. This file holds the API's items; the rules they follow are `3GIXHub/docs/architecture/rendering.md` section 8, and that contract still binds everything drawn.
 
@@ -60,9 +60,10 @@ Each runs against what is loaded at the call. None fetches or waits.
 
 | Item | Behavior |
 |---|---|
-| `surfaceHeight(frameId, direction)` | `{ height, level, finer }` or null: height of the drawn surface above the frame's reference ellipsoid along `direction` (from the frame origin, in its axes), the tile level it came from, and whether a finer tile there is still on its way. Null when the frame has no surface tile loaded there. Uses `gx_core::surface` geometry and the tiles' heights as drawn (morph included), so the value matches the picture. |
-| `raycast(x, y)` | From a pixel (CSS pixels on the web, physical on native, top left origin): `{ frameId, position, distance, kind }` or null: the frame hit, the point in its axes, meters from the camera, and `"surface"` or `"cells"`. The nearest drawn thing wins, as the depth buffer would decide. |
-| `project(frameId, point)` | `{ x, y, depth }` in the same pixels as `raycast`, or null when the point is behind the camera, outside the view, or hidden behind drawn matter or surface tiles. Lets an application place its own labels over the view. |
+| `surfaceHeight(frameId, direction)` | `{ height, level, finer }` or null: height of the drawn base surface above the frame's reference ellipsoid along `direction` (from the frame origin, in its axes), the tile level it came from, and whether a finer tile there is still on its way. Null when the frame has no surface tile loaded there. Uses `gx_core::surface` geometry and the tiles' heights as drawn (morph included), so the value matches the picture. Always the base surface, also where a sheet lies over it (decided 2026-12-02); a sheet's top is `sheetTop`. |
+| `sheetTop(frameId, layer, direction)` | `{ height, thickness, state, level, finer }` or null: the height of the top of the sheet layer with id `layer` above the frame's reference ellipsoid along `direction` at the moment drawn (rhythms included, agitation not, the morph included, so it matches the picture's mean top), the sheet's thickness there as drawn, its state (`"solid"` or `"fluid"`), the tile level it came from, and whether a finer tile there is still on its way. Null when `layer` is not a shown sheet layer, no tile of it is drawn there, or the sheet is not present or not above what is below it there (the base and the lower shown sheets present). |
+| `raycast(x, y)` | From a pixel (CSS pixels on the web, physical on native, top left origin): `{ frameId, position, distance, kind }` or null: the frame hit, the point in its axes, meters from the camera, and `"surface"`, `"cells"`, or `"sheet"`; a `"sheet"` hit also carries `layer`, the sheet layer's id. The nearest drawn thing wins, as the depth buffer would decide: a sheet's top where the sheet is present, whatever its clarity, and the base where it is higher than the sheet's top or not covered. |
+| `project(frameId, point)` | `{ x, y, depth }` in the same pixels as `raycast`, or null when the point is behind the camera, outside the view, or hidden behind drawn matter, surface tiles, or a sheet that hides what is below it there (`rendering.md` section 7 item 11: less than `2^-16` of the light through it in every band); a point under a sheet that lets light through is not hidden. Lets an application place its own labels over the view. |
 
 The renderer draws no text for consumers. Labels are the application's own elements, placed with `project()`.
 
@@ -70,7 +71,7 @@ The renderer draws no text for consumers. Labels are the application's own eleme
 
 | Item | Behavior |
 |---|---|
-| `layers()` | `[{ id, overlay, exclusive, shown }]` for the build, `shown` as currently applied. |
+| `layers()` | `[{ id, overlay, exclusive, kind, target, shown }]` for the build, `kind` `"plain"`, `"overlay"`, or `"sheet"` (`client-compute.md` section 2.2), `target` an overlay's sheet layer id or null (an overlay of the base surface, or any other layer), `shown` as currently applied. |
 | `setShown(layerId, bool)` | As the `L` chooser does now (`rendering.md` section 7 item 7). |
 | `setExposure({ mode: "auto", biasStops } \| { mode: "fixed", stops })` | As the exposure keys and `--exposure-stops`. |
 | `setHud(bool)` | The built-in text overlay on (default) or off. |

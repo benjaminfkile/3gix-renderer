@@ -162,6 +162,9 @@ pub struct SheetMesh {
     /// The sheet tile's rhythms, `None` when it has none
     /// ([`crate::rhythm`], `rendering.md` section 7 item 12).
     pub rhythms: Option<Arc<crate::rhythm::SheetRhythms>>,
+    /// The sheet tile's state (`matter-format.md` 13.1), for `sheetTop`
+    /// (`docs/api.md` section 6).
+    pub state: State,
 }
 
 impl SheetMesh {
@@ -407,6 +410,7 @@ pub fn with_sheets(
             hidden_below: false,
             bounds: grid.bounds,
             rhythms: crate::rhythm::rhythms_of(t),
+            state: t.state,
         });
     }
     for (n, m) in meshes.iter_mut().enumerate() {

@@ -163,10 +163,11 @@ pub fn api_stats(world: &World, fetcher: &Fetcher, scene: &Scene, fps: f64) -> a
 
 /// The picture the API's queries run against (`docs/api.md` section 6):
 /// the tiles and meshes of `draw` as `seen` saw them, with the drawn tiles
-/// a finer tile is still on its way for.
+/// a finer tile is still on its way for and the build's layer ids.
 pub fn api_picture(world: &World, draw: &DrawList, seen: &Seen, size: (u32, u32)) -> api::Picture {
     api::Picture::new(seen.system(), seen.camera(), draw, size)
         .with_coarse(world.surfaces().coarse_drawn())
+        .with_layers(world.layer_view().ids.clone())
 }
 
 /// The matter values for the overlay.

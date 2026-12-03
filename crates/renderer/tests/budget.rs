@@ -881,6 +881,7 @@ fn rhythm_tile(
         hidden_below: false,
         bounds: ([0.0; 3], [0.0; 3]),
         rhythms,
+        state: gx_core::sheet::State::Fluid,
     };
     TileDrawInfo {
         geometry: Arc::new(TileGeometry {
