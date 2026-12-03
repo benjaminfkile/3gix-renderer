@@ -825,6 +825,79 @@ pub fn composite_parent(base: &TileGeometry, overlays: &[&OverlayTile]) -> Vec<(
     out
 }
 
+/// The area, square meters, each vertex of a tile stands for
+/// (`rendering.md` section 7 item 15): a quarter of each quad it is a
+/// corner of, a quad's area the sum of its two triangles' (split along
+/// the `(i, j)` to `(i + 1, j + 1)` diagonal) from the core library's
+/// vertex positions. Row major, `j` outer; sums run in vertex order.
+pub fn vertex_areas(positions: &[[f64; 3]]) -> Vec<f64> {
+    let n = TILE_VERTICES;
+    let mut areas = vec![0.0; positions.len()];
+    if positions.len() != VERTEX_COUNT {
+        return areas;
+    }
+    let triangle = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        let (u, w) = (sub(b, a), sub(c, a));
+        let x = [
+            u[1] * w[2] - u[2] * w[1],
+            u[2] * w[0] - u[0] * w[2],
+            u[0] * w[1] - u[1] * w[0],
+        ];
+        0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt()
+    };
+    for j in 0..TILE_QUADS {
+        for i in 0..TILE_QUADS {
+            let corners = [
+                i + n * j,
+                i + 1 + n * j,
+                i + n * (j + 1),
+                i + 1 + n * (j + 1),
+            ];
+            let [p00, p10, p01, p11] = corners.map(|v| positions[v]);
+            let quarter = 0.25 * (triangle(p00, p10, p11) + triangle(p00, p11, p01));
+            for v in corners {
+                areas[v] += quarter;
+            }
+        }
+    }
+    areas
+}
+
+/// What vertex `v` of a drawn tile shows looking along the normal, per
+/// band (`rendering.md` section 7 item 15): the base's albedo after the
+/// shown overlays, then each shown sheet from the lowest up by item 10
+/// with `n . v = 1` and its stored top, `(1 - T(d)) albedo + T(d) below`,
+/// `d` the sheet's own thickness there (0 where it is not present, so it
+/// changes nothing). The mirror terms are left out.
+pub fn shown_along_normal(g: &TileGeometry, v: usize) -> [f64; 3] {
+    let mut out = g.albedo[v].map(f64::from);
+    for s in &g.sheets {
+        let d = s.thickness[v][0];
+        for (b, o) in out.iter_mut().enumerate() {
+            let t = f64::from(sheet::transmittance(s.extinction[v][b], d));
+            *o = (1.0 - t) * f64::from(s.albedo[v][b]) + t * *o;
+        }
+    }
+    out
+}
+
+/// The area-weighted sum over a drawn tile's vertices of what each shows
+/// looking along the normal ([`shown_along_normal`], [`vertex_areas`]),
+/// per band, and the tile's whole area, in vertex order.
+pub fn shown_area_sums(g: &TileGeometry) -> ([f64; 3], f64) {
+    let areas = vertex_areas(&g.positions);
+    let mut sum = [0.0; 3];
+    let mut area = 0.0;
+    for (v, w) in areas.iter().enumerate() {
+        let a = shown_along_normal(g, v);
+        for b in 0..3 {
+            sum[b] += w * a[b];
+        }
+        area += w;
+    }
+    (sum, area)
+}
+
 /// The distance within which a tile is split: where its quads
 /// (`edge / TILE_QUADS`) project to [`PIXELS_PER_QUAD`] pixels, but at
 /// least far enough out that `(2 MORPH_START - 1)` of it exceeds the
@@ -1125,6 +1198,20 @@ pub struct Surfaces {
     /// drawn: every one held when the build's layer list changed
     /// ([`Surfaces::switch_layers`]).
     refresh: std::collections::HashSet<SurfaceKey>,
+    /// Per frame, the mean albedo its level-0 tiles show
+    /// ([`Surfaces::far_albedo`]) and the drawn geometries it was worked
+    /// out from.
+    far_albedo: BTreeMap<u64, FarAlbedo>,
+}
+
+/// A frame's mean albedo as its level-0 tiles show it
+/// ([`Surfaces::far_albedo`]), kept with the drawn geometry of each face
+/// it came from (`None` for a face with nothing drawn), so it is worked
+/// out again only when one of them changes.
+#[derive(Clone, Debug)]
+struct FarAlbedo {
+    faces: Vec<Option<Arc<TileGeometry>>>,
+    mean: Option<[f64; 3]>,
 }
 
 impl Surfaces {
@@ -1141,6 +1228,66 @@ impl Surfaces {
     /// Whether `frame_id` is known to have a surface.
     pub fn has_surface(&self, frame_id: u64) -> bool {
         self.has_surface.get(&frame_id) == Some(&true)
+    }
+
+    /// The albedo behind `frame_id`'s far-field sprite and the light it
+    /// reflects (`rendering.md` section 7 item 15): the mean per band,
+    /// weighted by the area each vertex stands for, of what its six
+    /// level-0 tiles show looking along the normal ([`shown_area_sums`]).
+    /// `None` until the frame is known to have a surface and each level-0
+    /// tile has arrived with every shown overlay and sheet it waits for;
+    /// the depth-0 cell's albedo stands in then. Worked out again only
+    /// when a level-0 tile's drawn geometry changes (a tile, overlay, or
+    /// sheet arrives, or a layer is shown or hidden); otherwise a look-up.
+    pub fn far_albedo(&mut self, frame_id: u64) -> Option<[f64; 3]> {
+        if !self.has_surface(frame_id) {
+            self.far_albedo.remove(&frame_id);
+            return None;
+        }
+        let mut faces = Vec::with_capacity(usize::from(SURFACE_FACES));
+        for face in 0..SURFACE_FACES {
+            let key = SurfaceKey {
+                frame_id,
+                face,
+                level: 0,
+                x: 0,
+                y: 0,
+            };
+            match self.tiles.get(&key) {
+                Some(State::Ready(g)) if !self.pending.contains(&key) => {
+                    faces.push(Some(Arc::clone(g)))
+                }
+                Some(State::Empty | State::Gone) => faces.push(None),
+                _ => {
+                    self.far_albedo.remove(&frame_id);
+                    return None;
+                }
+            }
+        }
+        let same = |held: &FarAlbedo| {
+            (held.faces.iter().zip(&faces)).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+        };
+        if let Some(held) = self.far_albedo.get(&frame_id) {
+            if same(held) {
+                return held.mean;
+            }
+        }
+        let mut sum = [0.0; 3];
+        let mut area = 0.0;
+        for g in faces.iter().flatten() {
+            let (s, a) = shown_area_sums(g);
+            for b in 0..3 {
+                sum[b] += s[b];
+            }
+            area += a;
+        }
+        let mean = (area > 0.0).then(|| sum.map(|v| v / area));
+        self.far_albedo.insert(frame_id, FarAlbedo { faces, mean });
+        mean
     }
 
     /// The surface of `frame_id` as its level-0 tiles declare it, once one
@@ -5014,5 +5161,249 @@ pub(crate) mod tests {
         let want = (0.0625f32 + (SLOPE_TO_ALPHA * 0.02).powi(2)).sqrt().sqrt();
         assert!((r - want).abs() < 1e-6);
         assert_eq!(mirror_roughness(0.2, &g(5.0, 1.0)), 1.0);
+    }
+}
+
+/// The far view and light (`rendering.md` section 7 item 15): the mean
+/// albedo a frame's level-0 tiles show, on synthetic tiles.
+#[cfg(test)]
+pub(crate) mod far_albedo_tests {
+    use super::tests::{sheet_tile, SheetShape};
+    use super::*;
+    use gx_core::surface::{HEIGHT_SIDE, PARENT_SIDE};
+
+    /// The frame of these tiles: an id no other fixture uses.
+    pub(crate) const FRAME: u64 = 67;
+
+    /// The radius of the made-up ball the tiles lie on, meters.
+    const RADIUS: f64 = 2_345_000.0;
+
+    /// The base layer, an overlay layer, and a sheet layer.
+    pub(crate) const BASE: usize = 0;
+    pub(crate) const PAINT: usize = 1;
+    pub(crate) const SHEET: usize = 2;
+
+    /// The dark base's albedo code, the bright overlay's, and the bright
+    /// sheet's: made-up values.
+    pub(crate) const DARK: u8 = 20;
+    pub(crate) const BRIGHT: u8 = 230;
+    pub(crate) const SHEET_BRIGHT: [u8; 3] = [250, 200, 150];
+
+    fn root(face: u8) -> SurfaceKey {
+        SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap()
+    }
+
+    /// A level-0 tile of a ball, height 0 everywhere, albedo [`DARK`]: the
+    /// six faces are congruent, so each holds a sixth of the area.
+    fn flat_tile(key: SurfaceKey) -> SurfaceTile {
+        SurfaceTile {
+            key,
+            radius_xy: RADIUS,
+            radius_z: RADIUS,
+            height_floor: -10.0,
+            heights: vec![0.0; HEIGHT_SIDE * HEIGHT_SIDE],
+            parent_heights: vec![0.0; PARENT_SIDE * PARENT_SIDE],
+            albedo: vec![[DARK; 3]; VERTEX_COUNT],
+            roughness: vec![100; VERTEX_COUNT],
+            temperature: vec![290.0; VERTEX_COUNT],
+        }
+    }
+
+    /// An overlay covering the whole tile with albedo [`BRIGHT`].
+    fn paint(key: SurfaceKey) -> OverlayTile {
+        OverlayTile {
+            key,
+            coverage: vec![255; VERTEX_COUNT],
+            albedo: vec![[BRIGHT; 3]; VERTEX_COUNT],
+            roughness: vec![40; VERTEX_COUNT],
+            parent_coverage: vec![255; overlay::PARENT_COUNT],
+            parent_albedo: vec![[BRIGHT; 3]; overlay::PARENT_COUNT],
+            parent_roughness: vec![40; overlay::PARENT_COUNT],
+            agitation: None,
+        }
+    }
+
+    /// A sheet 10 m thick over the whole tile, albedo [`SHEET_BRIGHT`],
+    /// clarity `clarity` in every band, present where `present(i, j)`.
+    pub(crate) fn level_sheet(
+        key: SurfaceKey,
+        clarity: u8,
+        present: impl Fn(usize, usize) -> bool,
+    ) -> sheet::SheetTile {
+        let mut t = sheet_tile(key, SheetShape::Level(10.0));
+        t.albedo = vec![SHEET_BRIGHT; VERTEX_COUNT];
+        t.clarity = vec![[clarity; 3]; VERTEX_COUNT];
+        t.presence = (0..VERTEX_COUNT)
+            .map(|v| {
+                if present(v % TILE_VERTICES, v / TILE_VERTICES) {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        t
+    }
+
+    /// The six level-0 tiles of [`FRAME`] arrived, face `f` with the
+    /// overlay where `painted(f)` and the sheet `sheet(f)`.
+    pub(crate) fn frame_surfaces(
+        s: &mut Surfaces,
+        painted: impl Fn(u8) -> bool,
+        sheet: impl Fn(SurfaceKey) -> Sheet,
+    ) {
+        for face in 0..SURFACE_FACES {
+            let key = root(face);
+            let d = DecodedTile {
+                bases: vec![(BASE, Arc::new(TileGeometry::under_sheets(&flat_tile(key))))],
+                overlays: if painted(face) {
+                    vec![(PAINT, Arc::new(paint(key)))]
+                } else {
+                    Vec::new()
+                },
+                sheets: vec![(SHEET, Arc::new(sheet(key)))],
+                ..DecodedTile::default()
+            };
+            s.complete_layers(key, Ok(d), false);
+        }
+    }
+
+    /// The dark base, the bright overlay over half of it (faces 0 to 2),
+    /// and a bright opaque sheet over a quarter: face 3 and the half of
+    /// face 4 with `i < 32`.
+    pub(crate) fn half_and_quarter(s: &mut Surfaces) {
+        frame_surfaces(
+            s,
+            |f| f < 3,
+            |key| match key.face {
+                3 => Sheet::Tile(Box::new(level_sheet(key, 255, |_, _| true))),
+                4 => Sheet::Tile(Box::new(level_sheet(key, 255, |i, _| i < 32))),
+                _ => Sheet::Empty(key),
+            },
+        );
+    }
+
+    /// What [`half_and_quarter`] shows: a quarter dark, a half the
+    /// overlay, a quarter the sheet, per band. Half of the area of face
+    /// 4's middle column `i = 32` is in that quarter, but the column is not
+    /// under the sheet, so the mean is this within [`COLUMN`].
+    pub(crate) fn half_and_quarter_mean() -> [f64; 3] {
+        let u = |c: u8| f64::from(c) / 255.0;
+        std::array::from_fn(|b| 0.25 * u(DARK) + 0.5 * u(BRIGHT) + 0.25 * u(SHEET_BRIGHT[b]))
+    }
+
+    /// How far [`half_and_quarter`]'s mean may be from
+    /// [`half_and_quarter_mean`]: half of a face's middle column (about 2
+    /// percent of a face, [`vertex_areas_cover_the_tile`]) times the whole
+    /// albedo range.
+    pub(crate) const COLUMN: f64 = 0.5 * 0.025 / 6.0;
+
+    #[test]
+    fn the_mean_follows_overlays_and_sheets_and_hiding_returns_the_base() {
+        let mut s = Surfaces::new();
+        assert_eq!(s.far_albedo(FRAME), None, "nothing has arrived");
+        half_and_quarter(&mut s);
+        let mean = s.far_albedo(FRAME).expect("every level-0 tile arrived");
+        let want = half_and_quarter_mean();
+        for b in 0..3 {
+            assert!((mean[b] - want[b]).abs() < COLUMN, "{mean:?} {want:?}");
+        }
+        // The bands differ as the sheet's do.
+        assert!(mean[0] > mean[1] && mean[1] > mean[2], "{mean:?}");
+        // A look-up while nothing changes.
+        assert_eq!(s.far_albedo(FRAME), Some(mean));
+        // Hiding the overlay and the sheet returns the base's mean.
+        s.set_hidden_layers([PAINT, SHEET].into());
+        let base = s.far_albedo(FRAME).unwrap();
+        for b in base {
+            assert!((b - f64::from(DARK) / 255.0).abs() < 1e-6, "{base:?}");
+        }
+        // Showing them again gives the mean back.
+        s.set_hidden_layers(BTreeSet::new());
+        assert_eq!(s.far_albedo(FRAME), Some(mean));
+        // Hiding the base too leaves nothing drawn: the cell stands in.
+        s.set_hidden_layers([BASE].into());
+        assert_eq!(s.far_albedo(FRAME), None);
+    }
+
+    #[test]
+    fn a_see_through_sheet_gives_the_formula() {
+        // Clarity 100 over 10 m: `T = exp(-k 10)`, `k = 10^(-60 / 32)`,
+        // so `T` is about 0.875 and the base shows through.
+        let mut s = Surfaces::new();
+        frame_surfaces(
+            &mut s,
+            |_| false,
+            |key| Sheet::Tile(Box::new(level_sheet(key, 100, |_, _| true))),
+        );
+        let mean = s.far_albedo(FRAME).unwrap();
+        let t = f64::from(sheet::transmittance(sheet::extinction(100), 10.0));
+        assert!(t > 0.1 && t < 0.99, "{t}");
+        for b in 0..3 {
+            let a = f64::from(SHEET_BRIGHT[b]) / 255.0;
+            let want = (1.0 - t) * a + t * f64::from(DARK) / 255.0;
+            assert!((mean[b] - want).abs() < 1e-5, "{b}: {} {want}", mean[b]);
+        }
+    }
+
+    #[test]
+    fn the_mean_waits_for_every_level_0_tile_and_its_layers() {
+        let mut s = Surfaces::new();
+        for face in 0..SURFACE_FACES - 1 {
+            let key = root(face);
+            let d = DecodedTile {
+                bases: vec![(BASE, Arc::new(TileGeometry::new(&flat_tile(key))))],
+                ..DecodedTile::default()
+            };
+            s.complete_layers(key, Ok(d), false);
+        }
+        assert_eq!(s.far_albedo(FRAME), None, "five of six");
+        // The sixth arrives with its sheet still to come.
+        let key = root(SURFACE_FACES - 1);
+        let d = DecodedTile {
+            bases: vec![(BASE, Arc::new(TileGeometry::new(&flat_tile(key))))],
+            ..DecodedTile::default()
+        }
+        .waiting_on(vec![SHEET]);
+        s.complete_layers(key, Ok(d), true);
+        assert_eq!(s.far_albedo(FRAME), None, "a sheet still to come");
+        let d = DecodedTile {
+            bases: vec![(BASE, Arc::new(TileGeometry::new(&flat_tile(key))))],
+            sheets: vec![(SHEET, Arc::new(Sheet::Empty(key)))],
+            ..DecodedTile::default()
+        };
+        s.complete_layers(key, Ok(d), false);
+        let mean = s.far_albedo(FRAME).unwrap();
+        for b in mean {
+            assert!((b - f64::from(DARK) / 255.0).abs() < 1e-6, "{mean:?}");
+        }
+    }
+
+    #[test]
+    fn vertex_areas_cover_the_tile() {
+        // The areas of the six faces of a ball add up to the ball's
+        // surface, short only by the flat quads' chords.
+        let total: f64 = (0..SURFACE_FACES)
+            .map(|f| {
+                let g = TileGeometry::new(&flat_tile(root(f)));
+                vertex_areas(&g.positions).iter().sum::<f64>()
+            })
+            .sum();
+        // Each face's middle column holds under 2.5 percent of the face
+        // ([`COLUMN`]), and the halves beside it are equal.
+        let g = TileGeometry::new(&flat_tile(root(4)));
+        let a = vertex_areas(&g.positions);
+        let face: f64 = a.iter().sum();
+        let part = |f: &dyn Fn(usize) -> bool| -> f64 {
+            (0..VERTEX_COUNT)
+                .filter(|&v| f(v % TILE_VERTICES))
+                .map(|v| a[v])
+                .sum()
+        };
+        let (low, middle, high) = (part(&|i| i < 32), part(&|i| i == 32), part(&|i| i > 32));
+        assert!(middle < 0.025 * face, "{middle} {face}");
+        assert!((low - high).abs() < 1e-9 * face, "{low} {high}");
+        let ball = 4.0 * std::f64::consts::PI * RADIUS * RADIUS;
+        assert!(total < ball && total > 0.999 * ball, "{total} {ball}");
     }
 }

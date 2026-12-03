@@ -35,7 +35,9 @@
 use crate::camera::Camera;
 use crate::clock::{now_seconds, StepTimes};
 use crate::extract::{CellInputs, ExtractPool, Extraction, SurfaceMesh};
-use crate::farfield::{depth_zero_key, far_frames_with_surfaces, frame_sprite, Sprite};
+use crate::farfield::{
+    depth_zero_key, far_frames_with_surfaces, frame_sprite, FarFieldCell, Sprite,
+};
 use crate::light::{lights_for, merge_frame_emitters, strongest_lights, PointLight};
 use crate::seen::Seen;
 use crate::selector::{SelectJob, Selected, SelectionLayout, Selector};
@@ -1360,6 +1362,24 @@ impl World {
         )
     }
 
+    /// What the far field takes from `frame_id` (`rendering.md` section 7
+    /// item 15): its depth-0 cell's values once that cell is ready, with
+    /// the albedo behind its sprite and the light it reflects replaced by
+    /// the mean its level-0 surface tiles show
+    /// ([`crate::tiles::Surfaces::far_albedo`]) once that exists. Mass,
+    /// emission, radius, and everything else stay the cell's; a frame
+    /// without surface tiles gets its cell's values unchanged.
+    pub fn far_field_cell(&mut self, frame_id: u64) -> Option<FarFieldCell> {
+        let mut cell = match self.cache.state(&depth_zero_key(frame_id)) {
+            Some(CellState::Ready(c)) => c.far_field(),
+            _ => return None,
+        };
+        if let Some(a) = self.surfaces.far_albedo(frame_id) {
+            cell.mean_albedo = a;
+        }
+        Some(cell)
+    }
+
     /// The draw set (see [`CellCache::draw_set`]), its meshes and volumes,
     /// the lights its hot matter makes, and the sprites of far frames, for
     /// a view of `view_px` pixels. Marks the drawn cells as used.
@@ -1509,18 +1529,20 @@ impl World {
         for t in &tiles {
             lit(t.geometry.key.frame_id);
         }
-        let sprites = far
+        let cells: Vec<Option<FarFieldCell>> = far
             .iter()
-            .filter_map(|f| match self.cache.state(&depth_zero_key(f.frame_id)) {
-                Some(CellState::Ready(cell)) => frame_sprite(
+            .map(|f| self.far_field_cell(f.frame_id))
+            .collect();
+        let sprites = (far.iter().zip(&cells))
+            .filter_map(|(f, cell)| {
+                frame_sprite(
                     system,
                     camera,
                     f,
-                    &cell.far_field(),
+                    cell.as_ref()?,
                     &lit(f.frame_id),
                     view_height,
-                ),
-                _ => None,
+                )
             })
             .collect();
         DrawList {
@@ -1736,6 +1758,140 @@ mod tests {
         .unwrap();
         let ready = ReadyCell::new(section);
         (key, FetchOutcome::Decoded(Some(Arc::new(ready))))
+    }
+
+    /// The far view and light (`rendering.md` section 7 item 15): a world
+    /// holding frame `frame_id`'s depth-0 cell, solid with albedo 0.5 in
+    /// every band, and the frame system around it, a 6000 km cube.
+    fn far_world(frame_id: u64) -> (World, FrameSystem) {
+        use gx_core::registry::{Frame, FrameTree, Registry, ROOT_PARENT};
+        let extent = 6.0e6;
+        let key = depth_zero_key(frame_id);
+        let solid = Sample {
+            density: Density::new(3000.0),
+            state: State::Solid,
+            temperature: Kelvin::new(290.0),
+            albedo: [Ratio::new(0.5); 3],
+            roughness: Ratio::new(0.5),
+            attenuation: Attenuation::new(0.0),
+            radiating_temperature: Kelvin::new(290.0),
+            occupancy: Ratio::new(1.0),
+        };
+        let o = -0.5 * extent;
+        let section = Section::new(
+            key,
+            Vec3::new(o, o, o),
+            Meters::new(extent),
+            4,
+            Samples::from_fn(4, |_, _, _| solid),
+        )
+        .unwrap();
+        let mut w = World::new(1);
+        let ready = Arc::new(ReadyCell::new(section));
+        w.complete(key, FetchOutcome::Decoded(Some(ready)), 0.0);
+        let frame = Frame {
+            frame_id,
+            parent_frame_id: ROOT_PARENT,
+            root_extent: Meters::new(extent),
+            max_depth: 0,
+            mass: gx_core::units::Kilograms::new(1.0e20),
+            position: Vec3::zero(),
+            velocity: Vec3::zero(),
+            orientation: gx_core::units::Quat::identity(),
+            angular_velocity: Vec3::zero(),
+            j2: 0.0,
+            reference_radius: Meters::new(0.0),
+            principal_moments: Vec3::zero(),
+        };
+        let reg = Registry::new(gx_core::units::Seconds::new(0.0), vec![frame]).unwrap();
+        let system = FrameSystem::from_tree(FrameTree::from_registries(&[reg]).unwrap());
+        (w, system)
+    }
+
+    #[test]
+    fn the_sprite_and_reflected_light_follow_what_the_tiles_show() {
+        use crate::farfield::{reflected_irradiance, FarFrame};
+        use crate::tiles::far_albedo_tests as t;
+        let (mut w, system) = far_world(t::FRAME);
+        let cell = w.far_field_cell(t::FRAME).expect("the depth-0 cell");
+        assert_eq!(cell.mean_albedo, [0.5; 3], "no tiles yet: the cell's");
+
+        t::half_and_quarter(&mut w.surfaces);
+        let shown = w.far_field_cell(t::FRAME).unwrap();
+        let want = t::half_and_quarter_mean();
+        for (a, want) in shown.mean_albedo.iter().zip(want) {
+            assert!((a - want).abs() < t::COLUMN, "{a} {want}");
+        }
+        // Everything else stays the cell's.
+        assert_eq!((shown.radius, shown.emitter), (cell.radius, cell.emitter));
+
+        // The sprite seen from far away, lit by a white light of another
+        // frame behind the camera: its colour is the mean's.
+        let camera = Camera {
+            frame_id: t::FRAME,
+            position: Vec3::new(0.0, 0.0, 4.0e11),
+            orientation: gx_core::units::Quat::identity(),
+            speed: 1.0,
+            cruise: 1.0,
+            fov_y: crate::camera::FIELD_OF_VIEW_Y,
+        };
+        let light = PointLight {
+            frame_id: 9,
+            position: [0.0, 0.0, 1.0e11],
+            intensity: [1.0e25; 3],
+        };
+        let far = FarFrame {
+            frame_id: t::FRAME,
+            projected_px: 1.0,
+            sprite_weight: 1.0,
+            out_of_reach: true,
+            surface: true,
+        };
+        let sprite = |c: &FarFieldCell| {
+            frame_sprite(&system, &camera, &far, c, &[light], 720.0).expect("a lit sprite")
+        };
+        let lit = sprite(&shown);
+        for b in 1..3 {
+            let ratio = f64::from(lit.radiance[b]) / f64::from(lit.radiance[0]);
+            let want = shown.mean_albedo[b] / shown.mean_albedo[0];
+            assert!((ratio - want).abs() < 1e-5, "{b}: {ratio} {want}");
+        }
+        assert_ne!(lit, sprite(&cell));
+
+        // The light it reflects onto another frame, 1e9 m away beside it,
+        // is the mean's: per band in proportion to it.
+        let other = Vec3::new(1.0e9, 0.0, 0.0);
+        let onto =
+            |c: &FarFieldCell| reflected_irradiance(c.mean_albedo, c.radius, -other, &[light]);
+        let e = onto(&shown);
+        let grey = onto(&cell);
+        for b in 0..3 {
+            let want = grey[b] * shown.mean_albedo[b] / 0.5;
+            assert!((e[b] - want).abs() < 1e-9 * want, "{b}: {} {want}", e[b]);
+        }
+
+        // Hiding the overlay and the sheet returns the base's mean.
+        w.set_hidden_layers([t::PAINT, t::SHEET].into());
+        let base = w.far_field_cell(t::FRAME).unwrap().mean_albedo;
+        for a in base {
+            assert!((a - f64::from(t::DARK) / 255.0).abs() < 1e-6, "{base:?}");
+        }
+        w.set_hidden_layers(Default::default());
+        assert_eq!(w.far_field_cell(t::FRAME), Some(shown));
+    }
+
+    #[test]
+    fn a_frame_without_surface_tiles_keeps_its_cells_values() {
+        let (mut w, _) = far_world(5);
+        let held = match w.cache().state(&depth_zero_key(5)) {
+            Some(CellState::Ready(c)) => c.far_field(),
+            s => panic!("{s:?}"),
+        };
+        assert_eq!(w.far_field_cell(5), Some(held));
+        // Tiles of another frame change nothing here.
+        crate::tiles::far_albedo_tests::half_and_quarter(&mut w.surfaces);
+        assert_eq!(w.far_field_cell(5), Some(held));
+        assert_eq!(w.far_field_cell(6), None, "no depth-0 cell");
     }
 
     #[test]
