@@ -15,11 +15,15 @@
 //! (and through the sheets above, as item 10 lights a point under them),
 //! each cosine floored by [`COSINE_FLOOR`].
 //!
-//! The rest is the GPU's (`render::gpu`, `shaders/inside.wgsl`): the
-//! sheet's top is drawn from beneath into a depth target of its own, and a
-//! full-screen pass multiplies what is drawn by `T(s)` per band and adds
-//! `(1 - T(s)) (albedo / pi) E`, with `s` the distance to the nearer of the
-//! drawn point and the top from beneath along the pixel's line. A frame
+//! The rest is the GPU's (`render::gpu`, `shaders/inside.wgsl`): every
+//! shown sheet of the frame above the camera's (a later layer) is drawn
+//! from beneath, outermost first, multiplying what is beyond it by
+//! `T(s_v)` and adding `(1 - T(s_v)) (albedo / pi) E T(s_l)` with no mirror
+//! term; the sheet's top is drawn from beneath into a depth target of its
+//! own; and a full-screen pass multiplies what is drawn by `T(s)` per
+//! band and adds `(1 - T(s)) (albedo / pi) E`, with `s` the distance to
+//! the nearer of the drawn point and the top from beneath along the
+//! pixel's line. A frame
 //! with the camera outside every sheet does none of it.
 //!
 //! Nothing here moves the camera (`rendering.md` section 8 rule 3).

@@ -14,13 +14,11 @@
 #[path = "common/universe.rs"]
 mod universe;
 
-use gx_core::key::CellKey;
 use gx_core::key::SurfaceKey;
-use gx_core::matter::{Compression, Section};
+use gx_core::matter::Compression;
 use gx_core::registry::ROOT_PARENT;
 use gx_core::sheet::{SheetTile, State};
 use gx_core::surface::{vertex_direction, TILE_QUADS, VERTEX_COUNT};
-use gx_core::units::Meters;
 use gx_core::units::Vec3;
 use renderer::api::Kind;
 use renderer::camera::look_rotation;
@@ -41,6 +39,10 @@ const SOLID_SHEET_MODULE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/example-module-sheet-solid/module.wasm"
 ));
+const AGITATION_MODULE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/example-module-agitation/module.wasm"
+));
 
 /// The root frame.
 const ROOT: u64 = 1;
@@ -53,12 +55,11 @@ const SOLID: usize = 3;
 const HOLED: usize = 4;
 /// Radius of the body's reference ellipsoid, meters.
 const RADIUS: f64 = 1500.0;
-/// The body's root extent, meters: the one the core library's example
-/// sheet modules place their empty cell sections under. A cell section's
-/// geometry must agree with the registry's, empty or not
-/// (`matter-format.md` sections 3.1 and 3.4), so under any other extent
-/// every cell of the body is refused and the view never settles.
-const EXTENT: f64 = 2.0e7;
+/// The body's root extent, meters: not the one the core library's example
+/// sheet and agitation modules place their empty cell sections under. No
+/// cell key is asked of a sheet or an overlay layer (`client-compute.md`
+/// section 2.4), so those sections never reach the client.
+const EXTENT: f64 = 5.0e4;
 
 /// Rough heights between -25 and 25 m.
 fn rough() -> SurfaceSpec {
@@ -137,17 +138,9 @@ fn holed_tile(key: &SurfaceKey) -> Vec<u8> {
     bytes
 }
 
-/// The empty matter section of `key` under the body's extent: what a
-/// sheet layer answers a cell key with (`client-compute.md` section 2.2).
-fn empty_cell(key: &CellKey) -> Vec<u8> {
-    let g = key.geometry(Meters::new(EXTENT));
-    let s = Section::empty(*key, g.origin, g.edge).expect("an empty section");
-    gx_core::matter::encode(&s, Compression::None)
-}
-
 /// The holed sheet as a stored sheet layer.
 fn holed_sheet() -> MockLayer {
-    let mut l = stored_layer("sheet-c", 4, SectionMaker(Arc::new(empty_cell)));
+    let mut l = stored_layer("sheet-c", 4, SectionMaker(Arc::new(|_| Vec::new())));
     l.sheet = true;
     l.attachment = Attachment::Frames(vec![BODY]);
     l.stored_surfaces = Some(SurfaceMaker(Arc::new(holed_tile)));
@@ -166,6 +159,18 @@ fn start(sheets: bool) -> Universe {
         Vec::new()
     };
     Universe::start_with(bodies(), extra)
+}
+
+/// The example agitation module as an overlay layer targeting the fluid
+/// sheet, computed by the client. Its id sorts after every other layer's.
+fn agitation_overlay() -> MockLayer {
+    let mut l = stored_layer("z-agitation", 4, SectionMaker(Arc::new(|_| Vec::new())));
+    l.module = AGITATION_MODULE.to_vec();
+    l.stored = None;
+    l.overlay = true;
+    l.target = Some("sheet-a".into());
+    l.attachment = Attachment::Frames(vec![BODY]);
+    l
 }
 
 /// Shows only the sheet layers of `shown`.
@@ -383,4 +388,56 @@ fn a_view_with_sheets_settles() {
         .tiles
         .iter()
         .any(|t| (t.tile.geometry.sheets.iter()).any(|m| m.layer == HOLED)));
+}
+
+#[test]
+fn cells_of_sheet_and_overlay_layers_are_never_asked() {
+    // The example sheet and agitation modules place their empty cell
+    // sections under an extent other than the body's: were a cell key asked
+    // of them, every cell of the body would be refused and the view would
+    // never settle (`client-compute.md` section 2.4).
+    let mut layers = vec![
+        module_sheet("sheet-a", SHEET_MODULE),
+        module_sheet("sheet-b", SOLID_SHEET_MODULE),
+        holed_sheet(),
+    ];
+    layers.push(agitation_overlay());
+    let mut u = Universe::start_with(bodies(), layers);
+    show(&mut u, &[FLUID, SOLID, HOLED]);
+    over(&mut u, [1.0, 0.15, 0.1], 600.0);
+    u.settle();
+    assert!(sheets_in(&mut u, &[FLUID, SOLID, HOLED]));
+    // The body's cells arrived.
+    let cells = (u.world.cache().ready_cells())
+        .filter(|(k, _)| k.frame_id == BODY)
+        .count();
+    assert!(cells > 0, "the body's cells arrived");
+    let (_, _, scene) = u.drawn();
+    assert!(!scene.tiles.is_empty());
+
+    // No cell key was read for a sheet or an overlay layer, and nothing was
+    // refused an upload. A plain layer's cells were read as before.
+    let build = u.hub.build();
+    let plan = renderer::plan::Plan::new(build.clone(), u.hub.origin_utc_ms().unwrap_or(0));
+    let hinted = u.hub.hinted();
+    let mut plain = 0;
+    for (address, key) in &hinted {
+        if !matches!(key, gx_core::key::ChunkKey::Cell(_)) {
+            continue;
+        }
+        for l in &build.layers {
+            let a = gx_core::address::to_hex(&plan.job(l, *key).unwrap().address);
+            if a != *address {
+                continue;
+            }
+            assert!(
+                !l.sheet && !l.overlay,
+                "cell {key} read for layer {:?}",
+                l.layer
+            );
+            plain += 1;
+        }
+    }
+    assert!(plain > 0, "a plain layer's cells are read");
+    assert_eq!(u.hub.counts().uploads_refused, 0);
 }

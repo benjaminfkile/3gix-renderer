@@ -31,7 +31,8 @@
 // multiply it by T(s_v) when they are drawn). A tile without shown sheets
 // is drawn by vs_tile and fs_surface exactly as before. While the camera
 // is inside a sheet, its top is also drawn from beneath by fs_sheet_beneath
-// (depth only) for shaders/inside.wgsl.
+// (depth only) for shaders/inside.wgsl, and every shown sheet above it
+// from beneath by fs_sheet_overhead_through and fs_sheet_overhead.
 //
 // Radiance leaving a surface point toward the camera, per band:
 //
@@ -558,6 +559,56 @@ fn fs_sheet_beneath(in: SheetOut) {
     if in.presence < 0.5 {
         discard;
     }
+}
+
+// A shown sheet above the camera's own while the camera is inside a
+// sheet (src/inside.rs, rendering.md section 7 item 14), seen from
+// beneath, front faces culled, drawn outermost first. The first draw
+// multiplies what is beyond it by T(s_v); the second adds its matter:
+//
+//   (1 - T(s_v)) (albedo / pi) E T(s_l)
+//
+// E the lights' irradiance at its top through the sheets above it (tau),
+// T(s_l) the light's path across the sheet, s_v and s_l with the floor
+// COSINE_FLOOR. No mirror term.
+fn beneath_cosine(in: SheetOut) -> f32 {
+    return -dot(normalize(in.normal), normalize(-in.rel));
+}
+
+@fragment
+fn fs_sheet_overhead_through(in: SheetOut) -> @location(0) vec4<f32> {
+    if in.presence < 0.5 {
+        discard;
+    }
+    return vec4<f32>(view_transmittance(in, beneath_cosine(in)), 1.0);
+}
+
+@fragment
+fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
+    if in.presence < 0.5 {
+        discard;
+    }
+    let n = normalize(in.normal);
+    let opacity = vec3<f32>(1.0) - view_transmittance(in, beneath_cosine(in));
+    // The optical depth along the normal from the lights' side to its
+    // underside: the sheets above, then the sheet itself.
+    let tau = in.depth_above + in.extinction * max(in.thickness, 0.0);
+    var e = vec3<f32>(0.0);
+    let count = min(globals.counts.x, MAX_LIGHTS);
+    for (var i = 0u; i < count; i++) {
+        let to_light = model.lights[i].xyz - in.rel;
+        let d2 = dot(to_light, to_light);
+        if d2 <= 0.0 {
+            continue;
+        }
+        let ndl = dot(n, to_light * inverseSqrt(d2));
+        if ndl <= 0.0 {
+            continue;
+        }
+        e += globals.lights[i].intensity.rgb / d2 * ndl * exp(-tau / max(ndl, COSINE_FLOOR));
+    }
+    let color = opacity * in.albedo / PI * e;
+    return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
 }
 
 struct TileBelowIn {

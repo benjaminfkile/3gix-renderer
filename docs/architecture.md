@@ -408,9 +408,12 @@ layer's `maxDepth` (`protocol::frame_system_from_registries`).
 
 **Deciding from the build** (`plan::Plan`, no I/O). For each key and layer:
 `empty` when the layer is not attached to the key's frame, when an
-exclusive layer of another id owns the frame and this layer is not an
-overlay, or when the depth (a surface tile's level) exceeds the layer's max
-depth for the frame (the registry key is never `empty`); an unshared layer
+exclusive layer of another id owns the frame and this layer is neither an
+overlay nor a sheet layer, when the depth (a surface tile's level) exceeds
+the layer's max depth for the frame, or when the key is a cell key and the
+layer is an overlay or a sheet layer (such a cell is never read, computed,
+uploaded, or waited for, and the mock hub applies the same rule); the
+registry key and frame keys are never `empty`; an unshared layer
 is computed and kept; otherwise the address of
 `protocol::BuildDescription::layer_job` at the span of the drawn moment
 (clamped between the origin and the hub's now). An epoch layer's manifest
@@ -708,9 +711,10 @@ drawn tiles (`inside::view`): along the camera's direction from each
 frame's origin with drawn sheets, the finest drawn tile there gives the
 base and each shown sheet's top (rhythms included, agitation not), and
 the camera is inside the sheet it is below the top of, above what is
-below, where present. `render::gpu` then draws that sheet's top from
-beneath into its own depth target and runs `shaders/inside.wgsl` after
-the sprites (`docs/shading.md`, "Inside a sheet"). `Scene::inside` is
+below, where present. `render::gpu` then draws every shown sheet of the
+frame above it from beneath over the radiance target, outermost first,
+draws that sheet's top from beneath into its own depth target, and runs
+`shaders/inside.wgsl` after the sprites (`docs/shading.md`, "Inside a sheet"). `Scene::inside` is
 `None` outside every sheet, and the frame is drawn as before.
 
 An arrived tile is held built (its geometry and decoded sheets) or
