@@ -14,11 +14,13 @@
 #[path = "common/universe.rs"]
 mod universe;
 
+use gx_core::key::CellKey;
 use gx_core::key::SurfaceKey;
-use gx_core::matter::Compression;
+use gx_core::matter::{Compression, Section};
 use gx_core::registry::ROOT_PARENT;
 use gx_core::sheet::{SheetTile, State};
 use gx_core::surface::{vertex_direction, TILE_QUADS, VERTEX_COUNT};
+use gx_core::units::Meters;
 use gx_core::units::Vec3;
 use renderer::api::Kind;
 use renderer::camera::look_rotation;
@@ -51,6 +53,12 @@ const SOLID: usize = 3;
 const HOLED: usize = 4;
 /// Radius of the body's reference ellipsoid, meters.
 const RADIUS: f64 = 1500.0;
+/// The body's root extent, meters: the one the core library's example
+/// sheet modules place their empty cell sections under. A cell section's
+/// geometry must agree with the registry's, empty or not
+/// (`matter-format.md` sections 3.1 and 3.4), so under any other extent
+/// every cell of the body is refused and the view never settles.
+const EXTENT: f64 = 2.0e7;
 
 /// Rough heights between -25 and 25 m.
 fn rough() -> SurfaceSpec {
@@ -70,13 +78,13 @@ fn rough() -> SurfaceSpec {
 
 /// The root, the body, and a light.
 fn bodies() -> Vec<Body> {
-    let mut body = Body::new(BODY, ROOT, 8000.0, 1.0e3, [0.0; 3]);
+    let mut body = Body::new(BODY, ROOT, EXTENT, 1.0e3, [0.0; 3]);
     body.matter = Matter::Solid(0.5 * RADIUS);
     body.surface = Some(rough());
     let mut light = Body::new(7, ROOT, 4000.0, 1.0, [9000.0, 2000.0, 9000.0]);
     light.matter = Matter::Hot(1000.0, 7000.0);
     vec![
-        Body::new(ROOT, ROOT_PARENT, 1.0e6, 0.0, [0.0; 3]),
+        Body::new(ROOT, ROOT_PARENT, 10.0 * EXTENT, 0.0, [0.0; 3]),
         body,
         light,
     ]
@@ -129,9 +137,17 @@ fn holed_tile(key: &SurfaceKey) -> Vec<u8> {
     bytes
 }
 
+/// The empty matter section of `key` under the body's extent: what a
+/// sheet layer answers a cell key with (`client-compute.md` section 2.2).
+fn empty_cell(key: &CellKey) -> Vec<u8> {
+    let g = key.geometry(Meters::new(EXTENT));
+    let s = Section::empty(*key, g.origin, g.edge).expect("an empty section");
+    gx_core::matter::encode(&s, Compression::None)
+}
+
 /// The holed sheet as a stored sheet layer.
 fn holed_sheet() -> MockLayer {
-    let mut l = stored_layer("sheet-c", 4, SectionMaker(Arc::new(|_| Vec::new())));
+    let mut l = stored_layer("sheet-c", 4, SectionMaker(Arc::new(empty_cell)));
     l.sheet = true;
     l.attachment = Attachment::Frames(vec![BODY]);
     l.stored_surfaces = Some(SurfaceMaker(Arc::new(holed_tile)));
@@ -214,38 +230,27 @@ fn kinds(img: &RadianceImage) -> Kinds {
     k
 }
 
-/// Settles `u` with the sheet layers `shown` arrived for every drawn
-/// tile, and renders what it draws: the radiance, the frame's stats, and
-/// the scene.
+/// Whether every drawn tile of `u` holds the tiles of the sheet layers
+/// `shown`, empty or not.
+fn sheets_in(u: &mut Universe, shown: &[usize]) -> bool {
+    let (_, _, scene) = u.drawn();
+    (scene.tiles.iter()).all(|t| {
+        let held = u.world.surfaces().sheets(&t.tile.geometry.key);
+        shown.iter().all(|l| held.iter().any(|(h, _)| h == l))
+    })
+}
+
+/// Settles `u` ([`Universe::settle`]: the view's `settled`, which waits
+/// for every wanted tile's shown sheet tiles), checks that the sheet
+/// layers `shown` arrived for every drawn tile, and renders what it
+/// draws: the radiance, the frame's stats, and the scene.
 fn picture(
     u: &mut Universe,
     headless: &mut Headless,
     shown: &[usize],
 ) -> (RadianceImage, FrameStats, Scene) {
-    // The surface selection settled for several ticks in a row: every
-    // drawn tile with what it waits for. (The whole view's `ready` also
-    // waits on the computed layers' uploads, which this does not need.)
-    let start = std::time::Instant::now();
-    let mut still = 0;
-    while still < 20 {
-        u.tick();
-        // A sheet layer shown again arrives after its tiles are drawn.
-        let (_, _, scene) = u.drawn();
-        let sheets_in = (scene.tiles.iter()).all(|t| {
-            let held = u.world.surfaces().sheets(&t.tile.geometry.key);
-            shown.iter().all(|l| held.iter().any(|(h, _)| h == l))
-        });
-        still = if u.world.surfaces().settled() && sheets_in {
-            still + 1
-        } else {
-            0
-        };
-        assert!(
-            start.elapsed().as_secs() < 120,
-            "the surfaces never settled"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    u.settle();
+    assert!(sheets_in(u, shown), "settled before the sheets arrived");
     let (_, _, scene) = u.drawn();
     assert!(
         !scene.tiles.is_empty(),
@@ -355,4 +360,27 @@ fn the_solid_sheet_lies_over_the_fluid_one() {
     // The solid sheet lets no light through: the base and the fluid
     // sheet under it are left out.
     assert!(stats.hidden_below > 0, "{stats:?}");
+}
+
+#[test]
+fn a_view_with_sheets_settles() {
+    // Computed sheets (the two example modules) and a stored one, all
+    // shown: the view settles once every drawn tile holds all three.
+    let mut u = start(true);
+    show(&mut u, &[FLUID, SOLID, HOLED]);
+    over(&mut u, [1.0, 0.15, 0.1], 600.0);
+    u.settle();
+    assert!(sheets_in(&mut u, &[FLUID, SOLID, HOLED]));
+    let (_, _, scene) = u.drawn();
+    assert!(!scene.tiles.is_empty());
+    // A computed sheet shows.
+    assert!(scene
+        .tiles
+        .iter()
+        .any(|t| (t.tile.geometry.sheets.iter()).any(|m| m.layer == FLUID)));
+    // The stored sheet shows.
+    assert!(scene
+        .tiles
+        .iter()
+        .any(|t| (t.tile.geometry.sheets.iter()).any(|m| m.layer == HOLED)));
 }

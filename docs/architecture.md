@@ -619,8 +619,15 @@ Sheets are drawn opaque for now (`vs_sheet` and `fs_sheet` in
 `shaders/surface.wgsl`): after every base, in layer order, depth tested
 and written, lit as the base, discarded where the morphed presence is
 below one half, with the tile's own index range, so they follow every
-quarter and part fallback. A tile's bounds hold its sheets' tops, hidden
-ones too (`sheet_mesh::include_sheets`). Where a sheet is present at
+quarter and part fallback. A tile's drawn bounds hold the tops of its
+shown sheets only (`tiles::TileGeometry::drawn_bounds`, `rendering.md`
+7.7 and 7.9): a compact tile keeps each sheet's top box
+(`sheet_mesh::top_bounds`, worked out when the tile is decoded) and its
+summary is widened by the shown ones, so hiding every sheet layer
+selects exactly the tiles of a build without them. The base heights
+that tell what is below a sheet are kept only by a tile decoded with a
+sheet layer's section (`tiles::TileGeometry::under_sheets`); any other
+tile holds the bytes it held before sheets. Where a sheet is present at
 every vertex, own and parent, and hides what is below it
 (`gx_core::sheet::hides`) at every vertex, the base and the lower sheets
 are left out (`rendering.md` 7.11), counted as `FrameStats::hidden_below`.

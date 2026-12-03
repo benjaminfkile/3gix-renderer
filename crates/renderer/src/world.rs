@@ -1322,6 +1322,30 @@ impl World {
             && self.cache.pinned().all(|k| self.arrived(k))
     }
 
+    /// What keeps [`World::ready`] false, for logs: the first unmet
+    /// condition, or `None` when ready.
+    pub fn unready(&self) -> Option<&'static str> {
+        if !self.extraction_idle() {
+            Some("extracting")
+        } else if !self.surfaces.settled() {
+            Some("surface tiles")
+        } else if self.arrived_since_selection {
+            Some("arrivals since the last selection")
+        } else if self.cache.outstanding() != 0 {
+            Some("cells outstanding")
+        } else if self.cache.refreshing() != 0 {
+            Some("cells asked again after a build switch")
+        } else if !self.cache.at_target() {
+            Some("selection not at its target")
+        } else if !self.cache.selection().iter().all(|s| self.drawable(&s.key)) {
+            Some("selection not drawable")
+        } else if !self.cache.pinned().all(|k| self.arrived(k)) {
+            Some("pinned cells")
+        } else {
+            None
+        }
+    }
+
     /// Whether a cell is `Ready` or `Empty`.
     fn arrived(&self, key: &CellKey) -> bool {
         matches!(

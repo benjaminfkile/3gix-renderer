@@ -372,7 +372,8 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
         let a = tile.anchor.position;
         let offset = camera.relative(system, Vec3::new(a[0], a[1], a[2]), frame);
         let cam = camera_in(system, camera, frame);
-        nearest = nearest.min(box_distance(cam, g.bounds.0, g.bounds.1));
+        let (lo, hi) = g.drawn_bounds();
+        nearest = nearest.min(box_distance(cam, lo, hi));
         let mut lights = [[0.0; 3]; MAX_LIGHTS];
         for (slot, l) in lights.iter_mut().zip(draw.lights_of(frame)) {
             *slot = l.position;

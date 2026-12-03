@@ -1967,6 +1967,32 @@ fn check(
     }
 }
 
+/// `module` with a custom section (WebAssembly section id 0, ignored when
+/// the module runs) named `gx-mock-layer` holding `id`: the same code
+/// under another hash, so each layer's sections have their own addresses.
+pub fn named_module(mut module: Vec<u8>, id: &str) -> Vec<u8> {
+    fn leb(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    let name = b"gx-mock-layer";
+    let mut body = Vec::new();
+    leb(name.len(), &mut body);
+    body.extend_from_slice(name);
+    body.extend_from_slice(id.as_bytes());
+    module.push(0);
+    leb(body.len(), &mut module);
+    module.extend(body);
+    module
+}
+
 /// A module that answers every request with `section` and reads no
 /// sources: for a layer attached to no frames, which is only ever directed
 /// for the registry key, `section` is that layer's registry. It has no
@@ -2030,12 +2056,15 @@ pub fn registry_layer(id: &str, registry: &[u8]) -> MockLayer {
 /// A layer on every frame, filled to `max_depth`, whose every cell section
 /// is stored already and made by `make` on its first read
 /// ([`MockLayer::stored`]). Its module answers only the registry key, with
-/// an empty registry.
+/// an empty registry, and names the layer ([`named_module`]): a section's
+/// address is made from its module, not its layer (`client-compute.md`
+/// section 3), so two stored layers with one module would store their
+/// different sections at one address.
 pub fn stored_layer(id: &str, max_depth: u8, make: SectionMaker) -> MockLayer {
     let empty = gx_core::registry::encode(&gx_core::registry::Registry::empty());
     MockLayer {
         id: id.into(),
-        module: registry_module(&empty),
+        module: named_module(registry_module(&empty), id),
         manifest: None,
         attachment: Attachment::All,
         exclusive: false,

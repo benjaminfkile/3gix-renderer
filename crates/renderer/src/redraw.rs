@@ -300,7 +300,7 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
         {
             return Some("tile");
         }
-        let (lo, hi) = gb.bounds;
+        let (lo, hi) = gb.drawn_bounds();
         let p = b.tile.anchor.position;
         let rho = (0..8)
             .map(|c| {
