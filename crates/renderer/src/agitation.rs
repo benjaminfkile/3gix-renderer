@@ -181,8 +181,8 @@ pub fn displaced_from(quad: f64) -> i32 {
 }
 
 /// The nominal quad length of a tile at level `level` of a frame whose
-/// reference ellipsoid has equatorial radius `a`: a quarter of the
-/// equator over `2^level` tiles of 64 quads. One value per level, so a
+/// reference ellipsoid has radius `a` in frame x and y: a quarter of the
+/// circle of that radius over `2^level` tiles of 64 quads. One value per level, so a
 /// tile and its parent's neighbor agree on the bands they displace.
 pub fn quad_length(a: f64, level: u8) -> f64 {
     0.5 * std::f64::consts::PI * a / (64.0 * f64::from(1u32 << level.min(31)))
@@ -270,7 +270,7 @@ pub fn gravity_at(p: [f64; 3], mass: f64) -> f64 {
 }
 
 /// The gravity a frame's agitation uses everywhere: its own at the point
-/// of its reference ellipsoid's equator on its first axis (`radius_xy`
+/// of its reference ellipsoid on its first axis (`radius_xy`
 /// `a`). One value per frame, so a vertex shared by two tiles moves
 /// identically in both.
 pub fn frame_gravity(mass: f64, a: f64) -> f64 {

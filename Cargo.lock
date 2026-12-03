@@ -1119,7 +1119,6 @@ dependencies = [
 [[package]]
 name = "gx-core"
 version = "0.1.0"
-source = "git+https://github.com/benjaminfkile/3gix-core?branch=grunt#57e030f00d3aad406c17cd02c6ffbd11687af8ba"
 dependencies = [
  "wasm-bindgen",
  "zstd",
