@@ -16,9 +16,12 @@
 //! 3. the sprite pass: far field point sprites with `shaders/sprite.wgsl`,
 //!    added to the target, tested against the surface depth;
 //!    then, only while the camera is inside a sheet ([`crate::inside`],
-//!    `rendering.md` section 7 item 14), that sheet's top drawn from
-//!    beneath into a depth target of its own (`fs_sheet_beneath`) and the
-//!    full-screen pass of `shaders/inside.wgsl` over the target;
+//!    `rendering.md` section 7 item 14), every shown sheet above it drawn
+//!    from beneath over the target, outermost first
+//!    (`fs_sheet_overhead_through`, `fs_sheet_overhead`), that sheet's top
+//!    drawn from beneath into a depth target of its own
+//!    (`fs_sheet_beneath`), and the full-screen pass of
+//!    `shaders/inside.wgsl` over the target;
 //! 4. the exposure compute passes of `shaders/exposure.wgsl`: log-average
 //!    luminance and adaptation;
 //! 5. the display pass into the color target (a window surface or the
@@ -578,6 +581,13 @@ pub struct Renderer {
     /// [`Self::beneath_pipeline`] for a mesh whose top the agitation
     /// pattern moves.
     agitated_beneath_pipeline: wgpu::RenderPipeline,
+    /// Every shown sheet above the camera's own seen from beneath while
+    /// the camera is inside a sheet (`crate::inside`): what is beyond it
+    /// times `T(s_v)`, then its matter added.
+    overhead_pipelines: [wgpu::RenderPipeline; 2],
+    /// [`Self::overhead_pipelines`] for a mesh whose top the agitation
+    /// pattern moves.
+    agitated_overhead_pipelines: [wgpu::RenderPipeline; 2],
     /// The full-screen pass inside a sheet (`shaders/inside.wgsl`): its
     /// bind group layout, what is drawn times `T(s)`, the sheet's matter
     /// added, and its uniform ([`InsideGpu`]).
@@ -1103,73 +1113,78 @@ impl Renderer {
         // same pipelines with `vs_sheet_agitated` (`crate::agitation`),
         // so no other mesh runs the pattern.
         // `blend` `None`: depth only, the top seen from beneath
-        // (`fs_sheet_beneath`, `crate::inside`), front faces culled.
-        let sheet_like = |label: &str, vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
-            let color = blend.map(|blend| wgpu::ColorTargetState {
-                format: RADIANCE_FORMAT,
-                blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            });
-            let targets: &[Option<wgpu::ColorTargetState>] = if color.is_some() {
-                std::slice::from_ref(&color)
-            } else {
-                &[]
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&sheet_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &surface_shader,
-                    entry_point: Some(vs),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<SheetGpuVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3,
-                            1 => Float32x3,
-                            2 => Float32x3,
-                            3 => Float32x3,
-                            4 => Float32x3,
-                            5 => Float32,
-                            6 => Uint32,
-                            7 => Float32x4,
-                            8 => Float32x4,
-                            9 => Float32x3,
-                            10 => Float32x3,
-                            11 => Float32x3,
-                            12 => Float32,
-                            13 => Float32x3,
-                            14 => Float32x4,
-                            15 => Float32x4
-                        ],
-                    })],
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(if blend.is_some() {
-                        wgpu::Face::Back
-                    } else {
-                        wgpu::Face::Front
+        // (`fs_sheet_beneath`, `crate::inside`). `beneath`: front faces
+        // culled, the top seen from beneath (that and the sheets overhead,
+        // `fs_sheet_overhead_through` and `fs_sheet_overhead`).
+        let sheet_like =
+            |label: &str, vs: &str, fs: &str, blend: Option<wgpu::BlendState>, beneath: bool| {
+                let color = blend.map(|blend| wgpu::ColorTargetState {
+                    format: RADIANCE_FORMAT,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                });
+                let targets: &[Option<wgpu::ColorTargetState>] = if color.is_some() {
+                    std::slice::from_ref(&color)
+                } else {
+                    &[]
+                };
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&sheet_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &surface_shader,
+                        entry_point: Some(vs),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<SheetGpuVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![
+                                0 => Float32x3,
+                                1 => Float32x3,
+                                2 => Float32x3,
+                                3 => Float32x3,
+                                4 => Float32x3,
+                                5 => Float32,
+                                6 => Uint32,
+                                7 => Float32x4,
+                                8 => Float32x4,
+                                9 => Float32x3,
+                                10 => Float32x3,
+                                11 => Float32x3,
+                                12 => Float32,
+                                13 => Float32x3,
+                                14 => Float32x4,
+                                15 => Float32x4
+                            ],
+                        })],
+                        compilation_options: Default::default(),
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: Some(if beneath {
+                            wgpu::Face::Front
+                        } else {
+                            wgpu::Face::Back
+                        }),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(depth_test.clone()),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &surface_shader,
+                        entry_point: Some(fs),
+                        targets,
+                        compilation_options: Default::default(),
                     }),
-                    ..Default::default()
-                },
-                depth_stencil: Some(depth_test.clone()),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &surface_shader,
-                    entry_point: Some(fs),
-                    targets,
-                    compilation_options: Default::default(),
-                }),
-                cache: None,
-                multiview_mask: None,
-            })
+                    cache: None,
+                    multiview_mask: None,
+                })
+            };
+        let through = |label: &str, vs: &str| {
+            sheet_like(label, vs, "fs_sheet_through", Some(MULTIPLY_BLEND), false)
         };
-        let through =
-            |label: &str, vs: &str| sheet_like(label, vs, "fs_sheet_through", Some(MULTIPLY_BLEND));
-        let own_terms = |label: &str, vs: &str| sheet_like(label, vs, "fs_sheet", Some(ADD_BLEND));
+        let own_terms =
+            |label: &str, vs: &str| sheet_like(label, vs, "fs_sheet", Some(ADD_BLEND), false);
         let sheet_through_pipeline = through("sheets: what is below", "vs_sheet");
         let sheet_pipeline = own_terms("sheets: own terms", "vs_sheet");
         let agitated_through_pipeline =
@@ -1180,13 +1195,27 @@ impl Renderer {
             "vs_sheet",
             "fs_sheet_beneath",
             None,
+            true,
         );
         let agitated_beneath_pipeline = sheet_like(
             "agitated sheets: top from beneath",
             "vs_sheet_agitated",
             "fs_sheet_beneath",
             None,
+            true,
         );
+        // The sheets above the camera's own seen from beneath while the
+        // camera is inside a sheet (`crate::inside`): what is beyond, then
+        // their matter, with and without the agitation pattern.
+        let overhead = |label: &str, vs: &str| {
+            [
+                ("fs_sheet_overhead_through", MULTIPLY_BLEND),
+                ("fs_sheet_overhead", ADD_BLEND),
+            ]
+            .map(|(fs, blend)| sheet_like(label, vs, fs, Some(blend), true))
+        };
+        let overhead_pipelines = overhead("sheets overhead", "vs_sheet");
+        let agitated_overhead_pipelines = overhead("agitated sheets overhead", "vs_sheet_agitated");
         // The view from inside a sheet (`crate::inside`): a full-screen
         // pass reading both depths, drawn twice (what is drawn times
         // `T(s)`, then the sheet's matter added).
@@ -1565,6 +1594,8 @@ impl Renderer {
             agitated_pipeline,
             beneath_pipeline,
             agitated_beneath_pipeline,
+            overhead_pipelines,
+            agitated_overhead_pipelines,
             inside_layout,
             inside_through_pipeline,
             inside_pipeline,
@@ -1814,8 +1845,105 @@ impl Renderer {
             .resize_view(width as f32, height as f32, &self.queue);
     }
 
+    /// Every shown sheet of the camera's frame above the sheet holding the
+    /// camera (a later layer), seen from beneath (`rendering.md` section 7
+    /// item 14): outermost first, each tested against and writing the
+    /// surface pass's depth, multiplies what is beyond it by `T(s_v)` and
+    /// adds its matter (`fs_sheet_overhead_through`, `fs_sheet_overhead`).
+    /// Nothing is drawn when no sheet lies above.
+    fn draw_overhead(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        inside: &crate::inside::InsideView,
+        rhythm_at: &[Vec<(u32, bool)>],
+    ) {
+        let mut above: Vec<usize> = (scene.tiles.iter())
+            .filter(|t| t.tile.geometry.key.frame_id == inside.frame_id)
+            .flat_map(|t| t.tile.geometry.sheets.iter().map(|m| m.layer))
+            .filter(|&l| l > inside.layer)
+            .collect();
+        if above.is_empty() {
+            return;
+        }
+        above.sort_unstable_by(|a, b| b.cmp(a));
+        above.dedup();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sheets overhead"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.radiance,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.surface_bind, &[]);
+        pass.set_index_buffer(self.tile_indices.slice(..), wgpu::IndexFormat::Uint32);
+        let first_tile = scene.surfaces.len();
+        for layer in above {
+            for (i, draw) in scene.tiles.iter().enumerate() {
+                let t = &draw.tile;
+                if t.geometry.key.frame_id != inside.frame_id {
+                    continue;
+                }
+                let copy = (
+                    t.geometry.key,
+                    std::sync::Arc::as_ptr(&t.geometry) as usize,
+                    t.anchor.generation,
+                );
+                let Some(g) = self.tiles.get(&copy) else {
+                    continue;
+                };
+                let range = t.indices.start.min(self.tile_index_count)
+                    ..t.indices.end.min(self.tile_index_count);
+                let sheets = t.geometry.sheets.iter().zip(&g.sheets);
+                for (n, (m, buffer)) in sheets.enumerate() {
+                    if m.layer != layer {
+                        continue;
+                    }
+                    pass.set_bind_group(
+                        1,
+                        &self.model_bind,
+                        &[((first_tile + i) as u64 * MODEL_STRIDE) as u32],
+                    );
+                    let (entry, agitated) = rhythm_at[i][n];
+                    pass.set_bind_group(
+                        2,
+                        &self.rhythm_bind,
+                        &[(u64::from(entry) * RHYTHM_STRIDE) as u32],
+                    );
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    let pipelines = if agitated {
+                        &self.agitated_overhead_pipelines
+                    } else {
+                        &self.overhead_pipelines
+                    };
+                    for p in pipelines {
+                        pass.set_pipeline(p);
+                        pass.draw_indexed(range.clone(), 0, 0..1);
+                    }
+                }
+            }
+        }
+    }
+
     /// The view from inside a sheet (`crate::inside`, `rendering.md`
-    /// section 7 item 14), after the sprites: the sheet's top drawn from
+    /// section 7 item 14), after the sprites: every shown sheet above it
+    /// from beneath ([`Self::draw_overhead`]), the sheet's top drawn from
     /// beneath into its own depth target, then `shaders/inside.wgsl` over
     /// the radiance target. `rhythm_at` is the render's rhythm entry of
     /// each tile's sheets.
@@ -1855,6 +1983,7 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.inside_uniform, 0, bytemuck::bytes_of(&u));
+        self.draw_overhead(encoder, scene, inside, rhythm_at);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sheet top from beneath"),

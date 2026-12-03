@@ -231,9 +231,7 @@ then reads both depths: `s` is the distance along the pixel's line to
 the nearer of the drawn point and the top from beneath, so what lies in
 the sheet (the base, lower sheets, the top itself) is seen across the
 distance to it and what lies beyond the top (a light, other matter,
-empty space) across the distance to the top. A higher sheet's top faces
-away from a camera below it and is culled, so it does not show from
-beneath. It is drawn twice with
+empty space) across the distance to the top. It is drawn twice with
 the sheets' blending: the target times `T(s)`, then `(1 - T(s)) (a / pi)
 E` added. A line that meets neither ends inside the sheet. The top seen
 from beneath adds no mirror term. An opaque sheet gives its albedo lit by
@@ -241,6 +239,26 @@ nothing (`E` is 0 under any depth). With the camera outside every sheet
 none of this runs and nothing is allocated for it. The camera is never
 moved, slowed, or stopped by a sheet. Checked headless by
 `tests/sheets_inside.rs`.
+
+Sheets overhead. Before that, every shown sheet of the same frame with a
+later layer than the camera's sheet is drawn from beneath over the
+radiance target (front faces culled, tested against and writing the
+surface pass's depth, discarded where not present), outermost layer
+first, twice with the sheets' blending (`fs_sheet_overhead_through`,
+then `fs_sheet_overhead` in `shaders/surface.wgsl`):
+
+```
+L = T(s_v) L_beyond + (1 - T(s_v)) (a / pi) E',   s_v = d / max(-n . v, c)
+E' = sum over lights of I / d_l^2 * (n . l) * exp(-(tau + k d) / max(n . l, c))
+```
+
+with `d` the sheet's thickness, `tau` the optical depth of the shown
+sheets above it, so `E'` is the light that crossed it from the lights'
+side (`E T(s_l)`). No mirror term and no emission (item 14 names
+neither). An opaque sheet overhead hides what is beyond it and shows
+dark. The camera's own sheet then applies the rule above over the length
+to the nearest thing drawn. Checked headless by
+`tests/sheets_overhead.rs`.
 
 ## Float target
 
@@ -343,9 +361,10 @@ matter.
    depth buffer, no depth writes).
 3. Sprite pass: far field sprites, added, tested against the surface depth,
    no depth writes.
-   Only while the camera is inside a sheet: that sheet's top from
-   beneath into its own depth target, then the view from inside the sheet
-   over the radiance target (below).
+   Only while the camera is inside a sheet: every shown sheet above it
+   from beneath over the radiance target, that sheet's top from beneath
+   into its own depth target, then the view from inside the sheet over
+   the radiance target (below).
 4. Exposure compute passes (the reduction runs for a fixed exposure too,
    the adaptation does not).
 5. Display pass: the tone-mapped radiance as a full-screen triangle, then

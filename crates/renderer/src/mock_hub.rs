@@ -776,6 +776,12 @@ impl MockHub {
         })
     }
 
+    /// Every read named through [`MockHub::read_hint`] so far: the key read
+    /// at each address (hex), by address.
+    pub fn hinted(&self) -> BTreeMap<String, ChunkKey> {
+        self.state.hints.lock().expect("hints").clone()
+    }
+
     /// Names every cell and surface tile of `frames` down to `depth` to
     /// storage ahead, as [`MockHub::read_hint`] would one by one: for a
     /// client the test cannot reach to set the hint on (one made by
@@ -1397,9 +1403,11 @@ fn is_empty_for(l: &MockLayer, key: &ChunkKey, exclusive: &BTreeMap<u64, &str>) 
 }
 
 /// `true` when layer `l` is `empty` for `key` by the rule of
-/// `client-compute.md` section 2.4 alone.
+/// `client-compute.md` section 2.4 alone: a cell key is `empty` for an
+/// overlay or a sheet layer.
 fn is_empty_for_layer(l: &MockLayer, key: &ChunkKey, exclusive: &BTreeMap<u64, &str>) -> bool {
     let placed = match key {
+        ChunkKey::Cell(_) if l.overlay || l.sheet => return true,
         ChunkKey::Cell(cell) => Some((cell.frame_id, cell.depth)),
         ChunkKey::Surface(t) => Some((t.frame_id, t.level)),
         ChunkKey::Registry | ChunkKey::Frame(_) => None,
