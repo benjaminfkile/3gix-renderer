@@ -85,6 +85,12 @@ impl Controls {
         }
     }
 
+    /// Lets go of every held key and the look button.
+    pub fn release(&mut self) {
+        self.flight = FlightInput::default();
+        self.looking = false;
+    }
+
     /// This frame's flight input; clears the accumulated mouse movement.
     pub fn take_flight(&mut self) -> FlightInput {
         let out = self.flight;
@@ -135,6 +141,9 @@ impl Controls {
             } => {
                 self.looking = *state == ElementState::Pressed;
             }
+            // A key or button let go while the window is not focused is
+            // never reported: nothing stays held.
+            WindowEvent::Focused(false) => self.release(),
             WindowEvent::CursorMoved { position, .. } => {
                 let p = (position.x, position.y);
                 if let (true, Some(last)) = (self.looking, self.cursor) {
@@ -358,6 +367,23 @@ mod tests {
         let top = Camera::view_of_index(sim.system(), 0).unwrap();
         assert_eq!(camera.frame_id, top.frame_id);
         assert_eq!(camera.position, top.position);
+    }
+
+    #[test]
+    fn losing_focus_lets_go_of_held_keys() {
+        let system = crate::camera::tests::system();
+        let mut sim = crate::sim::Simulation::at_now(system, gx_core::units::Seconds::new(0.0));
+        let mut camera = Camera::home(sim.system());
+        let mut c = Controls::new(None);
+        c.key(KeyCode::KeyW, true, false, &mut sim, &mut camera);
+        c.key(KeyCode::KeyQ, true, false, &mut sim, &mut camera);
+        assert!(c.take_flight().forward && c.take_flight().down);
+        // The keys are let go while another window has the keyboard: the
+        // releases never arrive.
+        c.handle(&WindowEvent::Focused(false), &mut sim, &mut camera);
+        assert_eq!(c.take_flight(), FlightInput::default());
+        c.handle(&WindowEvent::Focused(true), &mut sim, &mut camera);
+        assert_eq!(c.take_flight(), FlightInput::default());
     }
 
     #[test]

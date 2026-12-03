@@ -1934,7 +1934,7 @@ impl Surfaces {
         let aspect = f64::from(view_px.0.max(1)) / f64::from(view_px.1.max(1));
         let half_y = 0.5 * camera.fov_y;
         let half_x = (half_y.tan() * aspect).atan();
-        let cone = (half_x.tan().hypot(half_y.tan())).atan() * 1.2;
+        let cone = (half_x.tan().hypot(half_y.tan())).atan() * VIEW_MARGIN;
         let mut drawn = Vec::new();
         self.used.clear();
         self.asked.clear();
@@ -1963,8 +1963,19 @@ impl Surfaces {
                     .root_orientation(system)
                     .rotate(Vec3::new(0.0, 0.0, -1.0)),
             );
+            let up = system.root_orientation(frame).conjugate().rotate(
+                camera
+                    .root_orientation(system)
+                    .rotate(Vec3::new(0.0, 1.0, 0.0)),
+            );
             let forward = [forward.x, forward.y, forward.z];
-            self.select_in_frame(frame, cam, forward, focal, cone, &mut drawn);
+            let sides = view_sides(
+                forward,
+                [up.x, up.y, up.z],
+                half_x * VIEW_MARGIN,
+                half_y * VIEW_MARGIN,
+            );
+            self.select_in_frame(frame, cam, forward, focal, cone, sides, &mut drawn);
         }
         self.drawn = drawn;
         for k in &self.used {
@@ -1985,6 +1996,7 @@ impl Surfaces {
         forward: [f64; 3],
         focal: f64,
         cone: f64,
+        sides: [[f64; 3]; 4],
         drawn: &mut Vec<TileDrawInfo>,
     ) {
         let anchor = self.anchor(frame, cam);
@@ -1997,18 +2009,21 @@ impl Surfaces {
                 y: 0,
             })
             .collect();
-        // The ball the frame's surface never dips into, from its level-0
-        // tiles' declared floor (`rendering.md` 7.2); none, no hiding.
+        // What hides the far side (`rendering.md` 7.2); none, no hiding.
+        // The reference shape shrunk to the lowest height a level-0 tile
+        // declares: the frame's surface never dips into it.
         let occluder = roots
             .iter()
-            .filter_map(|k| self.summary(k).map(|s| s.occluder))
-            .fold(f64::INFINITY, f64::min);
-        let occluder = if occluder.is_finite() { occluder } else { 0.0 };
+            .filter_map(|k| self.ready(k).map(|g| g.shape))
+            .map(occluder_radii)
+            .reduce(|m, r| core::array::from_fn(|n| m[n].min(r[n])))
+            .unwrap_or([0.0; 3]);
         let walk = Walk {
             cam,
             forward,
             focal,
             cone,
+            sides,
             occluder,
             anchor,
         };
@@ -2027,11 +2042,17 @@ impl Surfaces {
         }
     }
 
-    /// Whether a tile with `summary` is in the view and not below the
-    /// horizon: otherwise nothing of it is drawn or refined.
+    /// Whether a tile with `summary` is in the view (the cone around it
+    /// and its four sides, both widened by [`VIEW_MARGIN`]) and not below
+    /// the horizon, or lies under the camera: otherwise nothing of it is
+    /// drawn or refined. The surface under the camera is always drawn, so
+    /// the height of the drawn surface there can be asked whatever the
+    /// camera looks at (`surfaceHeight`).
     fn visible(walk: &Walk, summary: &TileSummary) -> bool {
-        in_cone(walk.cam, walk.forward, summary.bounds, walk.cone)
-            && !below_horizon(walk.cam, summary.bounds, walk.occluder)
+        under(walk.cam, summary.bounds)
+            || (in_cone(walk.cam, walk.forward, summary.bounds, walk.cone)
+                && in_sides(walk.cam, &walk.sides, summary.bounds)
+                && !below_shape(walk.cam, summary.bounds, walk.occluder))
     }
 
     /// Whether `key` may take its part in its parent's split before its
@@ -2473,7 +2494,11 @@ struct Walk {
     forward: [f64; 3],
     focal: f64,
     cone: f64,
-    occluder: f64,
+    /// The view's four sides ([`view_sides`]).
+    sides: [[f64; 3]; 4],
+    /// The radii along the frame's axes of the shape the surface never
+    /// dips into ([`occluder_radii`]); zeros hide nothing.
+    occluder: [f64; 3],
     anchor: Anchor,
 }
 
@@ -2985,6 +3010,37 @@ impl Surfaces {
     }
 }
 
+/// The radii along the frame's axes of a shape the surface of `shape`
+/// never dips into: its reference ellipsoid with both radii shortened to
+/// the declared floor. Lowering a surface along its normals does not keep
+/// it an ellipsoid; the two differ by less than the lowering times the
+/// flattening, which is taken off as well (and a meter for rounding), so
+/// the shape stays inside. Zeros (hiding nothing) when nothing is left.
+pub fn occluder_radii(shape: SurfaceShape) -> [f64; 3] {
+    let (a, c) = (shape.radius_xy, shape.radius_z);
+    let flattening = (a - c).abs() / a.max(c);
+    let down = shape.height_floor - shape.height_floor.abs() * flattening - 1.0;
+    let (ra, rc) = (a + down, c + down);
+    if ra > 0.0 && rc > 0.0 && ra.is_finite() && rc.is_finite() {
+        [ra, ra, rc]
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Whether every point of the box is hidden from `cam` behind the shape
+/// with `radii` along the frame's axes about its origin
+/// ([`occluder_radii`]). Scaling each axis by its radius turns the shape
+/// into the unit ball and keeps straight lines straight and boxes boxes,
+/// so what is hidden is the same there ([`below_horizon`]).
+fn below_shape(cam: [f64; 3], (lo, hi): ([f64; 3], [f64; 3]), radii: [f64; 3]) -> bool {
+    if radii.iter().any(|&r| r <= 0.0) {
+        return false;
+    }
+    let scale = |p: [f64; 3]| -> [f64; 3] { core::array::from_fn(|n| p[n] / radii[n]) };
+    below_horizon(scale(cam), (scale(lo), scale(hi)), 1.0)
+}
+
 /// Whether every point of the box is hidden from `cam` behind the ball of
 /// radius `r` about the frame origin: farther from the camera than the
 /// camera's horizon on the ball plus the horizon of the box's highest
@@ -2995,13 +3051,13 @@ fn below_horizon(cam: [f64; 3], (lo, hi): ([f64; 3], [f64; 3]), r: f64) -> bool 
     if r <= 0.0 || rc <= r {
         return false;
     }
-    let center: [f64; 3] = core::array::from_fn(|n| 0.5 * (lo[n] + hi[n]));
-    let radius = 0.5 * len(sub(hi, lo));
-    let top = len(center) + radius;
+    // The farthest a point of the box is from the frame origin: at the
+    // corner farthest out along each axis.
+    let top = len(core::array::from_fn(|n| lo[n].abs().max(hi[n].abs())));
     if top <= r {
         return true;
     }
-    let near = (len(sub(center, cam)) - radius).max(0.0);
+    let near = box_distance(cam, (lo, hi));
     near > (rc * rc - r * r).sqrt() + (top * top - r * r).sqrt()
 }
 
@@ -3014,6 +3070,65 @@ pub fn box_distance(p: [f64; 3], (lo, hi): ([f64; 3], [f64; 3])) -> f64 {
         gap(p[2], lo[2], hi[2]),
     ];
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
+/// How much wider than the view, in angle, the selection looks
+/// ([`Surfaces::select`]): tiles just outside the view are held ready for
+/// a turn.
+pub const VIEW_MARGIN: f64 = 1.2;
+
+/// The four sides of a view from the camera looking along `forward` with
+/// `up` up (unit, frame axes) and half angles `half_x` and `half_y`,
+/// radians: the inward normal of each side's plane through the camera,
+/// right, left, top, bottom. Half angles are cut below a quarter turn.
+pub fn view_sides(forward: [f64; 3], up: [f64; 3], half_x: f64, half_y: f64) -> [[f64; 3]; 4] {
+    let right = [
+        forward[1] * up[2] - forward[2] * up[1],
+        forward[2] * up[0] - forward[0] * up[2],
+        forward[0] * up[1] - forward[1] * up[0],
+    ];
+    let limit = 0.49 * std::f64::consts::PI;
+    let side = |axis: [f64; 3], half: f64, sign: f64| -> [f64; 3] {
+        let (sin, cos) = half.min(limit).sin_cos();
+        core::array::from_fn(|n| forward[n] * sin + sign * axis[n] * cos)
+    };
+    [
+        side(right, half_x, -1.0),
+        side(right, half_x, 1.0),
+        side(up, half_y, -1.0),
+        side(up, half_y, 1.0),
+    ]
+}
+
+/// Whether the box can be inside all of `sides` ([`view_sides`]) of a
+/// view from `cam`: for each side, the corner of the box farthest inward
+/// is not outside it. A side of all zeros cuts nothing.
+fn in_sides(cam: [f64; 3], sides: &[[f64; 3]; 4], (lo, hi): ([f64; 3], [f64; 3])) -> bool {
+    sides.iter().all(|n| {
+        let d: f64 = (0..3)
+            .map(|k| n[k] * (if n[k] > 0.0 { hi[k] } else { lo[k] } - cam[k]))
+            .sum();
+        d >= 0.0
+    })
+}
+
+/// Whether the box holds a point of the line from the frame origin
+/// through `cam`: the tile lies under (or over) the camera.
+fn under(cam: [f64; 3], (lo, hi): ([f64; 3], [f64; 3])) -> bool {
+    // The part `t cam`, `t >= 0`, inside each pair of faces.
+    let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
+    for k in 0..3 {
+        if cam[k] == 0.0 {
+            if lo[k] > 0.0 || hi[k] < 0.0 {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = (lo[k] / cam[k], hi[k] / cam[k]);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+    }
+    t0 <= t1
 }
 
 /// Whether the box can be inside a cone of half angle `cone` around
@@ -3293,6 +3408,7 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
+            [[0.0; 3]; 4],
             &mut drawn,
         );
         (drawn.iter())
@@ -3871,6 +3987,7 @@ pub(crate) mod tests {
             up_tangent,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
+            [[0.0; 3]; 4],
             &mut again,
         );
         assert_eq!(keys(&again), want);
@@ -4081,7 +4198,7 @@ pub(crate) mod tests {
                 s.complete(key, outcome);
             }
             let mut drawn = Vec::new();
-            s.select_in_frame(FRAME, cam, forward, focal, cone, &mut drawn);
+            s.select_in_frame(FRAME, cam, forward, focal, cone, [[0.0; 3]; 4], &mut drawn);
             if s.requests.is_empty() {
                 return drawn;
             }
@@ -4119,6 +4236,7 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
+            [[0.0; 3]; 4],
             &mut drawn,
         );
         s.compact_unwanted();
@@ -4212,14 +4330,108 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_view_sides_cut_what_the_cone_alone_keeps() {
+        // Looking along -z with +y up, 40 degrees to each side and 25 up
+        // and down.
+        let (forward, up) = ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+        let sides = view_sides(forward, up, 40f64.to_radians(), 25f64.to_radians());
+        let cam = [10.0, 20.0, 30.0];
+        let at = |x: f64, y: f64, z: f64| {
+            let p = [cam[0] + x, cam[1] + y, cam[2] + z];
+            (p.map(|c| c - 0.5), p.map(|c| c + 0.5))
+        };
+        let tan = |deg: f64| deg.to_radians().tan();
+        // Ahead, and just inside each side.
+        assert!(in_sides(cam, &sides, at(0.0, 0.0, -100.0)));
+        assert!(in_sides(cam, &sides, at(100.0 * tan(39.0), 0.0, -100.0)));
+        assert!(in_sides(cam, &sides, at(-100.0 * tan(39.0), 0.0, -100.0)));
+        assert!(in_sides(cam, &sides, at(0.0, 100.0 * tan(24.0), -100.0)));
+        assert!(in_sides(cam, &sides, at(0.0, -100.0 * tan(24.0), -100.0)));
+        // Outside each side, and behind.
+        assert!(!in_sides(cam, &sides, at(100.0 * tan(42.0), 0.0, -100.0)));
+        assert!(!in_sides(cam, &sides, at(-100.0 * tan(42.0), 0.0, -100.0)));
+        assert!(!in_sides(cam, &sides, at(0.0, 100.0 * tan(27.0), -100.0)));
+        assert!(!in_sides(cam, &sides, at(0.0, -100.0 * tan(27.0), -100.0)));
+        assert!(!in_sides(cam, &sides, at(0.0, 0.0, 100.0)));
+        // Above the top side but inside the cone around the corners: the
+        // cone alone would keep it.
+        let cone = tan(40.0).hypot(tan(25.0)).atan();
+        let above = at(0.0, 100.0 * tan(35.0), -100.0);
+        assert!(in_cone(cam, forward, above, cone) && !in_sides(cam, &sides, above));
+        // A box around the camera, and one a side passes through, are in.
+        assert!(in_sides(cam, &sides, ([0.0; 3], [100.0; 3])));
+        let through = at(100.0 * tan(40.0), 0.0, -100.0);
+        assert!(in_sides(cam, &sides, through));
+        // No sides cut nothing.
+        assert!(in_sides(cam, &[[0.0; 3]; 4], at(0.0, 0.0, 100.0)));
+    }
+
+    #[test]
+    fn a_flattened_shape_hides_what_its_inner_ball_does_not() {
+        // A made-up shape, much flatter along z, and a camera 3 km above
+        // it on the x axis.
+        let shape = SurfaceShape {
+            radius_xy: 5.0e6,
+            radius_z: 4.0e6,
+            height_floor: -1000.0,
+        };
+        let radii = occluder_radii(shape);
+        assert!(radii[0] < 5.0e6 - 1000.0 && radii[0] > 5.0e6 - 1300.0);
+        assert!(radii[2] < 4.0e6 - 1000.0 && radii[2] > 4.0e6 - 1300.0);
+        assert_eq!(radii[0], radii[1]);
+        let cam = [5.003e6, 0.0, 0.0];
+        // A point on the shape a tenth of the way round in the x-y plane,
+        // far past the camera's horizon there (about 200 km).
+        let turn = 0.2f64 * std::f64::consts::PI;
+        let p = [5.0e6 * turn.cos(), 5.0e6 * turn.sin(), 0.0];
+        assert!(below_shape(cam, (p, p), radii));
+        // The ball inside the whole shape does not hide it.
+        assert!(!below_horizon(cam, (p, p), 4.0e6 - 1000.0));
+        // Near the camera, and high above the far point, nothing is hidden.
+        let near = [5.0e6 * 0.01f64.cos(), 5.0e6 * 0.01f64.sin(), 0.0];
+        assert!(!below_shape(cam, (near, near), radii));
+        let high = p.map(|c| c * 1.5);
+        assert!(!below_shape(cam, (high, high), radii));
+        // No shape hides nothing; a camera inside sees everything.
+        assert!(!below_shape(cam, (p, p), [0.0; 3]));
+        assert!(!below_shape([1.0e6, 0.0, 0.0], (p, p), radii));
+        // A box is hidden only when all of it is.
+        let reach = (
+            [p[0] - 10.0, p[1] - 10.0, -10.0],
+            [p[0] + 10.0, p[1] + 10.0, 10.0],
+        );
+        assert!(below_shape(cam, reach, radii));
+        assert!(!below_shape(cam, (reach.0, cam), radii));
+    }
+
+    #[test]
+    fn a_box_on_the_line_through_the_camera_is_under_it() {
+        let cam = [300.0, 400.0, 0.0];
+        // On the line from the origin through the camera, below and above it.
+        assert!(under(cam, ([140.0, 190.0, -5.0], [160.0, 210.0, 5.0])));
+        assert!(under(cam, ([590.0, 790.0, -5.0], [610.0, 810.0, 5.0])));
+        // Beside the line, and on the far side of the origin.
+        assert!(!under(cam, ([140.0, 230.0, -5.0], [160.0, 250.0, 5.0])));
+        assert!(!under(cam, ([-160.0, -210.0, -5.0], [-140.0, -190.0, 5.0])));
+        assert!(!under(cam, ([140.0, 190.0, 5.0], [160.0, 210.0, 15.0])));
+    }
+
+    #[test]
     fn a_tile_out_of_view_goes_compact_and_is_rebuilt_the_same() {
         let mut s = Surfaces::new();
         let (cam, forward) = low_camera(1.0e4);
         let before = by_key(&settle_compact(&mut s, cam, forward, 11, 0.0));
-        let deep: Vec<SurfaceKey> = before.keys().filter(|k| k.level > 1).copied().collect();
+        // The tiles under the camera are drawn whatever it looks at.
+        let deep: Vec<SurfaceKey> = (before.iter())
+            .filter(|(k, t)| k.level > 1 && !under(cam, t.geometry.drawn_bounds()))
+            .map(|(k, _)| *k)
+            .collect();
         assert!(!deep.is_empty());
-        // Away from the surface: the deep tiles are neither drawn nor
-        // wanted built, and stay built only for the grace time.
+        assert!(before
+            .values()
+            .any(|t| under(cam, t.geometry.drawn_bounds())));
+        // Away from the surface: the other deep tiles are neither drawn
+        // nor wanted built, and stay built only for the grace time.
         let away = forward.map(|v| -v);
         compact_round(&mut s, cam, away, 11, 1.0);
         assert!(deep.iter().all(|k| built_keys(&s).contains(k)));
@@ -4278,6 +4490,7 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
+            [[0.0; 3]; 4],
             &mut drawn,
         );
         s.compact_unwanted();
@@ -5110,6 +5323,7 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
+            [[0.0; 3]; 4],
             &mut drawn,
         );
         let q = parent
