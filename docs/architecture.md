@@ -614,12 +614,30 @@ library's geometry in `f64`, normals from the top's border ring, morph
 targets from the parent's top, and per vertex its presence and the
 parent's, its thickness and the parent's (what is below is the highest
 of the base height and the earlier shown sheets' tops present there),
-albedo, extinction per band, roughness, and radiating temperature.
-Sheets are drawn opaque for now (`vs_sheet` and `fs_sheet` in
-`shaders/surface.wgsl`): after every base, in layer order, depth tested
-and written, lit as the base, discarded where the morphed presence is
-below one half, with the tile's own index range, so they follow every
-quarter and part fallback. A tile's drawn bounds hold the tops of its
+albedo, extinction per band, roughness, radiating temperature, its
+mirror reflectance at normal incidence (`gx_core::sheet::mirror_reflectance`
+of the tile's refractive index), and the optical depth along the normal
+of the shown sheets above it, own and the parent's, per band (the sum of
+extinction times thickness); the base of a tile with shown sheets
+carries the same (`tiles::TileGeometry::depth_above`), uploaded as a
+second vertex buffer. Sheets are seen through by `rendering.md` 7.10
+(the rule is written out at the top of `shaders/surface.wgsl`): a base
+under shown sheets is drawn by `vs_tile_below` and `fs_tile_below`, each
+light's irradiance multiplied by `exp(-tau / max(n . l, c))`; then, after
+every base, each tile's sheets in layer order from the lowest up, each
+drawn twice with the depth test on and depth written: `fs_sheet_through`
+multiplies what is in the target by `(1 - F) T(s_v)` per band (plain
+blending, target times source), and `fs_sheet` adds the mirror
+reflection (GGX with Schlick's F from the mirror reflectance), the
+returned light `(1 - F) (1 - T(s_v)) (albedo / pi) E`, and the emission
+times `1 - T(s_v)` (target plus source). `s_v = d / max(n . v, c)` from
+the morphed thickness; `F` in the `1 - F` factors is Schlick's at
+`n . v`. The floor `c` is `sheet_mesh::COSINE_FLOOR`, 0.05: a line stays
+inside a sheet for at most 20 times its thickness. Both builds use the
+same shader and blending. A sheet is discarded where the morphed
+presence is below one half and drawn with the tile's own index range, so
+it follows every quarter and part fallback. A tile without shown sheets
+is drawn by `vs_tile` and `fs_surface` as before. A tile's drawn bounds hold the tops of its
 shown sheets only (`tiles::TileGeometry::drawn_bounds`, `rendering.md`
 7.7 and 7.9): a compact tile keeps each sheet's top box
 (`sheet_mesh::top_bounds`, worked out when the tile is decoded) and its

@@ -26,6 +26,13 @@
 //! thinner of its own and its parent's thickness, the base and every
 //! lower sheet are left out ([`crate::tiles::TileGeometry::base_hidden`],
 //! [`SheetMesh::hidden_below`]). Nothing here knows what a sheet is.
+//!
+//! For seeing through a sheet (`rendering.md` section 7 item 10), each
+//! sheet mesh carries its mirror reflectance at normal incidence, and the
+//! base and each sheet carry per vertex the optical depth along the normal
+//! of the shown sheets above them ([`SheetMesh::depth_above`],
+//! [`crate::tiles::TileGeometry::depth_above`]): the shader divides it by
+//! `max(n . l, c)` for each light to get `k s_l`.
 
 use crate::tiles::{build_grid, parent_corners, TileGeometry};
 use gx_core::key::SurfaceKey;
@@ -33,6 +40,12 @@ use gx_core::sheet::{self, Sheet, SheetTile};
 use gx_core::surface::{vertex_position, TILE_QUADS, TILE_VERTICES, VERTEX_COUNT};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// The floor `c` of the cosines in `s_v = d / max(n . v, c)` and
+/// `s_l = d / max(n . l, c)` (`rendering.md` section 7 item 10): a line
+/// stays inside a sheet for at most `1 / c`, 20, times its thickness.
+/// `COSINE_FLOOR` in `shaders/surface.wgsl` holds the same value.
+pub const COSINE_FLOOR: f32 = 0.05;
 
 /// A box in frame coordinates: its smallest and largest corner, meters.
 pub type Bounds = ([f64; 3], [f64; 3]);
@@ -68,6 +81,14 @@ pub struct SheetMesh {
     pub roughness: Vec<f32>,
     /// Radiating temperature of the top per vertex, kelvin.
     pub temperature: Vec<f32>,
+    /// Mirror reflectance of the top at normal incidence, from the tile's
+    /// refractive index (`gx_core::sheet::mirror_reflectance`).
+    pub mirror: f32,
+    /// Per vertex, the optical depth along the normal of the shown sheets
+    /// above this one, own and the parent's, per band: the sum of their
+    /// extinction times thickness, zero where nothing is above
+    /// (`rendering.md` section 7 item 10, light below a sheet).
+    pub depth_above: Vec<[[f32; 3]; 2]>,
     /// Whether this sheet is left out because a sheet above it hides it
     /// over the whole tile (`rendering.md` section 7 item 11).
     pub hidden_below: bool,
@@ -91,7 +112,8 @@ impl SheetMesh {
             + cap(&self.albedo)
             + cap(&self.extinction)
             + cap(&self.roughness)
-            + cap(&self.temperature)) as u64
+            + cap(&self.temperature)
+            + cap(&self.depth_above)) as u64
     }
 }
 
@@ -196,6 +218,8 @@ pub fn with_sheets(
             extinction,
             roughness: t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect(),
             temperature: t.temperature.clone(),
+            mirror: sheet::mirror_reflectance(t.refractive_index),
+            depth_above: Vec::new(),
             hidden_below: false,
             bounds: grid.bounds,
         });
@@ -203,11 +227,26 @@ pub fn with_sheets(
     for (n, m) in meshes.iter_mut().enumerate() {
         m.hidden_below = hides[n + 1..].iter().any(|&h| h);
     }
+    // Optical depth of the sheets above, from the top down: zero above
+    // the highest, then each sheet's own added for what is below it.
+    let mut depth = vec![[[0.0f32; 3]; 2]; VERTEX_COUNT];
+    for m in meshes.iter_mut().rev() {
+        m.depth_above = depth.clone();
+        for (v, d) in depth.iter_mut().enumerate() {
+            let (k, s) = (m.extinction[v], m.thickness[v]);
+            for (side, own) in d.iter_mut().zip(s) {
+                for (b, x) in side.iter_mut().zip(k) {
+                    *b += x * own;
+                }
+            }
+        }
+    }
     Arc::new(TileGeometry {
         tile_shape: Arc::clone(&g.tile_shape),
         albedo: g.albedo.clone(),
         roughness: g.roughness.clone(),
         base_hidden: hides.iter().any(|&h| h),
+        depth_above: depth,
         sheets: meshes.into_iter().map(Arc::new).collect(),
     })
 }

@@ -142,6 +142,11 @@ pub struct TileGeometry {
     /// Whether the base is left out because a sheet above it hides it
     /// over the whole tile (`rendering.md` section 7 item 11).
     pub base_hidden: bool,
+    /// Per vertex, the optical depth along the normal of the shown sheets
+    /// above the base, own and the parent's, per band: the sum of
+    /// extinction times thickness (`rendering.md` section 7 item 10, light
+    /// below a sheet). Empty for a tile without shown sheets.
+    pub depth_above: Vec<[[f32; 3]; 2]>,
 }
 
 /// A tile's shape: positions and their morph targets in `f64` frame
@@ -432,6 +437,7 @@ impl TileGeometry {
             roughness,
             sheets: Vec::new(),
             base_hidden: false,
+            depth_above: Vec::new(),
         }
     }
 
@@ -777,6 +783,7 @@ pub fn composite_tile(base: &TileGeometry, overlays: &[&OverlayTile]) -> TileGeo
         roughness,
         sheets: Vec::new(),
         base_hidden: false,
+        depth_above: Vec::new(),
     }
 }
 
@@ -2332,7 +2339,8 @@ impl TileGeometry {
         (std::mem::size_of::<TileGeometry>()
             + cap(&self.albedo)
             + cap(&self.roughness)
-            + cap(&self.sheets)) as u64
+            + cap(&self.sheets)
+            + cap(&self.depth_above)) as u64
             + self.sheets.iter().map(|m| m.heap_bytes()).sum::<u64>()
     }
 }
@@ -4444,5 +4452,45 @@ pub(crate) mod tests {
         let idx = TileGeometry::indices();
         assert_eq!(idx.len(), TILE_QUADS * TILE_QUADS * 6);
         assert_eq!(*idx.iter().max().unwrap() as usize, VERTEX_COUNT - 1);
+    }
+
+    /// The optical depth above the base and each sheet is the sum of the
+    /// extinction times the thickness of the sheets above, per band, own
+    /// and the parent's; zero above the highest (`rendering.md` section 7
+    /// item 10, light below a sheet).
+    #[test]
+    fn optical_depth_above_sums_the_sheets_above() {
+        let key = SurfaceKey::new(FRAME, 2, 3, 1, 4).unwrap();
+        let t = tile(key);
+        let lower = sheet_tile(key, SheetShape::Level(350.0));
+        let mut upper = sheet_tile(key, SheetShape::Level(420.0));
+        upper.clarity = vec![[120, 0, 90]; VERTEX_COUNT];
+        let sheets = vec![
+            (1, Arc::new(Sheet::Tile(Box::new(lower)))),
+            (3, Arc::new(Sheet::Tile(Box::new(upper)))),
+        ];
+        let base = Arc::new(TileGeometry::under_sheets(&t));
+        let g = crate::sheet_mesh::with_sheets(base, &sheets, &BTreeSet::new());
+        let (lo, hi) = (&g.sheets[0], &g.sheets[1]);
+        assert_eq!(g.depth_above.len(), VERTEX_COUNT);
+        let mut thick = 0;
+        for v in 0..VERTEX_COUNT {
+            assert_eq!(hi.depth_above[v], [[0.0; 3]; 2]);
+            for side in 0..2 {
+                for b in 0..3 {
+                    let up = hi.extinction[v][b] * hi.thickness[v][side];
+                    let down = lo.extinction[v][b] * lo.thickness[v][side];
+                    assert_eq!(lo.depth_above[v][side][b], up);
+                    assert_eq!(g.depth_above[v][side][b], up + down);
+                }
+            }
+            thick += usize::from(hi.thickness[v][0] > 0.0 && lo.thickness[v][0] > 0.0);
+        }
+        assert!(thick > 0, "both sheets have thickness somewhere");
+        assert_eq!(hi.mirror, sheet::mirror_reflectance(1.21));
+        // Without sheets: nothing above.
+        let bare =
+            crate::sheet_mesh::with_sheets(Arc::new(TileGeometry::new(&t)), &[], &BTreeSet::new());
+        assert!(bare.depth_above.is_empty());
     }
 }
