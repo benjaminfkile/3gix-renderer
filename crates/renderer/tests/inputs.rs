@@ -56,6 +56,8 @@ fn reader_layer(id: &str, reads: &str) -> MockLayer {
         attachment: Attachment::Frames(vec![common::ROOT]),
         exclusive: false,
         overlay: false,
+        sheet: false,
+        target: None,
         shown: true,
         stored_surfaces: None,
         max_depth: [(common::ROOT.to_string(), 1)].into(),

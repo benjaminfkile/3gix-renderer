@@ -798,6 +798,7 @@ impl World {
             .collect();
         self.set_hidden_layers(view.hidden.clone());
         self.surfaces.set_required_layers(build.required_layers());
+        self.surfaces.set_sheet_layers(build.sheet_layers());
         self.layer_view = view;
         unknown
     }
@@ -844,6 +845,7 @@ impl World {
             }
         }
         self.cache.refresh_all();
+        self.surfaces.set_sheet_layers(build.sheet_layers());
         self.surfaces
             .switch_layers(map, hidden, build.required_layers());
         self.arrived_since_selection = true;

@@ -3,8 +3,14 @@
 # Cargo.lock and copies each, with its conformance vectors, into testdata:
 # gx-module-test (ABI v1, conformance/module/) into testdata/example-module/,
 # gx-module-reader (ABI v2, conformance/module-v2/) into
-# testdata/example-module-v2/, and gx-module-overlay (an overlay layer's
-# module, conformance/module-overlay/) into testdata/example-module-overlay/.
+# testdata/example-module-v2/, gx-module-overlay (an overlay layer's
+# module, conformance/module-overlay/) into testdata/example-module-overlay/,
+# and the modules of the sheet layers and of an overlay that targets a
+# sheet: gx-module-sheet (conformance/module-sheet/) into
+# testdata/example-module-sheet/, gx-module-sheet-solid
+# (conformance/module-sheet-solid/) into testdata/example-module-sheet-solid/,
+# and gx-module-agitation (conformance/module-agitation/) into
+# testdata/example-module-agitation/.
 #
 # The worker tests, the mock hub, and scripts/worker-node-check.mjs run this
 # module. Rerun this script after moving the gx-core pin; the worker's
@@ -24,7 +30,8 @@ echo "core checkout: $core"
 
 target="$(pwd)/target/example-module"
 # The core checkout is read-only; build into our own target directory.
-(cd "$core" && cargo build -q -p gx-module-test -p gx-module-reader -p gx-module-overlay --release \
+(cd "$core" && cargo build -q -p gx-module-test -p gx-module-reader -p gx-module-overlay \
+    -p gx-module-sheet -p gx-module-sheet-solid -p gx-module-agitation --release \
     --target wasm32-unknown-unknown --target-dir "$target")
 
 out=testdata/example-module
@@ -47,3 +54,12 @@ mkdir -p "$out/vectors"
 cp "$target/wasm32-unknown-unknown/release/gx_module_overlay.wasm" "$out/module.wasm"
 cp "$core"/conformance/module-overlay/* "$out/vectors/"
 ls -l "$out/module.wasm"
+
+for m in sheet sheet-solid agitation; do
+    out=testdata/example-module-$m
+    rm -rf "$out"
+    mkdir -p "$out/vectors"
+    cp "$target/wasm32-unknown-unknown/release/gx_module_$(echo "$m" | tr - _).wasm" "$out/module.wasm"
+    cp "$core"/conformance/module-$m/* "$out/vectors/"
+    ls -l "$out/module.wasm"
+done

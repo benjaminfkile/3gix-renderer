@@ -590,11 +590,30 @@ parent only when each child has its surface tile and every shown overlay
 layer has arrived for it, failed for it (an invalid section or a module
 error, logged once), or is not `required` (`client-compute.md` 2.2) and
 `tiles::OVERLAY_WAIT_SECONDS` (2 s) have passed since the child's surface
-tile arrived. A hidden overlay is never waited for, and level-0 tiles draw
-as soon as their surface tiles arrive.
+tile arrived, and every shown sheet layer's tile (`rendering.md` 7.9)
+has arrived or failed, with no time limit. A hidden overlay or sheet
+layer is never waited for, and level-0 tiles draw as soon as their
+surface tiles arrive.
 
-An arrived tile is held built (its geometry) or compact (its surface
-section bytes, its overlays, and a `tiles::TileSummary`). The selection
+Sections under a surface key are decoded by their layer's kind
+(`protocol::LayerKinds`, from the build's `overlay`, `sheet`, and
+`target`): plain layers give the base, overlay layers overlays, sheet
+layers sheet tiles (`gx_core::sheet::Sheet`). The coordinator treats
+overlay and sheet layers alike (`directions::Coordinator::set_late_layers`):
+a surface key completes as soon as its plain layers have, and again as
+each overlay or sheet arrives, so sheet tiles are fetched or computed
+with the key's priority. An exclusive layer empties neither. Each tile
+holds its sheets in layer order beside its overlays
+(`tiles::Surfaces::sheets`); an invalid one is logged once and left out.
+An overlay with a `target` is held, marked with its sheet
+(`tiles::DecodedTile::targets`), and never composited over the base.
+Sheets are not drawn yet. Their counts and bytes are
+`tiles::Surfaces::sheet_counts`, shown on the overlay text once a sheet
+tile has come and written to `--stats-json`.
+
+An arrived tile is held built (its geometry and decoded sheets) or
+compact (its surface and sheet section bytes, its overlays, its empty
+sheets, and a `tiles::TileSummary`). The selection
 walks on summaries, so only drawn tiles need geometry. A tile is built
 while it is drawn, while it is a level-0 tile, while it is a child (in
 the view cone, not below the horizon) of a drawn tile within its split

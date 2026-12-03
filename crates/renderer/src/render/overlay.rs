@@ -110,6 +110,10 @@ pub struct MatterStats {
     pub checks_failed: u64,
     /// Directions requests sent.
     pub directions_requests: u64,
+    /// Sheet tiles arrived, sheet tiles failed, and bytes of the sheets
+    /// held (`rendering.md` section 7 item 9,
+    /// [`crate::tiles::Surfaces::sheet_counts`]).
+    pub sheets: crate::tiles::SheetCounts,
     /// 95th percentile of the frame thread's matter work per step over the
     /// latest steps, milliseconds (`rendering.md` section 4), or `None`
     /// before the first step.
@@ -278,6 +282,16 @@ impl OverlayInfo {
             "uploads queued {}  modules loaded {}",
             m.uploads_queued, m.modules_loaded
         ));
+        // Only once a sheet tile has come: a view without sheets shows the
+        // same text as before.
+        if m.sheets.arrived + m.sheets.failed > 0 {
+            lines.push(format!(
+                "sheet tiles {}  failed {}  {:.1} MB",
+                m.sheets.arrived,
+                m.sheets.failed,
+                m.sheets.bytes as f64 / 1e6
+            ));
+        }
         #[cfg(feature = "memory-report")]
         if let Some((live, tiles)) = m.memory_bytes {
             lines.push(format!(
@@ -432,11 +446,27 @@ mod tests {
                 checks_disputed: 0,
                 checks_failed: 0,
                 directions_requests: 5,
+                sheets: crate::tiles::SheetCounts::default(),
                 frame_step_p95_ms: None,
                 #[cfg(feature = "memory-report")]
                 memory_bytes: None,
             },
         }
+    }
+
+    #[test]
+    fn the_sheet_line_shows_only_once_a_sheet_tile_has_come() {
+        let mut i = info();
+        let without = i.lines();
+        assert!(!without.iter().any(|l| l.starts_with("sheet tiles")));
+        i.matter.sheets = crate::tiles::SheetCounts {
+            arrived: 12,
+            failed: 1,
+            bytes: 2_500_000,
+        };
+        let with = i.lines();
+        assert_eq!(with.len(), without.len() + 1);
+        assert!(with.contains(&"sheet tiles 12  failed 1  2.5 MB".to_string()));
     }
 
     #[cfg(feature = "memory-report")]

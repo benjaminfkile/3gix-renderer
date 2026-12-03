@@ -15,10 +15,19 @@
 //! joined. Nothing here knows what the frame is.
 //!
 //! A tile replaces its parent only when each child has its surface tile
-//! and the overlays it waits for (`rendering.md` section 7 item 6): every
-//! shown overlay layer has arrived, failed, or is not `required` and
-//! [`OVERLAY_WAIT_SECONDS`] have passed since the child's surface tile
-//! arrived. Level-0 tiles are drawn without waiting.
+//! and the overlays and sheets it waits for (`rendering.md` section 7
+//! items 6 and 9): every shown overlay layer has arrived, failed, or is
+//! not `required` and [`OVERLAY_WAIT_SECONDS`] have passed since the
+//! child's surface tile arrived, and every shown sheet layer's tile has
+//! arrived or failed. Level-0 tiles are drawn without waiting.
+//!
+//! Sections are decoded by their layer's kind (`client-compute.md`
+//! section 2.2, [`decode_tile`]): plain layers give the base, overlay
+//! layers overlays, sheet layers sheet tiles (`matter-format.md` section
+//! 13). Each tile holds its sheet layers' decoded tiles in layer order
+//! beside its overlays ([`Surfaces::sheets`]); nothing here draws them
+//! yet. An overlay with a `target` is held, marked with that sheet layer
+//! ([`DecodedTile::targets`]), and not composited over the base.
 //!
 //! Positions are computed once per tile in `f64` frame coordinates
 //! ([`TileGeometry`]) by the core library's geometry, so a vertex shared by
@@ -30,7 +39,8 @@
 //!
 //! An arrived tile is held in one of two forms (`rendering.md` sections
 //! 3.5 and 4): built, with its geometry, or compact, with only its
-//! surface section bytes, its overlays, and a [`TileSummary`]. The
+//! surface section bytes, its overlays, its sheet sections, and a
+//! [`TileSummary`]. The
 //! selection walks on summaries: visibility, distance, splitting, and
 //! asking ahead read each arrived tile's summary, built or compact, and
 //! only a tile pushed to be drawn needs its geometry. A tile is wanted
@@ -72,9 +82,11 @@
 
 use crate::camera::Camera;
 use crate::farfield::focal_px;
+use crate::protocol::{LayerKind, LayerKinds};
 use gx_core::frames::FrameSystem;
 use gx_core::key::{SurfaceKey, SURFACE_FACES};
 use gx_core::overlay::{self, Overlay, OverlayTile};
+use gx_core::sheet::{self, Sheet};
 use gx_core::surface::{
     vertex_position, SurfaceTile, Tile, TILE_QUADS, TILE_VERTICES, VERTEX_COUNT,
 };
@@ -440,8 +452,8 @@ impl TileSummary {
     }
 }
 
-/// A surface key's sections decoded (`rendering.md` section 7 item 6):
-/// the base surface and the overlays that have arrived.
+/// A surface key's sections decoded (`rendering.md` section 7 items 6 and
+/// 9): the base surface and the overlays and sheets that have arrived.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DecodedTile {
     /// The non-overlay layers' non-empty surface tiles, each with its
@@ -454,28 +466,43 @@ pub struct DecodedTile {
     /// The overlay layers' non-empty overlay tiles, each with its layer
     /// index, in layer order.
     pub overlays: Vec<(usize, Arc<OverlayTile>)>,
-    /// The overlay layers whose section is invalid, with why, in layer
-    /// order: they
-    /// contribute nothing and are not waited for (`rendering.md` section 7
-    /// item 6).
+    /// The overlays of [`DecodedTile::overlays`] that target a sheet
+    /// (`rendering.md` section 7 item 13): the overlay's layer index and
+    /// the targeted sheet layer's, in layer order. These are not
+    /// composited over the base surface.
+    pub targets: Vec<(usize, usize)>,
+    /// The sheet layers' decoded sheet tiles, empty or not, each with its
+    /// layer index, in layer order (`matter-format.md` section 13,
+    /// `rendering.md` section 7 item 9): the order the sheets stack in.
+    pub sheets: Vec<(usize, Arc<Sheet>)>,
+    /// The section bytes of each non-empty sheet of
+    /// [`DecodedTile::sheets`], with its layer index, in layer order: what
+    /// a compact tile keeps to decode the sheet again.
+    pub sheet_sections: Vec<(usize, Arc<[u8]>)>,
+    /// The overlay and sheet layers whose section is invalid, with why,
+    /// in layer order: they contribute nothing and are not waited for
+    /// (`rendering.md` section 7 items 6 and 9).
     pub failed: Vec<(usize, String)>,
-    /// The overlay layers still to come ([`crate::directions::Completion`]),
-    /// in layer order; set by the driver with [`DecodedTile::waiting_on`].
+    /// The overlay and sheet layers still to come
+    /// ([`crate::directions::Completion`]), in layer order; set by the
+    /// driver with [`DecodedTile::waiting_on`].
     pub waiting: Vec<usize>,
 }
 
 /// Decodes a surface key's sections, `layers[n]` the layer index of
-/// `sections[n]`, in layer order: the base from the non-overlay layers,
-/// the overlays from the layers in `overlay_layers`.
+/// `sections[n]`, in layer order, each by its layer's kind in `kinds`
+/// (`client-compute.md` section 2.2): the base from the plain layers
+/// (surface tiles only), the overlays from the overlay layers (overlay
+/// tiles only), and the sheets from the sheet layers (sheet tiles only).
+/// An invalid overlay or sheet fails alone ([`DecodedTile::failed`]); an
+/// invalid base fails the tile.
 pub fn decode_tile(
     key: &SurfaceKey,
     sections: &[impl AsRef<[u8]>],
     layers: &[usize],
-    overlay_layers: &BTreeSet<usize>,
+    kinds: &LayerKinds,
 ) -> Result<DecodedTile, String> {
-    decode_sections(key, sections, layers, overlay_layers, |b| {
-        Arc::from(b.as_ref())
-    })
+    decode_sections(key, sections, layers, kinds, |b| Arc::from(b.as_ref()))
 }
 
 /// [`decode_tile`] over sections already shared: a compact tile keeps the
@@ -484,33 +511,60 @@ pub fn decode_shared_tile(
     key: &SurfaceKey,
     sections: &[Arc<[u8]>],
     layers: &[usize],
-    overlay_layers: &BTreeSet<usize>,
+    kinds: &LayerKinds,
 ) -> Result<DecodedTile, String> {
-    decode_sections(key, sections, layers, overlay_layers, Arc::clone)
+    decode_sections(key, sections, layers, kinds, Arc::clone)
 }
 
 fn decode_sections<S: AsRef<[u8]>>(
     key: &SurfaceKey,
     sections: &[S],
     layers: &[usize],
-    overlay_layers: &BTreeSet<usize>,
+    kinds: &LayerKinds,
     share: impl Fn(&S) -> Arc<[u8]>,
 ) -> Result<DecodedTile, String> {
     let mut out = DecodedTile::default();
+    let why = |e: gx_core::error::ValidationError| format!("code {}: {}", e.code, e.reason);
     for (n, section) in sections.iter().enumerate() {
         let layer = layers.get(n).copied().unwrap_or(n);
         let bytes = section.as_ref();
-        if overlay_layers.contains(&layer) {
-            match overlay::decode(key, bytes) {
-                Ok(Overlay::Tile(t)) => out.overlays.push((layer, Arc::new(t))),
-                Ok(Overlay::Empty(_)) => {}
-                // An invalid overlay fails alone: the tile is drawn
-                // without it (logged once by [`Surfaces`]).
-                Err(e) => out
-                    .failed
-                    .push((layer, format!("code {}: {}", e.code, e.reason))),
+        match kinds.kind(layer) {
+            LayerKind::Overlay { target } => {
+                match overlay::decode(key, bytes) {
+                    Ok(Overlay::Tile(t)) => {
+                        out.overlays.push((layer, Arc::new(t)));
+                        if let Some(t) = target {
+                            out.targets.push((layer, t));
+                        }
+                    }
+                    Ok(Overlay::Empty(_)) => {}
+                    // An invalid overlay fails alone: the tile is drawn
+                    // without it (logged once by [`Surfaces`]).
+                    Err(e) => out.failed.push((layer, why(e))),
+                }
+                continue;
             }
-            continue;
+            LayerKind::Sheet => {
+                // Only a sheet tile is valid under a sheet layer
+                // (`matter-format.md` section 13.6); an invalid one fails
+                // alone, as an overlay does.
+                let decoded = if sheet::is_sheet(bytes) {
+                    sheet::decode(key, bytes).map_err(why)
+                } else {
+                    Err("not a sheet tile under a sheet layer".to_string())
+                };
+                match decoded {
+                    Ok(t) => {
+                        if matches!(t, Sheet::Tile(_)) {
+                            out.sheet_sections.push((layer, share(section)));
+                        }
+                        out.sheets.push((layer, Arc::new(t)));
+                    }
+                    Err(reason) => out.failed.push((layer, reason)),
+                }
+                continue;
+            }
+            LayerKind::Plain => {}
         }
         match gx_core::surface::decode(key, bytes) {
             Ok(Tile::Surface(t)) => {
@@ -533,8 +587,9 @@ impl DecodedTile {
 
     /// The tile under a build with another layer list
     /// (`client-compute.md` section 2.3): `map[i]` is layer `i`'s index in
-    /// the new build. A gone layer's base, overlay, failure, or wait is
-    /// dropped.
+    /// the new build. A gone layer's base, overlay, sheet, failure, or
+    /// wait is dropped, and so is an overlay whose target sheet layer is
+    /// gone (it has nothing to be composited over).
     pub fn remap_layers(self, map: &[Option<usize>]) -> DecodedTile {
         let moved = |l: usize| map.get(l).copied().flatten();
         let mut sections = self.sections.into_iter();
@@ -547,11 +602,25 @@ impl DecodedTile {
                 kept_sections.extend(section);
             }
         }
+        let orphans: BTreeSet<usize> = (self.targets.iter())
+            .filter(|(_, t)| moved(*t).is_none())
+            .map(|(l, _)| *l)
+            .collect();
         DecodedTile {
             bases,
             sections: kept_sections,
             overlays: (self.overlays.into_iter())
+                .filter(|(l, _)| !orphans.contains(l))
                 .filter_map(|(l, o)| Some((moved(l)?, o)))
+                .collect(),
+            targets: (self.targets.into_iter())
+                .filter_map(|(l, t)| Some((moved(l)?, moved(t)?)))
+                .collect(),
+            sheets: (self.sheets.into_iter())
+                .filter_map(|(l, t)| Some((moved(l)?, t)))
+                .collect(),
+            sheet_sections: (self.sheet_sections.into_iter())
+                .filter_map(|(l, t)| Some((moved(l)?, t)))
                 .collect(),
             failed: (self.failed.into_iter())
                 .filter_map(|(l, r)| Some((moved(l)?, r)))
@@ -560,7 +629,8 @@ impl DecodedTile {
         }
     }
 
-    /// The tile with `waiting` as the overlay layers still to come.
+    /// The tile with `waiting` as the overlay and sheet layers still to
+    /// come.
     pub fn waiting_on(mut self, waiting: Vec<usize>) -> DecodedTile {
         self.waiting = waiting;
         self
@@ -663,9 +733,9 @@ enum State {
 /// would drop and rebuild the same tiles every frame.
 pub const BUILT_GRACE_SECONDS: f64 = 2.0;
 
-/// A compact tile to build ([`Surfaces::take_builds`]): its base sections
-/// and their layer indices, in layer order, and its projected size,
-/// pixels, as priority (largest first).
+/// A compact tile to build ([`Surfaces::take_builds`]): its base and sheet
+/// sections and their layer indices, in layer order, and its projected
+/// size, pixels, as priority (largest first).
 #[derive(Clone, Debug)]
 pub struct BuildRequest {
     /// The tile.
@@ -679,6 +749,12 @@ pub struct BuildRequest {
     /// The overlays that had arrived for the tile, with their layer
     /// indices, in layer order.
     pub overlays: Vec<(usize, Arc<OverlayTile>)>,
+    /// The overlays that target a sheet, as [`DecodedTile::targets`]: not
+    /// composited over the base.
+    pub targets: Vec<(usize, usize)>,
+    /// The section bytes of the tile's non-empty sheets, each with its
+    /// layer index, in layer order: decoded again by [`build_tile`].
+    pub sheet_sections: Vec<(usize, Arc<[u8]>)>,
     /// The hidden layers when the request was made: the drawn geometry is
     /// composited for these.
     pub hidden: BTreeSet<usize>,
@@ -695,6 +771,9 @@ pub struct BuiltTile {
     pub hidden: BTreeSet<usize>,
     /// How many overlays the tile held when the request was made.
     pub overlays: usize,
+    /// The request's sheets decoded again, each with its layer index, in
+    /// layer order; a sheet that no longer decodes is left out (logged).
+    pub sheets: Vec<(usize, Arc<Sheet>)>,
     /// The first shown base with the shown overlays composited; `None`
     /// when every base is hidden.
     pub drawn: Option<Arc<TileGeometry>>,
@@ -708,27 +787,41 @@ pub type BuildOutcome = Result<BuiltTile, String>;
 /// the overlays shown under the request's hidden set, so the frame thread
 /// only stores the result ([`Surfaces::complete_build`]).
 pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
-    let bases = decode_shared_tile(&req.key, &req.sections, &req.layers, &BTreeSet::new())?.bases;
-    let drawn = composite_shown(&bases, &req.overlays, &req.hidden);
+    let bases =
+        decode_shared_tile(&req.key, &req.sections, &req.layers, &LayerKinds::default())?.bases;
+    let drawn = composite_shown(&bases, &req.overlays, &req.targets, &req.hidden);
+    let sheets = (req.sheet_sections.iter())
+        .filter_map(|(layer, bytes)| match sheet::decode(&req.key, bytes) {
+            Ok(t) => Some((*layer, Arc::new(t))),
+            Err(e) => {
+                tracing::warn!(key = %req.key, layer, "sheet tile is invalid: {e}");
+                None
+            }
+        })
+        .collect();
     Ok(BuiltTile {
         bases,
         hidden: req.hidden.clone(),
         overlays: req.overlays.len(),
+        sheets,
         drawn,
     })
 }
 
 /// The first base not in `hidden` with the overlays not in `hidden`
 /// composited over it, or that base itself when no overlay is shown;
-/// `None` when every base is hidden.
+/// `None` when every base is hidden. An overlay in `targets` targets a
+/// sheet and is not composited over the base (`rendering.md` section 7
+/// item 13).
 fn composite_shown(
     bases: &[(usize, Arc<TileGeometry>)],
     overlays: &[(usize, Arc<OverlayTile>)],
+    targets: &[(usize, usize)],
     hidden: &BTreeSet<usize>,
 ) -> Option<Arc<TileGeometry>> {
     let (_, g) = bases.iter().find(|(l, _)| !hidden.contains(l))?;
     let shown: Vec<&OverlayTile> = (overlays.iter())
-        .filter(|(l, _)| !hidden.contains(l))
+        .filter(|(l, _)| !hidden.contains(l) && !targets.iter().any(|(o, _)| o == l))
         .map(|(_, o)| o.as_ref())
         .collect();
     Some(if shown.is_empty() {
@@ -823,17 +916,23 @@ pub struct Surfaces {
     /// Every tile the latest selection looked at: the tiles it walked and
     /// the children it checked or asked for. Eviction keeps them.
     used: std::collections::HashSet<SurfaceKey>,
-    /// Every ready tile's base and overlays (`rendering.md` section 7
-    /// item 6).
+    /// Every ready tile's base, overlays, and sheets (`rendering.md`
+    /// section 7 items 6 and 9).
     layers: HashMap<SurfaceKey, TileLayers>,
-    /// Ready tiles whose overlay layers are still to come: kept in the
-    /// wanted set so they arrive.
+    /// Ready tiles whose overlay or sheet layers are still to come: kept
+    /// in the wanted set so they arrive.
     pending: std::collections::HashSet<SurfaceKey>,
     /// The hidden layers, by index (`rendering.md` section 7 item 7).
     hidden: BTreeSet<usize>,
     /// The `required` overlay layers, by index (`client-compute.md`
     /// section 2.2).
     required: BTreeSet<usize>,
+    /// The sheet layers, by index (`client-compute.md` section 2.2): a
+    /// tile waits on each shown one until it arrives or fails.
+    sheet_layers: BTreeSet<usize>,
+    /// Sheet tiles arrived (empty or not) and sheet tiles that failed, so
+    /// far ([`SheetCounts`]).
+    sheet_counts: SheetCounts,
     /// The time, seconds, of the latest selection: the clock tiles'
     /// arrivals and [`OVERLAY_WAIT_SECONDS`] are measured on.
     now: f64,
@@ -954,8 +1053,9 @@ impl Surfaces {
     /// Takes up a build with another layer list (`client-compute.md`
     /// section 2.3): `map[i]` is layer `i`'s index in the new build
     /// ([`crate::protocol::BuildDescription::layer_map`]), `hidden` and
-    /// `required` are the new build's hidden and required layers. Every
-    /// held tile drops a gone layer's base and overlay, takes its layers'
+    /// `required` are the new build's hidden and required layers (the
+    /// sheet layers are set apart, [`Surfaces::set_sheet_layers`]). Every
+    /// held tile drops a gone layer's base, overlay, and sheet, takes its layers'
     /// new indices, and is drawn again from what is left; then every tile
     /// with an answer is asked for again while it stays drawn, so a new
     /// layer arrives.
@@ -978,9 +1078,26 @@ impl Surfaces {
                     })
                 })
                 .collect();
+            let orphans: BTreeSet<usize> = (l.targets.iter())
+                .filter(|(_, t)| moved(*t).is_none())
+                .map(|(o, _)| *o)
+                .collect();
             l.overlays = (std::mem::take(&mut l.overlays).into_iter())
+                .filter(|(i, _)| !orphans.contains(i))
                 .filter_map(|(i, o)| Some((moved(i)?, o)))
                 .collect();
+            l.targets = (std::mem::take(&mut l.targets).into_iter())
+                .filter_map(|(o, t)| Some((moved(o)?, moved(t)?)))
+                .collect();
+            l.sheets = (std::mem::take(&mut l.sheets).into_iter())
+                .filter_map(|h| {
+                    Some(HeldSheet {
+                        layer: moved(h.layer)?,
+                        ..h
+                    })
+                })
+                .collect();
+            l.sheets.sort_by_key(|h| h.layer);
             l.failed = l.failed.iter().filter_map(|&i| moved(i)).collect();
             l.waiting = l.waiting.iter().filter_map(|&i| moved(i)).collect();
             l.bases.sort_by_key(|b| b.layer);
@@ -1007,6 +1124,42 @@ impl Surfaces {
         self.required = required;
     }
 
+    /// The sheet layers, by index (`client-compute.md` section 2.2,
+    /// [`crate::protocol::BuildDescription::sheet_layers`]): a tile waits
+    /// on each shown one until its tile arrives or fails before it
+    /// replaces its parent (`rendering.md` section 7 item 9).
+    pub fn set_sheet_layers(&mut self, sheets: BTreeSet<usize>) {
+        self.sheet_layers = sheets;
+    }
+
+    /// The decoded sheets `key` holds, each with its layer index, in layer
+    /// order (`rendering.md` section 7 item 9): every sheet layer's tile
+    /// that has arrived, empty or not. A compact tile holds only its empty
+    /// sheets; the others are decoded again when it is built.
+    pub fn sheets(&self, key: &SurfaceKey) -> Vec<(usize, Arc<Sheet>)> {
+        (self.layers.get(key).into_iter())
+            .flat_map(|l| l.sheets.iter())
+            .filter_map(|h| Some((h.layer, Arc::clone(h.sheet.as_ref()?))))
+            .collect()
+    }
+
+    /// The overlays of `key` that target a sheet, as
+    /// [`DecodedTile::targets`]: held, and not composited over the base.
+    pub fn overlay_targets(&self, key: &SurfaceKey) -> Vec<(usize, usize)> {
+        self.layers
+            .get(key)
+            .map_or_else(Vec::new, |l| l.targets.clone())
+    }
+
+    /// The sheet tiles arrived and failed so far, and the bytes of the
+    /// sheets held now (`crate::budget`, the overlay text).
+    pub fn sheet_counts(&self) -> SheetCounts {
+        SheetCounts {
+            bytes: (self.layers.values()).map(TileLayers::sheet_bytes).sum(),
+            ..self.sheet_counts
+        }
+    }
+
     /// The compact tiles wanted built since the last call, largest
     /// projected size first: the fetcher builds each off the frame thread
     /// ([`build_tile`]) and hands it back to [`Surfaces::complete_build`].
@@ -1026,6 +1179,11 @@ impl Surfaces {
                     layers,
                     priority,
                     overlays: l.overlays.clone(),
+                    targets: l.targets.clone(),
+                    sheet_sections: (l.sheets.iter())
+                        .filter(|h| h.sheet.is_none())
+                        .filter_map(|h| Some((h.layer, Arc::clone(h.section.as_ref()?))))
+                        .collect(),
                     hidden: self.hidden.clone(),
                 })
             })
@@ -1053,6 +1211,11 @@ impl Surfaces {
                 for b in &mut l.bases {
                     if let Some((_, g)) = built.bases.iter().find(|(layer, _)| *layer == b.layer) {
                         b.geometry = Some(Arc::clone(g));
+                    }
+                }
+                for h in &mut l.sheets {
+                    if let Some((_, t)) = built.sheets.iter().find(|(layer, _)| *layer == h.layer) {
+                        h.sheet.get_or_insert_with(|| Arc::clone(t));
                     }
                 }
                 let same = built.hidden == self.hidden && l.overlays.len() == built.overlays;
@@ -1158,15 +1321,19 @@ impl Surfaces {
     }
 
     /// Applies a finished or partly finished request
-    /// (`rendering.md` section 7 item 6): the tile is drawn with the
+    /// (`rendering.md` section 7 items 6 and 9): the tile is drawn with the
     /// overlays it has, and a later completion with more overlays replaces
-    /// its material (a new geometry, so its GPU copy is rebuilt).
-    /// `partial` is `true` while overlays are still to come.
+    /// its material (a new geometry, so its GPU copy is rebuilt); the
+    /// sheets that have arrived are held beside them, in layer order.
+    /// `partial` is `true` while overlays or sheets are still to come. An
+    /// invalid overlay or sheet is logged once and the tile is drawn
+    /// without it.
     ///
     /// Completions of one request may arrive out of order (the native
     /// fetcher decodes each on its own thread): a partial completion is
     /// ignored when the tile already holds the request's final one, or as
-    /// many overlays (arrived or failed), so a stale partial never replaces a fuller tile.
+    /// many overlays and sheets (arrived or failed), so a stale partial
+    /// never replaces a fuller tile.
     pub fn complete_layers(
         &mut self,
         key: SurfaceKey,
@@ -1175,10 +1342,11 @@ impl Surfaces {
     ) {
         if partial {
             if let (Some(held), Ok(d)) = (self.layers.get(&key), &outcome) {
-                // Overlays that failed count as arrived: a later
+                // Overlays and sheets that failed count as arrived: a later
                 // completion holds them too.
-                let had = held.overlays.len() + held.failed.len();
-                if !self.pending.contains(&key) || had >= d.overlays.len() + d.failed.len() {
+                let had = held.overlays.len() + held.sheets.len() + held.failed.len();
+                let has = d.overlays.len() + d.sheets.len() + d.failed.len();
+                if !self.pending.contains(&key) || had >= has {
                     return;
                 }
             }
@@ -1195,6 +1363,9 @@ impl Surfaces {
                 bases,
                 sections,
                 overlays,
+                targets,
+                sheets,
+                sheet_sections,
                 failed,
                 waiting,
             }) if !bases.is_empty() => {
@@ -1217,16 +1388,38 @@ impl Surfaces {
                         geometry: Some(g),
                     })
                     .collect();
+                let had: BTreeSet<usize> = (held.iter())
+                    .flat_map(|h| h.sheets.iter().map(|s| s.layer))
+                    .collect();
                 let mut known = held.map(|h| h.failed).unwrap_or_default();
                 for (layer, reason) in failed {
                     if known.insert(layer) {
-                        tracing::warn!(key = %key, layer, "overlay tile is invalid: {reason}");
+                        let what = if self.sheet_layers.contains(&layer) {
+                            self.sheet_counts.failed += 1;
+                            "sheet"
+                        } else {
+                            "overlay"
+                        };
+                        tracing::warn!(key = %key, layer, "{what} tile is invalid: {reason}");
                     }
                 }
+                self.sheet_counts.arrived +=
+                    sheets.iter().filter(|(l, _)| !had.contains(l)).count() as u64;
+                let sheets = (sheets.into_iter())
+                    .map(|(layer, t)| HeldSheet {
+                        layer,
+                        section: (sheet_sections.iter())
+                            .find(|(l, _)| *l == layer)
+                            .map(|(_, b)| Arc::clone(b)),
+                        sheet: Some(t),
+                    })
+                    .collect();
                 let waiting = if partial { waiting } else { Vec::new() };
                 let mut layers = TileLayers {
                     bases,
                     overlays,
+                    targets,
+                    sheets,
                     failed: known,
                     waiting,
                     arrived_at,
@@ -1406,10 +1599,12 @@ impl Surfaces {
 
     /// Whether `key` may take its part in its parent's split before its
     /// geometry is needed: it is empty, or it has arrived with a surface
-    /// and the overlays it waits for (`rendering.md` section 7 item 6):
-    /// every shown overlay layer has arrived for it, failed for it, or is
-    /// not `required` and [`OVERLAY_WAIT_SECONDS`] have passed since its
-    /// surface tile arrived. A hidden overlay is never waited for.
+    /// and the overlays and sheets it waits for (`rendering.md` section 7
+    /// items 6 and 9): every shown overlay layer has arrived for it,
+    /// failed for it, or is not `required` and [`OVERLAY_WAIT_SECONDS`]
+    /// have passed since its surface tile arrived, and every shown sheet
+    /// layer has arrived or failed for it. A hidden layer is never waited
+    /// for.
     fn arrived_for_split(&self, key: &SurfaceKey) -> bool {
         match self.tiles.get(key) {
             Some(State::Empty) => true,
@@ -1418,7 +1613,9 @@ impl Surfaces {
                 l.waiting.iter().all(|layer| {
                     self.hidden.contains(layer)
                         || l.failed.contains(layer)
-                        || (waited && !self.required.contains(layer))
+                        || (waited
+                            && !self.required.contains(layer)
+                            && !self.sheet_layers.contains(layer))
                 })
             }),
             _ => false,
@@ -1815,15 +2012,51 @@ struct Base {
     geometry: Option<Arc<TileGeometry>>,
 }
 
-/// A tile's base surfaces and the overlays that have arrived for it.
+/// One sheet layer's tile held by a tile (`rendering.md` section 7 item
+/// 9): its section, kept to decode it again, and the decoded sheet while
+/// the tile is built. An empty sheet keeps no section and stays decoded.
+#[derive(Clone, Debug)]
+struct HeldSheet {
+    layer: usize,
+    section: Option<Arc<[u8]>>,
+    sheet: Option<Arc<Sheet>>,
+}
+
+impl HeldSheet {
+    /// Bytes held: the section and the decoded sheet.
+    fn bytes(&self) -> u64 {
+        std::mem::size_of::<HeldSheet>() as u64
+            + self.section.as_ref().map_or(0, |s| s.len() as u64)
+            + self.sheet.as_deref().map_or(0, sheet_heap_bytes)
+    }
+}
+
+/// Counts of sheet tiles (`rendering.md` section 7 item 9), for the
+/// overlay text and the memory budget.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SheetCounts {
+    /// Sheet tiles arrived so far, empty or not.
+    pub arrived: u64,
+    /// Sheet tiles that failed so far (invalid; drawn without).
+    pub failed: u64,
+    /// Bytes of the sheet sections and decoded sheets held now.
+    pub bytes: u64,
+}
+
+/// A tile's base surfaces and the overlays and sheets that have arrived
+/// for it.
 #[derive(Clone, Debug)]
 struct TileLayers {
     /// Every non-empty base, in layer order.
     bases: Vec<Base>,
     overlays: Vec<(usize, Arc<OverlayTile>)>,
-    /// Overlay layers whose section was invalid, already logged.
+    /// The overlays that target a sheet, as [`DecodedTile::targets`].
+    targets: Vec<(usize, usize)>,
+    /// Every sheet layer's tile that has arrived, in layer order.
+    sheets: Vec<HeldSheet>,
+    /// Overlay and sheet layers whose section was invalid, already logged.
     failed: BTreeSet<usize>,
-    /// Overlay layers still to come while the tile is pending.
+    /// Overlay and sheet layers still to come while the tile is pending.
     waiting: Vec<usize>,
     /// When the tile's surface tile arrived, on the selection's clock.
     arrived_at: f64,
@@ -1837,9 +2070,10 @@ struct TileLayers {
 impl TileLayers {
     /// Bytes the tile holds (`crate::budget`): each base's section,
     /// summary, and geometry while built (material and shape), each
-    /// overlay, and the drawn geometry's material when it is a composite.
+    /// overlay, each sheet's section and decoded tile, and the drawn
+    /// geometry's material when it is a composite.
     fn bytes(&self, state: &State) -> u64 {
-        let mut n = std::mem::size_of::<TileLayers>() as u64;
+        let mut n = std::mem::size_of::<TileLayers>() as u64 + self.sheet_bytes();
         for b in &self.bases {
             n += std::mem::size_of::<Base>() as u64;
             n += b.section.as_ref().map_or(0, |s| s.len() as u64);
@@ -1864,9 +2098,14 @@ impl TileLayers {
         n
     }
 
+    /// Bytes of the tile's sheets.
+    fn sheet_bytes(&self) -> u64 {
+        self.sheets.iter().map(HeldSheet::bytes).sum()
+    }
+
     /// The geometry to draw: the first shown base with the shown overlays
-    /// composited, or that base itself when no overlay is shown; `None`
-    /// when every base is hidden.
+    /// of the base composited, or that base itself when no such overlay is
+    /// shown; `None` when every base is hidden.
     fn state(&self, hidden: &BTreeSet<usize>) -> State {
         let Some(base) = self.bases.iter().find(|b| !hidden.contains(&b.layer)) else {
             return State::Empty;
@@ -1874,7 +2113,8 @@ impl TileLayers {
         let Some(g) = &base.geometry else {
             return State::Compact(base.summary);
         };
-        match composite_shown(&[(base.layer, Arc::clone(g))], &self.overlays, hidden) {
+        let bases = [(base.layer, Arc::clone(g))];
+        match composite_shown(&bases, &self.overlays, &self.targets, hidden) {
             Some(g) => State::Ready(g),
             None => State::Empty,
         }
@@ -1885,16 +2125,24 @@ impl TileLayers {
         self.bases.iter().any(|b| b.geometry.is_some())
     }
 
-    /// Whether every base keeps its section, so the tile can be built
-    /// again.
+    /// Whether every base and every non-empty sheet keeps its section, so
+    /// the tile can be built again.
     fn can_compact(&self) -> bool {
         self.bases.iter().all(|b| b.section.is_some())
+            && (self.sheets.iter())
+                .all(|h| h.section.is_some() || matches!(h.sheet.as_deref(), Some(Sheet::Empty(_))))
     }
 
-    /// Drops every base's geometry.
+    /// Drops every base's geometry and every non-empty sheet's decoded
+    /// tile; their sections stay.
     fn compact(&mut self) {
         for b in &mut self.bases {
             b.geometry = None;
+        }
+        for h in &mut self.sheets {
+            if h.section.is_some() {
+                h.sheet = None;
+            }
         }
     }
 }
@@ -1911,11 +2159,11 @@ pub(crate) fn decode_tile_timed(
     key: &SurfaceKey,
     sections: &[Arc<[u8]>],
     layers: &[usize],
-    overlays: &BTreeSet<usize>,
+    kinds: &LayerKinds,
 ) -> Result<DecodedTile, String> {
     timed!(
         DECODE_TILE,
-        decode_shared_tile(key, sections, layers, overlays)
+        decode_shared_tile(key, sections, layers, kinds)
     )
 }
 
@@ -1946,6 +2194,33 @@ fn cap<T>(v: &Vec<T>) -> usize {
     v.capacity() * std::mem::size_of::<T>()
 }
 
+/// Bytes a decoded sheet tile holds: the enum, and for a sheet its struct
+/// and each array's capacity (the memory budget). A free function since
+/// the type is the core library's.
+pub fn sheet_heap_bytes(s: &Sheet) -> u64 {
+    let Sheet::Tile(t) = s else {
+        return std::mem::size_of::<Sheet>() as u64;
+    };
+    let terms = |r: &[sheet::RhythmTerms]| -> usize {
+        (r.iter())
+            .map(|t| std::mem::size_of::<sheet::RhythmTerms>() + cap(&t.cos) + cap(&t.sin))
+            .sum()
+    };
+    (std::mem::size_of::<Sheet>()
+        + std::mem::size_of::<sheet::SheetTile>()
+        + cap(&t.rhythm_rates)
+        + cap(&t.top)
+        + cap(&t.parent_top)
+        + cap(&t.presence)
+        + cap(&t.parent_presence)
+        + cap(&t.albedo)
+        + cap(&t.clarity)
+        + cap(&t.roughness)
+        + cap(&t.temperature)
+        + terms(&t.rhythm_terms)
+        + terms(&t.parent_rhythm_terms)) as u64
+}
+
 /// Bytes an overlay tile holds: the struct and each array's capacity (the
 /// memory report). A free function since the type is the core library's.
 pub fn overlay_heap_bytes(o: &OverlayTile) -> u64 {
@@ -1955,7 +2230,13 @@ pub fn overlay_heap_bytes(o: &OverlayTile) -> u64 {
         + o.roughness.capacity()
         + o.parent_coverage.capacity()
         + o.parent_albedo.capacity() * 3
-        + o.parent_roughness.capacity()) as u64
+        + o.parent_roughness.capacity()
+        + o.agitation.as_ref().map_or(0, |a| {
+            std::mem::size_of::<overlay::AgitationChannels>()
+                + a.height.capacity()
+                + a.length.capacity()
+                + a.direction.capacity() * 3
+        })) as u64
 }
 
 #[cfg(feature = "memory-report")]
@@ -2007,7 +2288,7 @@ impl Surfaces {
                 overlays.insert(Arc::as_ptr(o) as usize, overlay_heap_bytes(o));
             }
             // The tile's own bytes in its form: its sections, summaries,
-            // and overlays, and when built its geometries.
+            // overlays, and sheets, and when built its geometries.
             let mut bytes: u64 = l
                 .bases
                 .iter()
@@ -2019,7 +2300,9 @@ impl Surfaces {
                 + l.overlays
                     .iter()
                     .map(|(_, o)| overlay_heap_bytes(o))
-                    .sum::<u64>();
+                    .sum::<u64>()
+                + l.sheet_bytes();
+            m.sheet_bytes += l.sheet_bytes();
             if l.built() {
                 let mut own: Distinct<usize, u64> = Distinct::new();
                 let mut own_shapes: Distinct<usize, u64> = Distinct::new();
@@ -2162,6 +2445,7 @@ pub(crate) mod tests {
             parent_coverage: vec![coverage; overlay::PARENT_COUNT],
             parent_albedo: vec![[albedo; 3]; overlay::PARENT_COUNT],
             parent_roughness: vec![roughness; overlay::PARENT_COUNT],
+            agitation: None,
         }
     }
 
@@ -2235,6 +2519,22 @@ pub(crate) mod tests {
         assert!(m.geometry_bytes < before);
     }
 
+    /// Layer kinds with the overlay layers `overlays`, every other plain.
+    fn overlay_kinds(overlays: &[usize]) -> LayerKinds {
+        let n = overlays.iter().max().map_or(0, |m| m + 1);
+        LayerKinds(
+            (0..n)
+                .map(|i| {
+                    if overlays.contains(&i) {
+                        LayerKind::Overlay { target: None }
+                    } else {
+                        LayerKind::Plain
+                    }
+                })
+                .collect(),
+        )
+    }
+
     fn overlay_bytes(o: &OverlayTile) -> Vec<u8> {
         overlay::encode(o, gx_core::matter::Compression::None)
     }
@@ -2245,7 +2545,7 @@ pub(crate) mod tests {
         let base = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
         let first = overlay_tile(key, 255, 255, 255);
         let second = overlay_tile(key, 128, 0, 0);
-        let overlays: BTreeSet<usize> = [1, 2].into();
+        let overlays = overlay_kinds(&[1, 2]);
         let decode = |sections: &[Vec<u8>], layers: &[usize]| {
             decode_tile(&key, sections, layers, &overlays).unwrap()
         };
@@ -2296,7 +2596,7 @@ pub(crate) mod tests {
         let base = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
         let first = overlay_tile(key, 255, 255, 255);
         let second = overlay_tile(key, 128, 0, 0);
-        let overlays: BTreeSet<usize> = [1, 2].into();
+        let overlays = overlay_kinds(&[1, 2]);
         let decode = |sections: &[Vec<u8>], layers: &[usize]| {
             decode_tile(&key, sections, layers, &overlays).unwrap()
         };
@@ -2435,6 +2735,291 @@ pub(crate) mod tests {
     fn level_zero_tiles_draw_with_no_overlay_yet() {
         let mut s = Surfaces::new();
         s.set_required_layers([1].into());
+        for face in 0..SURFACE_FACES {
+            let key = SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap();
+            let d = DecodedTile {
+                bases: vec![(0, Arc::new(TileGeometry::new(&tile(key))))],
+                waiting: vec![1],
+                ..DecodedTile::default()
+            };
+            s.complete_layers(key, Ok(d), true);
+        }
+        assert!(s.has_surface(FRAME));
+        assert_eq!(levels_at(&mut s, 0.0), [0].into());
+    }
+
+    /// The shapes of the synthetic sheets: made up, none shaped like any
+    /// body's matter.
+    #[derive(Copy, Clone)]
+    pub(crate) enum SheetShape {
+        /// A level top at this height, present everywhere.
+        Level(f32),
+        /// A level top at this height with no presence in the middle of
+        /// the tile.
+        Hole(f32),
+        /// A top rising across the tile from this height, with one rhythm.
+        Slope(f32),
+    }
+
+    /// A synthetic sheet tile of `key` with `shape`, made-up material.
+    pub(crate) fn sheet_tile(key: SurfaceKey, shape: SheetShape) -> sheet::SheetTile {
+        let (base, slope, hole) = match shape {
+            SheetShape::Level(h) => (h, 0.0, false),
+            SheetShape::Hole(h) => (h, 0.0, true),
+            SheetShape::Slope(h) => (h, 3.5, false),
+        };
+        let top = |i: usize| base + slope * i as f32;
+        let side = TILE_VERTICES;
+        let presence = (0..VERTEX_COUNT)
+            .map(|v| {
+                let (i, j) = (v % side, v / side);
+                let middle = (20..45).contains(&i) && (20..45).contains(&j);
+                if hole && middle {
+                    0
+                } else {
+                    255
+                }
+            })
+            .collect();
+        let rhythms = usize::from(slope != 0.0);
+        let terms = |n: usize| sheet::RhythmTerms {
+            cos: vec![0.25; n],
+            sin: vec![-0.5; n],
+        };
+        sheet::SheetTile {
+            key,
+            state: if hole {
+                sheet::State::Solid
+            } else {
+                sheet::State::Fluid
+            },
+            density: 1234.0,
+            refractive_index: 1.21,
+            rhythm_rates: vec![0.0031; rhythms],
+            top: (0..sheet::TOP_COUNT)
+                .map(|n| top(n % sheet::TOP_SIDE))
+                .collect(),
+            parent_top: (0..sheet::PARENT_TOP_COUNT)
+                .map(|n| top(2 * (n % sheet::PARENT_TOP_SIDE)))
+                .collect(),
+            presence,
+            parent_presence: vec![255; overlay::PARENT_COUNT],
+            albedo: vec![[30, 120, 210]; VERTEX_COUNT],
+            clarity: vec![[150, 140, 130]; VERTEX_COUNT],
+            roughness: vec![17; VERTEX_COUNT],
+            temperature: vec![SURFACE_KELVIN - 9.0; VERTEX_COUNT],
+            rhythm_terms: (0..rhythms).map(|_| terms(sheet::RHYTHM_COUNT)).collect(),
+            parent_rhythm_terms: (0..rhythms)
+                .map(|_| terms(sheet::PARENT_RHYTHM_COUNT))
+                .collect(),
+        }
+    }
+
+    fn sheet_bytes(key: SurfaceKey, shape: SheetShape) -> Vec<u8> {
+        sheet::encode(&sheet_tile(key, shape), gx_core::matter::Compression::None)
+    }
+
+    /// Plain base 0, sheet 1, an overlay targeting sheet 1, sheet 3, and
+    /// an overlay of the base.
+    fn sheet_kinds() -> LayerKinds {
+        LayerKinds(vec![
+            LayerKind::Plain,
+            LayerKind::Sheet,
+            LayerKind::Overlay { target: Some(1) },
+            LayerKind::Sheet,
+            LayerKind::Overlay { target: None },
+        ])
+    }
+
+    #[test]
+    fn sections_decode_by_their_layers_kind() {
+        let key = SurfaceKey::new(FRAME, 4, 1, 1, 0).unwrap();
+        let base = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
+        let targeted = overlay_tile(key, 255, 255, 255);
+        let plain = overlay_tile(key, 128, 0, 0);
+        let sections = [
+            base.clone(),
+            sheet_bytes(key, SheetShape::Hole(-50.0)),
+            overlay_bytes(&targeted),
+            sheet::encode_empty(&key),
+            overlay_bytes(&plain),
+        ];
+        let d = decode_tile(&key, &sections, &[0, 1, 2, 3, 4], &sheet_kinds()).unwrap();
+        assert_eq!(d.bases.len(), 1);
+        // Both sheets in layer order, the empty one too; only the
+        // non-empty one keeps its section.
+        let layers: Vec<usize> = d.sheets.iter().map(|(l, _)| *l).collect();
+        assert_eq!(layers, vec![1, 3]);
+        let want = sheet_tile(key, SheetShape::Hole(-50.0));
+        assert_eq!(*d.sheets[0].1, Sheet::Tile(Box::new(want)));
+        assert_eq!(*d.sheets[1].1, Sheet::Empty(key));
+        assert_eq!(
+            d.sheet_sections.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec![1]
+        );
+        // Both overlays held, the targeted one marked.
+        assert_eq!(
+            d.overlays.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert_eq!(d.targets, vec![(2, 1)]);
+        assert!(d.failed.is_empty());
+
+        // A surface tile under a sheet layer fails alone; a sheet tile
+        // under a plain layer fails the tile, as any invalid base does.
+        let d = decode_tile(&key, &[base.clone(), base.clone()], &[0, 1], &sheet_kinds()).unwrap();
+        assert!(d.sheets.is_empty());
+        assert_eq!(
+            d.failed.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let level = sheet_bytes(key, SheetShape::Level(10.0));
+        assert!(decode_tile(&key, std::slice::from_ref(&level), &[0], &sheet_kinds()).is_err());
+        // A sheet tile under an overlay layer fails alone.
+        let d = decode_tile(&key, &[base, level], &[0, 2], &sheet_kinds()).unwrap();
+        assert_eq!(
+            d.failed.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn tiles_hold_their_sheets_and_a_targeted_overlay_leaves_the_base_alone() {
+        let key = SurfaceKey::new(FRAME, 4, 1, 1, 0).unwrap();
+        let base = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
+        let targeted = overlay_tile(key, 255, 255, 255);
+        let plain = overlay_tile(key, 128, 0, 0);
+        let sections = [
+            base.clone(),
+            sheet_bytes(key, SheetShape::Slope(-80.0)),
+            overlay_bytes(&targeted),
+            sheet_bytes(key, SheetShape::Level(40.0)),
+            overlay_bytes(&plain),
+        ];
+        let kinds = sheet_kinds();
+        let mut s = Surfaces::new();
+        s.set_sheet_layers([1, 3].into());
+        let d = decode_tile(&key, &sections, &[0, 1, 2, 3, 4], &kinds).unwrap();
+        s.complete_layers(key, Ok(d.clone()), false);
+        // Not wanted built: held compact at once, its sheet sections kept.
+        assert!(s.drawn_geometry(&key).is_none());
+        assert!(s.sheets(&key).is_empty());
+        let compact = s.sheet_counts();
+        assert_eq!((compact.arrived, compact.failed), (2, 0));
+        assert_eq!(
+            compact.bytes,
+            (2 * std::mem::size_of::<HeldSheet>() + sections[1].len() + sections[3].len()) as u64
+        );
+        // Built again: the same sheets, in layer order.
+        s.want_built(key, 1.0, BuiltReason::Drawn);
+        s.build_now();
+        let held = s.sheets(&key);
+        assert_eq!(held, d.sheets);
+        assert!(s.sheet_counts().bytes > compact.bytes);
+        assert_eq!(s.overlay_targets(&key), vec![(2, 1)]);
+        // The material is the base with the base's overlay alone.
+        let geometry = Arc::new(TileGeometry::new(&tile(key)));
+        let want = composite_tile(&geometry, &[&plain]);
+        let drawn = s.drawn_geometry(&key).unwrap();
+        assert_eq!(drawn.albedo, want.albedo);
+        assert_eq!(drawn.roughness, want.roughness);
+        // Without the base's overlay the targeted one changes nothing.
+        s.set_hidden_layers([4].into());
+        let drawn = s.drawn_geometry(&key).unwrap();
+        assert_eq!(drawn.albedo, geometry.albedo);
+        assert_eq!(drawn.roughness, geometry.roughness);
+        // Held bytes count the sheets.
+        let mut without = Surfaces::new();
+        let bare = decode_tile(&key, &[base], &[0], &kinds).unwrap();
+        without.complete_layers(key, Ok(bare), false);
+        without.want_built(key, 1.0, BuiltReason::Drawn);
+        without.build_now();
+        without.set_hidden_layers([4].into());
+        assert!(s.held_bytes() >= without.held_bytes() + s.sheet_counts().bytes);
+        // A build that drops a sheet layer drops its tiles and the overlay
+        // that targets it.
+        s.switch_layers(
+            &[Some(0), None, Some(1), Some(2), Some(3)],
+            [3].into(),
+            BTreeSet::new(),
+        );
+        s.set_sheet_layers([2].into());
+        assert_eq!(
+            s.sheets(&key).iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(s.overlay_targets(&key).is_empty());
+        assert_eq!(s.layers[&key].overlays.len(), 1);
+    }
+
+    /// [`waiting_children`] with sheet layer 1 still to come.
+    fn waiting_for_sheets(hidden: BTreeSet<usize>) -> Surfaces {
+        let mut s = Surfaces::new();
+        s.set_sheet_layers([1].into());
+        s.set_hidden_layers(hidden);
+        for face in 0..SURFACE_FACES {
+            let key = SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap();
+            s.complete(key, Ok(Some(Arc::new(TileGeometry::new(&tile(key))))));
+        }
+        let root = SurfaceKey::new(FRAME, 0, 0, 0, 0).unwrap();
+        for c in root.children().unwrap() {
+            s.complete_layers(c, Ok(waiting_child(c, None)), true);
+        }
+        s
+    }
+
+    #[test]
+    fn a_late_sheet_keeps_the_parent_until_it_arrives() {
+        let mut s = waiting_for_sheets(BTreeSet::new());
+        assert_eq!(levels_at(&mut s, 0.0), [0].into());
+        assert_eq!(levels_at(&mut s, 60.0), [0].into(), "no time limit");
+        let root = SurfaceKey::new(FRAME, 0, 0, 0, 0).unwrap();
+        for c in root.children().unwrap() {
+            let d = DecodedTile {
+                bases: vec![(0, Arc::new(TileGeometry::new(&tile(c))))],
+                sheets: vec![(
+                    1,
+                    Arc::new(Sheet::Tile(Box::new(sheet_tile(c, SheetShape::Level(5.0))))),
+                )],
+                ..DecodedTile::default()
+            };
+            s.complete_layers(c, Ok(d), false);
+        }
+        assert_eq!(levels_at(&mut s, 60.0), [1].into());
+        assert_eq!(s.sheet_counts().arrived, 4);
+    }
+
+    #[test]
+    fn a_failed_sheet_releases_the_split() {
+        let mut s = waiting_for_sheets(BTreeSet::new());
+        assert_eq!(levels_at(&mut s, 0.0), [0].into());
+        let root = SurfaceKey::new(FRAME, 0, 0, 0, 0).unwrap();
+        for c in root.children().unwrap() {
+            let d = DecodedTile {
+                bases: vec![(0, Arc::new(TileGeometry::new(&tile(c))))],
+                failed: vec![(1, "code 1: bad".to_string())],
+                ..DecodedTile::default()
+            };
+            s.complete_layers(c, Ok(d), false);
+        }
+        assert_eq!(levels_at(&mut s, 0.0), [1].into());
+        let counts = s.sheet_counts();
+        assert_eq!((counts.arrived, counts.failed), (0, 4));
+    }
+
+    #[test]
+    fn a_hidden_sheet_is_not_waited_for() {
+        let mut s = waiting_for_sheets([1].into());
+        assert_eq!(levels_at(&mut s, 0.0), [1].into());
+        // Shown again while still to come: waited for again.
+        s.set_hidden_layers(BTreeSet::new());
+        assert_eq!(levels_at(&mut s, 0.0), [0].into());
+    }
+
+    #[test]
+    fn level_zero_tiles_draw_with_no_sheet_yet() {
+        let mut s = Surfaces::new();
+        s.set_sheet_layers([1].into());
         for face in 0..SURFACE_FACES {
             let key = SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap();
             let d = DecodedTile {
@@ -2715,7 +3300,7 @@ pub(crate) mod tests {
             let outcome = if key.level <= max_level {
                 let bytes =
                     gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
-                decode_tile(&key, &[bytes], &[0], &BTreeSet::new())
+                decode_tile(&key, &[bytes], &[0], &LayerKinds::default())
             } else {
                 Ok(DecodedTile::default())
             };
@@ -2869,7 +3454,7 @@ pub(crate) mod tests {
         for key in s.take_requests() {
             let bytes = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
             let outcome = if key.level <= 11 {
-                decode_tile(&key, &[bytes], &[0], &BTreeSet::new())
+                decode_tile(&key, &[bytes], &[0], &LayerKinds::default())
             } else {
                 Ok(DecodedTile::default())
             };

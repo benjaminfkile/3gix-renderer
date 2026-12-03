@@ -2199,6 +2199,7 @@ mod tile_vertex_tests {
             parent_coverage: vec![coverage; overlay::PARENT_COUNT],
             parent_albedo: vec![[albedo; 3]; overlay::PARENT_COUNT],
             parent_roughness: vec![roughness; overlay::PARENT_COUNT],
+            agitation: None,
         }
     }
 

@@ -164,6 +164,11 @@ pub struct MockLayer {
     /// A surface overlay layer (`client-compute.md` section 2.2): never
     /// made empty by an exclusive layer.
     pub overlay: bool,
+    /// A sheet layer (`client-compute.md` section 2.2): never made empty
+    /// by an exclusive layer.
+    pub sheet: bool,
+    /// The id of the sheet layer an overlay layer targets.
+    pub target: Option<String>,
     /// Whether clients start with the layer drawn.
     pub shown: bool,
     /// Every surface tile of this layer is stored already: made by this on
@@ -211,6 +216,8 @@ impl MockLayer {
             exclusive: self.exclusive,
             overlay: self.overlay,
             required: false,
+            sheet: self.sheet,
+            target: self.target.clone(),
             shown: self.shown,
             max_depth: self.max_depth.clone(),
             span_seconds: self.span_seconds,
@@ -218,6 +225,18 @@ impl MockLayer {
             shared: self.shared,
             source_epochs: None,
             inputs: self.inputs.clone(),
+        }
+    }
+
+    /// The kind the hub validates the layer's submissions with
+    /// (`matter-format.md` sections 12.5 and 13.6).
+    fn kind(&self) -> gx_core::LayerKind {
+        if self.sheet {
+            gx_core::LayerKind::Sheet
+        } else if self.overlay {
+            gx_core::LayerKind::Overlay
+        } else {
+            gx_core::LayerKind::Plain
         }
     }
 
@@ -430,6 +449,7 @@ struct Space {
 struct Permit {
     address: String,
     key: ChunkKey,
+    kind: gx_core::LayerKind,
 }
 
 /// The mock storage's signing secret: made up, and only ever local.
@@ -1388,7 +1408,7 @@ fn is_empty_for_layer(l: &MockLayer, key: &ChunkKey, exclusive: &BTreeMap<u64, &
         return false;
     };
     let owned_elsewhere =
-        !l.overlay && exclusive.get(&frame_id).is_some_and(|owner| *owner != l.id);
+        !l.overlay && !l.sheet && exclusive.get(&frame_id).is_some_and(|owner| *owner != l.id);
     !l.attachment.contains(frame_id) || owned_elsewhere || depth > l.max_depth_for(frame_id)
 }
 
@@ -1701,6 +1721,7 @@ fn upload_links(state: &State, body: &[u8]) -> (&'static str, serde_json::Value)
             Permit {
                 address: r.address.clone(),
                 key,
+                kind: l.kind(),
             },
         );
         c.links_signed.fetch_add(1, Ordering::SeqCst);
@@ -1762,7 +1783,7 @@ fn staging_put(state: &State, target: &str, head: &Head, body: &[u8]) -> &'stati
         }
         return "200 OK";
     }
-    if gx_core::validate(&permit.key.to_string(), body).is_err() {
+    if gx_core::validate_for_kind(&permit.key.to_string(), body, permit.kind).is_err() {
         c.uploads_refused.fetch_add(1, Ordering::SeqCst);
         return "200 OK";
     }
@@ -1839,7 +1860,7 @@ fn upload(
             "the body does not hash to X-Content-Sha256",
         );
     }
-    if let Err(e) = gx_core::validate(&key.to_string(), body) {
+    if let Err(e) = gx_core::validate_for_kind(&key.to_string(), body, l.kind()) {
         return refuse("400 Bad Request", &e.to_string());
     }
     space
@@ -1993,6 +2014,8 @@ pub fn registry_layer(id: &str, registry: &[u8]) -> MockLayer {
         attachment: Attachment::Frames(Vec::new()),
         exclusive: false,
         overlay: false,
+        sheet: false,
+        target: None,
         shown: true,
         stored_surfaces: None,
         max_depth: BTreeMap::new(),
@@ -2017,6 +2040,8 @@ pub fn stored_layer(id: &str, max_depth: u8, make: SectionMaker) -> MockLayer {
         attachment: Attachment::All,
         exclusive: false,
         overlay: false,
+        sheet: false,
+        target: None,
         shown: true,
         stored_surfaces: None,
         max_depth: [("*".to_string(), max_depth)].into(),
@@ -2073,6 +2098,8 @@ pub fn example_matter_layer(
         attachment: Attachment::All,
         exclusive: false,
         overlay: false,
+        sheet: false,
+        target: None,
         shown: true,
         stored_surfaces: None,
         max_depth: [("*".to_string(), max_depth)].into(),

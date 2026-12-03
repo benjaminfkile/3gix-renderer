@@ -173,12 +173,13 @@ pub struct SurfaceMemory {
     pub ready: usize,
     /// Arrived tiles held compact (`crate::tiles` module docs).
     pub compact: usize,
-    /// Bytes of the compact tiles: section bytes, summary, and overlays.
+    /// Bytes of the compact tiles: section bytes, summary, overlays, and
+    /// sheet sections.
     pub compact_bytes: u64,
     /// Arrived tiles held built.
     pub built: usize,
-    /// Bytes of the built tiles: section bytes, summary, overlays, and
-    /// geometry (material and shape).
+    /// Bytes of the built tiles: section bytes, summary, overlays, sheets
+    /// (sections and decoded tiles), and geometry (material and shape).
     pub built_bytes: u64,
     /// Of the built tiles, those drawn.
     pub built_drawn: usize,
@@ -228,6 +229,9 @@ pub struct SurfaceMemory {
     pub overlay_bytes: u64,
     /// Bytes of the drawn tiles' overlay tiles.
     pub drawn_overlay_bytes: u64,
+    /// Bytes of every sheet tile held: sections and decoded tiles
+    /// (`rendering.md` section 7 item 9).
+    pub sheet_bytes: u64,
 }
 
 /// Cell memory ([`crate::stream::CellCache::memory`]).

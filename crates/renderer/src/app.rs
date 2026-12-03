@@ -190,6 +190,7 @@ pub fn matter_stats(world: &World, fetcher: Option<&Fetcher>, scene: &Scene) -> 
         volumes_drawn: scene.volumes.len(),
         sprites_drawn: scene.sprites.len(),
         lights_active: scene.lights.len(),
+        sheets: world.surfaces().sheet_counts(),
         frame_step_p95_ms: world
             .step_times()
             .recent_percentile(crate::clock::OVERLAY_STEPS, 95.0),
@@ -443,6 +444,9 @@ impl HeadlessStats {
             "modules_loaded": m.modules_loaded,
             "uploads_queued": m.uploads_queued,
             "uploads_queued_bytes": m.uploads_queued_bytes,
+            "sheet_tiles_arrived": m.sheets.arrived,
+            "sheet_tiles_failed": m.sheets.failed,
+            "sheet_bytes": m.sheets.bytes,
             "uploads_offered": m.uploads_offered,
             "uploads_sent": m.uploads_sent,
             "uploads_already_stored": m.uploads_already_stored,

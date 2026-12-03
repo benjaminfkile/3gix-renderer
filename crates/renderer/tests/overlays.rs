@@ -67,6 +67,7 @@ fn stain_tile(key: &SurfaceKey) -> OverlayTile {
         parent_coverage: vec![128; PARENT_COUNT],
         parent_albedo: vec![[10, 10, 10]; PARENT_COUNT],
         parent_roughness: vec![30; PARENT_COUNT],
+        agitation: None,
     }
 }
 
@@ -86,6 +87,8 @@ fn space_layers(stain_shown: bool) -> Vec<MockLayer> {
         attachment: Attachment::All,
         exclusive: false,
         overlay: true,
+        sheet: false,
+        target: None,
         shown: true,
         stored_surfaces: None,
         max_depth: [("*".to_string(), 4)].into(),

@@ -201,7 +201,7 @@ impl WebFetcher {
         hub.keep_up();
         let build = Rc::new(hub.build().clone());
         let stats = WorkerStats::new();
-        let overlay_layers = hub.build().overlay_layers();
+        let late_layers = hub.build().layer_kinds().late_layers();
         let hidden_layers = hub.build().initially_hidden_layers();
         let routes = hub.routes();
         let layer_ids = build.layers.iter().map(|l| l.layer.clone()).collect();
@@ -225,7 +225,7 @@ impl WebFetcher {
             stats,
             coordinator: {
                 let mut c = Coordinator::new();
-                c.set_overlay_layers(overlay_layers);
+                c.set_late_layers(late_layers);
                 c.set_hidden_layers(hidden_layers, 0.0);
                 c
             },
@@ -350,8 +350,11 @@ impl WebFetcher {
             }
             self.builds.clear();
             let map = self.build.layer_map(&build);
-            self.coordinator
-                .switch_layers(&map, build.layers.len(), build.overlay_layers());
+            self.coordinator.switch_layers(
+                &map,
+                build.layers.len(),
+                build.layer_kinds().late_layers(),
+            );
             self.out.push(FetchEvent::Layers {
                 build: Arc::new(build.clone()),
                 map,
@@ -359,7 +362,8 @@ impl WebFetcher {
         }
         self.build = Rc::new(build.clone());
         self.uploads.set_build(&build.build_id);
-        self.coordinator.set_overlay_layers(build.overlay_layers());
+        self.coordinator
+            .set_late_layers(build.layer_kinds().late_layers());
         if let Some(plan) = self.coordinator.plan_mut() {
             plan.build = build;
             plan.epochs = epochs;
@@ -927,14 +931,14 @@ impl WebFetcher {
                     let bytes = done.sections.iter().map(|s| s.bytes.len() as u64).sum();
                     let sections: Vec<Arc<[u8]>> =
                         done.sections.iter().map(|a| a.bytes.clone()).collect();
-                    let overlays = self.build.overlay_layers();
+                    let kinds = self.build.layer_kinds();
                     self.out.push(FetchEvent::Surface {
                         key,
                         outcome: crate::tiles::decode_tile_timed(
                             &key,
                             &sections,
                             &done.layers,
-                            &overlays,
+                            &kinds,
                         )
                         .map(|d| d.waiting_on(done.waiting)),
                         partial: done.partial,

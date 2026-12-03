@@ -2159,6 +2159,9 @@ impl FetchEvent {
                         hidden: b.hidden.into_iter().filter_map(moved).collect(),
                         // Composited again from the tile's own layers.
                         overlays: usize::MAX,
+                        sheets: (b.sheets.into_iter())
+                            .filter_map(|(l, t)| Some((moved(l)?, t)))
+                            .collect(),
                         drawn: b.drawn,
                     }
                 }),
@@ -2904,7 +2907,7 @@ mod native {
             pool.set_inputs(Arc::clone(&inputs) as Arc<dyn gx_worker::InputSource>);
             tracing::info!(threads = pool.size(), "worker started");
             let mut coordinator = Coordinator::new();
-            coordinator.set_overlay_layers(client.build().overlay_layers());
+            coordinator.set_late_layers(client.build().layer_kinds().late_layers());
             coordinator.set_hidden_layers(client.build().initially_hidden_layers(), 0.0);
             client.keep_up(&handle);
             Ok(Fetcher {
@@ -3015,8 +3018,11 @@ mod native {
             self.uploads.wake.notify_one();
             if !self.build.same_layers(&build) {
                 let map = self.build.layer_map(&build);
-                self.coordinator
-                    .switch_layers(&map, build.layers.len(), build.overlay_layers());
+                self.coordinator.switch_layers(
+                    &map,
+                    build.layers.len(),
+                    build.layer_kinds().late_layers(),
+                );
                 self.layer_maps.push(map.clone());
                 self.out.push(FetchEvent::Layers {
                     build: Arc::new(build.clone()),
@@ -3024,7 +3030,8 @@ mod native {
                 });
             }
             self.build = Arc::new(build.clone());
-            self.coordinator.set_overlay_layers(build.overlay_layers());
+            self.coordinator
+                .set_late_layers(build.layer_kinds().late_layers());
             if let Some(plan) = self.coordinator.plan_mut() {
                 plan.build = build;
                 plan.epochs = epochs;
@@ -3513,7 +3520,7 @@ mod native {
                         let bytes = done.sections.iter().map(|s| s.len() as u64).sum();
                         let tx = self.tx.clone();
                         let generation = self.layer_maps.len();
-                        let overlays = self.build.overlay_layers();
+                        let kinds = self.build.layer_kinds();
                         self.decoding += 1;
                         self.handle.spawn_blocking(move || {
                             let sections: Vec<Arc<[u8]>> =
@@ -3522,7 +3529,7 @@ mod native {
                                 &key,
                                 &sections,
                                 &done.layers,
-                                &overlays,
+                                &kinds,
                             )
                             .map(|d| d.waiting_on(done.waiting));
                             let _ = tx.send(Internal::Event(

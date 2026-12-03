@@ -234,9 +234,9 @@ impl Plan {
 
     /// `true` when `layer` is `empty` for `key` (`client-compute.md`
     /// section 2.4): not attached to the key's frame, an exclusive layer
-    /// of another id owns the frame and this layer is not an overlay, or
-    /// the depth (a surface tile's level) exceeds the layer's max depth
-    /// for the frame. The registry key is never `empty`.
+    /// of another id owns the frame and this layer is neither an overlay
+    /// nor a sheet layer, or the depth (a surface tile's level) exceeds
+    /// the layer's max depth for the frame. The registry key is never `empty`.
     pub fn is_empty(&self, layer: &LayerConfig, key: &ChunkKey) -> bool {
         let (frame_id, depth) = match key {
             ChunkKey::Cell(c) => (c.frame_id, c.depth),
@@ -245,6 +245,7 @@ impl Plan {
         };
         let owned_elsewhere =
             !layer.overlay
+                && !layer.sheet
                 && self.build.layers.iter().any(|o| {
                     o.layer != layer.layer && o.exclusive && o.attachment.contains(frame_id)
                 });
@@ -395,6 +396,16 @@ mod tests {
             p.direction(&p.build.layers[0], cell(7, 3)).unwrap(),
             Direction::Stored(_)
         ));
+        // An exclusive layer empties neither an overlay nor a sheet layer
+        // (`client-compute.md` section 2.2).
+        let surface = ChunkKey::Surface(gx_core::key::SurfaceKey::new(4, 0, 0, 0, 0).unwrap());
+        let mut a = p.build.layers[0].clone();
+        assert!(p.is_empty(&a, &surface));
+        a.sheet = true;
+        assert!(!p.is_empty(&a, &surface));
+        a.sheet = false;
+        a.overlay = true;
+        assert!(!p.is_empty(&a, &surface));
         // The registry key is never empty.
         let r = p
             .build

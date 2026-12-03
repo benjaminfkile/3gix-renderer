@@ -357,10 +357,89 @@ pub struct LayerConfig {
     /// work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    /// The layer is a sheet layer (`client-compute.md` section 2.2,
+    /// `matter-format.md` section 13): matter lying over the frame's base
+    /// surface. False when absent, so a build written before sheets reads
+    /// as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet: bool,
+    /// The id of the sheet layer this overlay is composited over instead
+    /// of the base surface (`client-compute.md` section 2.2, `rendering.md`
+    /// section 7 item 13). Overlay layers only; `None` when absent or null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Whether clients start with the layer drawn (`client-compute.md`
     /// section 2.2).
     #[serde(default = "shared_by_default")]
     pub shown: bool,
+}
+
+/// What a layer's sections under surface keys are (`client-compute.md`
+/// section 2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Neither an overlay nor a sheet layer: surface tiles.
+    Plain,
+    /// An overlay layer: overlay tiles, composited over the base surface,
+    /// or over the sheet layer of index `target` when it has one.
+    Overlay {
+        /// The index of the sheet layer the overlay targets.
+        target: Option<usize>,
+    },
+    /// A sheet layer: sheet tiles.
+    Sheet,
+}
+
+impl LayerKind {
+    /// The core library's kind, for validation (`matter-format.md`
+    /// sections 12.5 and 13.6).
+    pub fn core(self) -> gx_core::LayerKind {
+        match self {
+            LayerKind::Plain => gx_core::LayerKind::Plain,
+            LayerKind::Overlay { .. } => gx_core::LayerKind::Overlay,
+            LayerKind::Sheet => gx_core::LayerKind::Sheet,
+        }
+    }
+}
+
+/// The kind of each layer of a build, by layer index
+/// ([`BuildDescription::layer_kinds`]). A layer index past the list is
+/// [`LayerKind::Plain`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerKinds(pub Vec<LayerKind>);
+
+impl LayerKinds {
+    /// The kind of layer `i`.
+    pub fn kind(&self, i: usize) -> LayerKind {
+        self.0.get(i).copied().unwrap_or(LayerKind::Plain)
+    }
+
+    /// `true` when layer `i` is an overlay layer.
+    pub fn is_overlay(&self, i: usize) -> bool {
+        matches!(self.kind(i), LayerKind::Overlay { .. })
+    }
+
+    /// `true` when layer `i` is a sheet layer.
+    pub fn is_sheet(&self, i: usize) -> bool {
+        self.kind(i) == LayerKind::Sheet
+    }
+
+    /// The sheet layer overlay `i` targets, `None` for an overlay of the
+    /// base surface or a layer that is not an overlay.
+    pub fn target(&self, i: usize) -> Option<usize> {
+        match self.kind(i) {
+            LayerKind::Overlay { target } => target,
+            _ => None,
+        }
+    }
+
+    /// The overlay and sheet layers: a surface key is drawn before their
+    /// tiles have arrived (`rendering.md` section 7 items 6 and 9).
+    pub fn late_layers(&self) -> BTreeSet<usize> {
+        (0..self.0.len())
+            .filter(|&i| self.kind(i) != LayerKind::Plain)
+            .collect()
+    }
 }
 
 /// One input slot of a layer config (`client-compute.md` section 2.2).
@@ -434,6 +513,37 @@ impl BuildDescription {
             .filter(|(_, l)| l.overlay)
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// The indices of the sheet layers, in layer order: the order a
+    /// frame's sheets are stacked in (`client-compute.md` section 2.2).
+    pub fn sheet_layers(&self) -> BTreeSet<usize> {
+        (self.layers.iter().enumerate())
+            .filter(|(_, l)| l.sheet)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The kind of each layer, in layer order (`client-compute.md`
+    /// section 2.2): what its sections under surface keys are, and for an
+    /// overlay with a `target`, the index of that sheet layer. A target
+    /// that names no sheet layer of the build is `None` (the hub refuses
+    /// such a config).
+    pub fn layer_kinds(&self) -> LayerKinds {
+        let kinds = (self.layers.iter())
+            .map(|l| {
+                if l.sheet {
+                    LayerKind::Sheet
+                } else if l.overlay {
+                    let target = (l.target.as_ref())
+                        .and_then(|t| self.layers.iter().position(|o| o.layer == *t && o.sheet));
+                    LayerKind::Overlay { target }
+                } else {
+                    LayerKind::Plain
+                }
+            })
+            .collect();
+        LayerKinds(kinds)
     }
 
     /// The indices of the overlay layers whose `required` is true, in
@@ -1297,6 +1407,53 @@ mod tests {
         none.layers[0].max_depth.clear();
         assert_eq!(none.layer_depth(7), None);
         assert!(serde_json::from_str::<Attachment>(r#""some""#).is_err());
+    }
+
+    #[test]
+    fn layer_kinds_read_sheet_and_target() {
+        // A build written before sheets: no such fields, every layer as
+        // before.
+        let old = build();
+        let kinds = old.layer_kinds();
+        assert_eq!(kinds.0, vec![LayerKind::Plain; 3]);
+        assert!(old.sheet_layers().is_empty());
+        assert!(kinds.late_layers().is_empty());
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(
+            !text.contains("sheet") && !text.contains("target"),
+            "{text}"
+        );
+
+        let b: BuildDescription = serde_json::from_str(
+            r#"{"buildId":"b","layers":[
+                {"layer":"a","module":"00","attachment":"all"},
+                {"layer":"s","module":"00","attachment":"all","sheet":true},
+                {"layer":"o","module":"00","attachment":"all","overlay":true,"target":"s"},
+                {"layer":"p","module":"00","attachment":"all","overlay":true,"target":null},
+                {"layer":"t","module":"00","attachment":"all","sheet":true}]}"#,
+        )
+        .unwrap();
+        let kinds = b.layer_kinds();
+        assert_eq!(
+            kinds.0,
+            vec![
+                LayerKind::Plain,
+                LayerKind::Sheet,
+                LayerKind::Overlay { target: Some(1) },
+                LayerKind::Overlay { target: None },
+                LayerKind::Sheet,
+            ]
+        );
+        assert_eq!(b.sheet_layers(), [1, 4].into());
+        assert_eq!(b.overlay_layers(), [2, 3].into());
+        assert_eq!(kinds.late_layers(), [1, 2, 3, 4].into());
+        assert_eq!(kinds.target(2), Some(1));
+        assert_eq!(kinds.target(3), None);
+        assert_eq!(kinds.kind(9), LayerKind::Plain);
+        assert_eq!(kinds.kind(1).core(), gx_core::LayerKind::Sheet);
+        let again: BuildDescription =
+            serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(again, b);
     }
 
     #[test]

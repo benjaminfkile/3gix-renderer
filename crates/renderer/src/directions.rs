@@ -84,14 +84,16 @@
 //!    ([`backoff_seconds`]). A permanent worker failure fails the key.
 //! 4. Once every layer has its section (or is empty) the key completes with
 //!    the sections in the build's layer order, for compositing.
-//! 5. A surface key never waits on an overlay layer
-//!    ([`Coordinator::set_overlay_layers`], `rendering.md` section 7 item
-//!    6): it completes as soon as every other layer has its section, with
-//!    the overlays that have arrived, and completes again, with every
-//!    section so far, each time another overlay arrives, listing the
-//!    overlays still to come ([`Completion::waiting`]). A permanent worker
-//!    failure of an overlay of a surface key is logged and the overlay is
-//!    not waited for: the key completes without it.
+//! 5. A surface key never waits on an overlay or a sheet layer (the late
+//!    layers, [`Coordinator::set_late_layers`], `rendering.md` section 7
+//!    items 6 and 9): it completes as soon as every other layer has its
+//!    section, with the late layers' tiles that have arrived, and
+//!    completes again, with every section so far, each time another
+//!    arrives, listing the late layers still to come
+//!    ([`Completion::waiting`]). A sheet layer's tile is asked for with
+//!    the key's priority and fetched or computed like any section. A
+//!    permanent worker failure of a late layer of a surface key is logged
+//!    and that layer is not waited for: the key completes without it.
 //! 6. From its first partial completion until it completes, a surface
 //!    key's compute jobs go before every job of a key with nothing drawn
 //!    ([`drawn_first`], `rendering.md` section 7 item 6); the drivers give
@@ -206,17 +208,17 @@ pub struct Completion {
     /// The key.
     pub key: ChunkKey,
     /// The non-empty layers' sections, in the build's layer order. For a
-    /// surface key completed before its overlays (module docs, item 5),
-    /// the overlays that have arrived so far.
+    /// surface key completed before its late layers (module docs, item
+    /// 5), the overlay and sheet tiles that have arrived so far.
     pub sections: Vec<Arrived>,
     /// Each section's layer index in the build, parallel to `sections`.
     pub layers: Vec<usize>,
-    /// `true` while overlay layers of a surface key are still to come: the
+    /// `true` while late layers of a surface key are still to come: the
     /// key stays in flight and completes again.
     pub partial: bool,
-    /// The overlay layers still to come, in layer order: empty unless
-    /// `partial`. A tile waits on these before it replaces its parent
-    /// (`rendering.md` section 7 item 6).
+    /// The overlay and sheet layers still to come, in layer order: empty
+    /// unless `partial`. A tile waits on these before it replaces its
+    /// parent (`rendering.md` section 7 items 6 and 9).
     pub waiting: Vec<usize>,
     /// Session time, seconds, the key was requested.
     pub requested_at: f64,
@@ -439,8 +441,8 @@ pub struct Coordinator {
     /// Sections a check computed here in place of stored ones that
     /// differed, by address.
     replaced: BTreeMap<[u8; 32], Arrived>,
-    /// The build's overlay layers, by index.
-    overlay_layers: BTreeSet<usize>,
+    /// The build's overlay and sheet layers, by index.
+    late_layers: BTreeSet<usize>,
     /// The hidden layers, by index.
     hidden_layers: BTreeSet<usize>,
     /// `true` while `missing` and `local` answers are held instead of
@@ -480,21 +482,23 @@ impl Coordinator {
         Coordinator::default()
     }
 
-    /// The build's overlay layers, by index (`client-compute.md` section
-    /// 2.2): a surface key does not wait on them (module docs, item 5).
-    pub fn set_overlay_layers(&mut self, layers: BTreeSet<usize>) {
-        self.overlay_layers = layers;
+    /// The build's overlay and sheet layers, by index
+    /// ([`crate::protocol::LayerKinds::late_layers`], `client-compute.md`
+    /// section 2.2): a surface key does not wait on them (module docs,
+    /// item 5).
+    pub fn set_late_layers(&mut self, layers: BTreeSet<usize>) {
+        self.late_layers = layers;
     }
 
     /// The hidden layers, by index (`rendering.md` section 7 item 7): a
-    /// hidden overlay is not fetched for surface keys answered from now on.
-    /// An overlay shown again is wanted at once for every wanted surface
+    /// hidden overlay or sheet layer is not fetched for surface keys
+    /// answered from now on. One shown again is wanted at once for every wanted surface
     /// key, at that key's priority: a finished key starts again (its kept
     /// answer is reused, so no directions are asked again), and a key in
     /// flight takes up the overlay's slot again.
     pub fn set_hidden_layers(&mut self, layers: BTreeSet<usize>, now: f64) {
         let shown: Vec<usize> = (self.hidden_layers.difference(&layers))
-            .filter(|l| self.overlay_layers.contains(l))
+            .filter(|l| self.late_layers.contains(l))
             .copied()
             .collect();
         self.hidden_layers = layers;
@@ -550,7 +554,7 @@ impl Coordinator {
     /// section 2.3): `map[i]` is old layer `i`'s index in the new build
     /// ([`crate::protocol::BuildDescription::layer_map`]), `None` for a
     /// layer that is gone, and the new build has `layers` layers, of which
-    /// `overlay_layers` are overlays. Every key in flight keeps the slots
+    /// `late_layers` are overlay and sheet layers. Every key in flight keeps the slots
     /// of the layers in both builds, under their new indices; a gone
     /// layer's slot is dropped, and a new layer's is decided at the next
     /// [`Coordinator::poll`]. Work in flight for a gone layer finishes and
@@ -563,7 +567,7 @@ impl Coordinator {
         &mut self,
         map: &[Option<usize>],
         layers: usize,
-        overlay_layers: BTreeSet<usize>,
+        late_layers: BTreeSet<usize>,
     ) {
         let moved = |l: usize| map.get(l).copied().flatten().filter(|&n| n < layers);
         for e in self.keys.values_mut() {
@@ -594,7 +598,7 @@ impl Coordinator {
         self.hidden_layers = (self.hidden_layers.iter())
             .filter_map(|&l| moved(l))
             .collect();
-        self.overlay_layers = overlay_layers;
+        self.late_layers = late_layers;
         self.answers.clear();
         self.finished.clear();
     }
@@ -1319,10 +1323,11 @@ impl Coordinator {
             if !matches!(slot, Slot::Unknown | Slot::Retry { .. }) {
                 continue;
             }
-            // A hidden overlay is not fetched for drawing (`rendering.md`
-            // section 7 item 7); inputs are resolved elsewhere.
+            // A hidden overlay or sheet is not fetched for drawing
+            // (`rendering.md` section 7 item 7); inputs are resolved
+            // elsewhere.
             let hidden = matches!(key, ChunkKey::Surface(_))
-                && self.overlay_layers.contains(&layer)
+                && self.late_layers.contains(&layer)
                 && self.hidden_layers.contains(&layer);
             *slot = match d {
                 _ if hidden => Slot::Empty,
@@ -1470,13 +1475,11 @@ impl Coordinator {
                     retry_at: now + backoff_seconds(entry.failures),
                 };
             }
-            Err(e)
-                if matches!(key, ChunkKey::Surface(_)) && self.overlay_layers.contains(&layer) =>
-            {
-                // A failed overlay is not waited for (`rendering.md`
-                // section 7 item 6): logged once, and the tile completes
-                // without it.
-                tracing::warn!(key = %key, layer, "overlay failed: {}", e.message);
+            Err(e) if matches!(key, ChunkKey::Surface(_)) && self.late_layers.contains(&layer) => {
+                // A failed overlay or sheet is not waited for
+                // (`rendering.md` section 7 items 6 and 9): logged once,
+                // and the tile completes without it.
+                tracing::warn!(key = %key, layer, "late layer failed: {}", e.message);
                 *slot = Slot::Empty;
                 self.finish_if_done(key, &mut out);
             }
@@ -1508,7 +1511,7 @@ impl Coordinator {
 
     fn finish_if_done(&mut self, key: &ChunkKey, out: &mut Vec<Action>) {
         let surface = matches!(key, ChunkKey::Surface(_));
-        let overlays = &self.overlay_layers;
+        let late = &self.late_layers;
         let Some(e) = self.keys.get_mut(key) else {
             return;
         };
@@ -1517,10 +1520,10 @@ impl Coordinator {
         }
         let all = e.slots.iter().all(Slot::finished);
         if !all {
-            // A surface key completes early when only overlays are left,
-            // and again whenever another overlay has arrived.
+            // A surface key completes early when only late layers are
+            // left, and again whenever another one has arrived.
             let base_done = surface
-                && (e.slots.iter().enumerate()).all(|(i, s)| s.finished() || overlays.contains(&i));
+                && (e.slots.iter().enumerate()).all(|(i, s)| s.finished() || late.contains(&i));
             let finished = e.slots.iter().filter(|s| s.finished()).count();
             if base_done && finished > e.emitted {
                 e.emitted = finished;
@@ -1684,7 +1687,7 @@ mod tests {
         c.switch_layers(
             &old.build.layer_map(&next.build),
             2,
-            next.build.overlay_layers(),
+            next.build.layer_kinds().late_layers(),
         );
         c.set_plan(next);
         let bytes = || StreamResult::Bytes(Arrived::raw(Arc::from(vec![1u8])), Origin::Edge);
@@ -1802,7 +1805,7 @@ mod tests {
     #[test]
     fn surface_key_never_waits_on_an_overlay() {
         let mut c = Coordinator::new();
-        c.set_overlay_layers([1, 2].into());
+        c.set_late_layers([1, 2].into());
         let k = ChunkKey::Surface(SurfaceKey::new(1, 0, 0, 0, 0).unwrap());
         c.request(k, 0.0);
         c.poll(0.0);
@@ -1853,7 +1856,7 @@ mod tests {
     #[test]
     fn a_drawn_partial_tile_computes_before_a_larger_undrawn_one() {
         let mut c = Coordinator::new();
-        c.set_overlay_layers([1].into());
+        c.set_late_layers([1].into());
         let a = SurfaceKey::new(1, 0, 0, 0, 0).unwrap();
         let b = SurfaceKey::new(1, 1, 0, 0, 0).unwrap();
         let (drawn, undrawn) = (ChunkKey::Surface(a), ChunkKey::Surface(b));
@@ -1894,7 +1897,7 @@ mod tests {
     #[test]
     fn a_failed_overlay_is_not_waited_for() {
         let mut c = Coordinator::new();
-        c.set_overlay_layers([1].into());
+        c.set_late_layers([1].into());
         let k = ChunkKey::Surface(SurfaceKey::new(1, 0, 0, 0, 0).unwrap());
         c.request(k, 0.0);
         c.poll(0.0);
