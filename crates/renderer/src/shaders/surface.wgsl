@@ -5,8 +5,31 @@
 // 500 nm), the order of BAND_EDGES in gx-core (long to short wavelength).
 // Alpha 1 marks a covered pixel for the exposure pass.
 //
-// Sheets (src/sheet_mesh.rs, vs_sheet and fs_sheet) are drawn as opaque
-// surfaces with their own material, discarded where not present.
+// Sheets (src/sheet_mesh.rs, vs_sheet) are seen through by
+// rendering.md section 7 item 10, discarded where not present. After the
+// bases, each sheet is drawn twice in layer order, lowest first, with the
+// depth test on and depth written: fs_sheet_through multiplies what is in
+// the target (what is drawn below along the same line) by
+// (1 - F) T(s_v) per band (blending: target times source), then fs_sheet
+// adds the sheet's own terms (blending: target plus source):
+//
+//   L = sum over lights of specular(F0 = mirror) * E'
+//       + (1 - F) (1 - T(s_v)) (albedo / pi) E'
+//       + (1 - T(s_v)) emission
+//   T(s) = exp(-k s) per band, k the extinction from the sheet's clarity
+//   s_v = d / max(n . v, COSINE_FLOOR), d the morphed thickness
+//   F = mirror + (1 - mirror) (1 - n . v)^5  (Schlick, the line of sight)
+//   E' = E exp(-tau / max(n . l, COSINE_FLOOR))
+//
+// mirror is ((r - 1) / (r + 1))^2 from the tile's refractive index; the
+// specular term is the GGX term below with Schlick's F at v . h from that
+// mirror reflectance. tau is the optical depth along the normal of the
+// sheets above the point (src/sheet_mesh.rs), so E' is the light that
+// reaches it through them, with n the point's own normal. A tile base
+// under shown sheets is drawn by vs_tile_below and fs_tile_below: the
+// rule below with E' for E; its emission is not reduced (the sheets above
+// multiply it by T(s_v) when they are drawn). A tile without shown sheets
+// is drawn by vs_tile and fs_surface exactly as before.
 //
 // Radiance leaving a surface point toward the camera, per band:
 //
@@ -36,6 +59,10 @@ const MAX_LIGHTS: u32 = 8u;
 // The largest pre-exposed value written (RADIANCE_MAX in render::gpu).
 const RADIANCE_MAX: f32 = 60000.0;
 const EMISSION_TABLE_WIDTH: u32 = 1024u;
+// The floor c of the cosines in s_v and s_l (rendering.md section 7 item
+// 10): a line stays inside a sheet for at most 1 / c = 20 times its
+// thickness. COSINE_FLOOR in src/sheet_mesh.rs.
+const COSINE_FLOOR: f32 = 0.05;
 
 struct Light {
     // Camera-relative position as the observer sees the emitter, root
@@ -172,13 +199,21 @@ struct SheetIn {
     @location(7) presence: vec2<f32>,
     // Thickness, own and the parent's, meters (for seeing through).
     @location(8) thickness: vec2<f32>,
-    // Extinction per band, per meter (for seeing through).
+    // Extinction per band, per meter.
     @location(9) extinction: vec3<f32>,
+    // Optical depth along the normal of the sheets above, own and the
+    // parent's, per band.
+    @location(10) depth_above: vec3<f32>,
+    @location(11) parent_depth_above: vec3<f32>,
+    // Mirror reflectance at normal incidence.
+    @location(12) mirror: f32,
 };
 
-// VsOut's fields and the presence, morphed between own and the parent's.
+// VsOut's fields and the presence, thickness, and optical depth above,
+// morphed between own and the parent's. The position is invariant: both
+// draws of a sheet must reach the same depth.
 struct SheetOut {
-    @builtin(position) clip: vec4<f32>,
+    @invariant @builtin(position) clip: vec4<f32>,
     @location(0) rel: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) albedo: vec3<f32>,
@@ -186,6 +221,10 @@ struct SheetOut {
     @location(4) emission: vec3<f32>,
     @location(5) weight: f32,
     @location(6) presence: f32,
+    @location(7) thickness: f32,
+    @location(8) extinction: vec3<f32>,
+    @location(9) depth_above: vec3<f32>,
+    @location(10) mirror: f32,
 };
 
 // A sheet vertex (src/sheet_mesh.rs): moved and shaded exactly as a tile
@@ -213,26 +252,158 @@ fn vs_sheet(in: SheetIn) -> SheetOut {
     out.emission = v.emission;
     out.weight = v.weight;
     out.presence = mix(in.presence.x, in.presence.y, k);
+    out.thickness = mix(in.thickness.x, in.thickness.y, k);
+    out.extinction = in.extinction;
+    out.depth_above = mix(in.depth_above, in.parent_depth_above, k);
+    out.mirror = in.mirror;
     return out;
 }
 
-// An opaque sheet: lit as every surface, and not drawn where the
-// interpolated presence is below one half. Where its top is under what is
-// below it, the depth test hides it.
+// T(s_v) per band at a sheet fragment (the rule at the top of this file).
+fn view_transmittance(in: SheetOut, ndv: f32) -> vec3<f32> {
+    return exp(-in.extinction * (max(in.thickness, 0.0) / max(ndv, COSINE_FLOOR)));
+}
+
+// Schlick's F along the line of sight.
+fn view_reflectance(mirror: f32, ndv: f32) -> f32 {
+    return mirror + (1.0 - mirror) * pow(1.0 - clamp(ndv, 0.0, 1.0), 5.0);
+}
+
+// The first draw of a sheet: what is below it, times (1 - F) T(s_v) per
+// band. Not drawn where the interpolated presence is below one half;
+// where its top is under what is below it, the depth test hides it.
+@fragment
+fn fs_sheet_through(in: SheetOut) -> @location(0) vec4<f32> {
+    if in.presence < 0.5 {
+        discard;
+    }
+    let ndv = dot(normalize(in.normal), normalize(-in.rel));
+    let f = view_reflectance(in.mirror, ndv);
+    return vec4<f32>((1.0 - f) * view_transmittance(in, ndv), 1.0);
+}
+
+// The second draw of a sheet: its own terms, added.
 @fragment
 fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     if in.presence < 0.5 {
         discard;
     }
-    var v: VsOut;
-    v.clip = in.clip;
-    v.rel = in.rel;
-    v.normal = in.normal;
-    v.albedo = in.albedo;
-    v.roughness = in.roughness;
-    v.emission = in.emission;
-    v.weight = in.weight;
-    return shade(v);
+    let n = normalize(in.normal);
+    let ndv = dot(n, normalize(-in.rel));
+    let f = view_reflectance(in.mirror, ndv);
+    let opacity = vec3<f32>(1.0) - view_transmittance(in, ndv);
+    let diffuse = (1.0 - f) * opacity * in.albedo;
+    let color = opacity * in.emission
+        + lit(in.rel, n, in.roughness, diffuse, in.mirror, in.depth_above);
+    return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
+}
+
+struct TileBelowIn {
+    @location(0) position: vec3<f32>,
+    @location(1) target_position: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) target_normal: vec3<f32>,
+    @location(4) albedo: vec3<f32>,
+    @location(5) roughness: f32,
+    @location(6) emission_index: u32,
+    // Optical depth along the normal of the shown sheets above, own and
+    // the parent's, per band (a second vertex buffer).
+    @location(7) depth_above: vec3<f32>,
+    @location(8) parent_depth_above: vec3<f32>,
+};
+
+// VsOut's fields and the optical depth above, morphed.
+struct BelowOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) albedo: vec3<f32>,
+    @location(3) roughness: f32,
+    @location(4) emission: vec3<f32>,
+    @location(5) weight: f32,
+    @location(6) depth_above: vec3<f32>,
+};
+
+// A tile base under shown sheets: vs_tile with the optical depth above.
+@vertex
+fn vs_tile_below(in: TileBelowIn) -> BelowOut {
+    var tile: TileIn;
+    tile.position = in.position;
+    tile.target_position = in.target_position;
+    tile.normal = in.normal;
+    tile.target_normal = in.target_normal;
+    tile.albedo = in.albedo;
+    tile.roughness = in.roughness;
+    tile.emission_index = in.emission_index;
+    let rot = mat3x3<f32>(model.c0.xyz, model.c1.xyz, model.c2.xyz);
+    let d = length(rot * in.position + model.offset.xyz);
+    let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
+    let v = tile_vertex(tile);
+    var out: BelowOut;
+    out.clip = v.clip;
+    out.rel = v.rel;
+    out.normal = v.normal;
+    out.albedo = v.albedo;
+    out.roughness = v.roughness;
+    out.emission = v.emission;
+    out.weight = v.weight;
+    out.depth_above = mix(in.depth_above, in.parent_depth_above, k);
+    return out;
+}
+
+// A tile base under shown sheets: lit with the light through them.
+@fragment
+fn fs_tile_below(in: BelowOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let color = in.emission + lit(in.rel, n, in.roughness, in.albedo, F0, in.depth_above);
+    return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
+}
+
+// The lights at a point under sheets or of a sheet's top, per band:
+// sum of (diffuse / pi + specular) E', with GGX specular from the
+// reflectance f0 at normal incidence and E' the irradiance through the
+// optical depth `depth` above (the rule at the top of this file).
+fn lit(
+    rel: vec3<f32>,
+    n: vec3<f32>,
+    roughness: f32,
+    diffuse: vec3<f32>,
+    f0: f32,
+    depth: vec3<f32>,
+) -> vec3<f32> {
+    let v = normalize(-rel);
+    let alpha = max(roughness * roughness, MIN_ALPHA);
+    let a2 = alpha * alpha;
+    let k = 0.5 * alpha;
+    let ndv = max(dot(n, v), 1.0e-4);
+    let gv = ndv / (ndv * (1.0 - k) + k);
+    var color = vec3<f32>(0.0);
+    let count = min(globals.counts.x, MAX_LIGHTS);
+    for (var i = 0u; i < count; i++) {
+        let light = globals.lights[i];
+        let to_light = model.lights[i].xyz - rel;
+        let d2 = dot(to_light, to_light);
+        if d2 <= 0.0 {
+            continue;
+        }
+        let l = to_light * inverseSqrt(d2);
+        let ndl = dot(n, l);
+        if ndl <= 0.0 {
+            continue;
+        }
+        let through = exp(-depth / max(ndl, COSINE_FLOOR));
+        let irradiance = light.intensity.rgb / d2 * ndl * through;
+        let h = normalize(l + v);
+        let ndh = max(dot(n, h), 0.0);
+        let vdh = max(dot(v, h), 0.0);
+        let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+        let d = a2 / (PI * dd * dd);
+        let g = gv * ndl / (ndl * (1.0 - k) + k);
+        let f = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+        let specular = d * g * f / (4.0 * ndl * ndv);
+        color += (diffuse / PI + vec3<f32>(specular)) * irradiance;
+    }
+    return color;
 }
 
 // Debug drawing of a mesh's vertices or edges: a fixed unlit color.

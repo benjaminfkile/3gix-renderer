@@ -309,12 +309,19 @@ struct SheetGpuVertex {
     thickness: [f32; 2],
     /// Extinction per band, per meter.
     extinction: [f32; 3],
+    /// Optical depth along the normal of the sheets above, own and the
+    /// parent's, per band.
+    depth_above: [[f32; 3]; 2],
+    /// Mirror reflectance at normal incidence.
+    mirror: f32,
 }
 
 /// A surface tile uploaded to the GPU for one anchor: the base and each
-/// shown sheet's mesh, in layer order.
+/// shown sheet's mesh, in layer order, and with shown sheets the base's
+/// optical depth above.
 struct GpuTile {
     vertices: wgpu::Buffer,
+    depth_above: Option<wgpu::Buffer>,
     sheets: Vec<wgpu::Buffer>,
     last_drawn: u64,
 }
@@ -322,7 +329,9 @@ struct GpuTile {
 impl GpuTile {
     /// Bytes of the copy's vertex buffers.
     fn bytes(&self) -> u64 {
-        self.vertices.size() + self.sheets.iter().map(wgpu::Buffer::size).sum::<u64>()
+        self.vertices.size()
+            + self.depth_above.as_ref().map_or(0, wgpu::Buffer::size)
+            + self.sheets.iter().map(wgpu::Buffer::size).sum::<u64>()
     }
 }
 
@@ -475,8 +484,12 @@ pub struct Renderer {
     emission_uploaded: usize,
     meshes: BTreeMap<CellKey, GpuMesh>,
     tile_pipeline: wgpu::RenderPipeline,
-    /// Sheet meshes (`crate::sheet_mesh`): the tiles' vertex stage with
-    /// presence, the surfaces' lighting, discarded where not present.
+    /// Tile bases under shown sheets: lit with the light through them.
+    tile_below_pipeline: wgpu::RenderPipeline,
+    /// Sheet meshes (`crate::sheet_mesh`), first draw: what is below
+    /// multiplied by `(1 - F) T(s_v)`.
+    sheet_through_pipeline: wgpu::RenderPipeline,
+    /// Sheet meshes, second draw: the sheet's own terms added.
     sheet_pipeline: wgpu::RenderPipeline,
     tile_indices: wgpu::Buffer,
     tile_index_count: u32,
@@ -911,31 +924,38 @@ impl Renderer {
             cache: None,
             multiview_mask: None,
         });
-        // Sheet meshes (`crate::sheet_mesh`): the tile layout with
-        // presence, thickness, and extinction; opaque, depth tested and
-        // written, drawn after the bases.
-        let sheet_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sheets"),
+        // Tile bases under shown sheets: the tile layout and a second
+        // buffer with the optical depth above, lit through the sheets.
+        let tile_attributes = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x3,
+            3 => Float32x3,
+            4 => Float32x3,
+            5 => Float32,
+            6 => Uint32
+        ];
+        let tile_below_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("surface tiles under sheets"),
             layout: Some(&surface_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &surface_shader,
-                entry_point: Some("vs_sheet"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<SheetGpuVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3,
-                        1 => Float32x3,
-                        2 => Float32x3,
-                        3 => Float32x3,
-                        4 => Float32x3,
-                        5 => Float32,
-                        6 => Uint32,
-                        7 => Float32x2,
-                        8 => Float32x2,
-                        9 => Float32x3
-                    ],
-                })],
+                entry_point: Some("vs_tile_below"),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TileGpuVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &tile_attributes,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[[f32; 3]; 2]>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            7 => Float32x3,
+                            8 => Float32x3
+                        ],
+                    }),
+                ],
                 compilation_options: Default::default(),
             },
             primitive: wgpu::PrimitiveState {
@@ -948,7 +968,7 @@ impl Renderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &surface_shader,
-                entry_point: Some("fs_sheet"),
+                entry_point: Some("fs_tile_below"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: RADIANCE_FORMAT,
                     blend: None,
@@ -959,6 +979,87 @@ impl Renderer {
             cache: None,
             multiview_mask: None,
         });
+        // Sheet meshes (`crate::sheet_mesh`): the tile layout with
+        // presence, thickness, extinction, optical depth above, and mirror
+        // reflectance; depth tested and written, drawn after the bases,
+        // twice each: what is in the target multiplied by the fragment
+        // (`fs_sheet_through`), then the fragment added (`fs_sheet`). The
+        // alpha that marks a covered pixel is kept, then set to 1. Plain
+        // blending, which every build has.
+        let sheet_like = |label: &str, fs: &str, color: wgpu::BlendComponent, alpha| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&surface_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &surface_shader,
+                    entry_point: Some("vs_sheet"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<SheetGpuVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x3,
+                            2 => Float32x3,
+                            3 => Float32x3,
+                            4 => Float32x3,
+                            5 => Float32,
+                            6 => Uint32,
+                            7 => Float32x2,
+                            8 => Float32x2,
+                            9 => Float32x3,
+                            10 => Float32x3,
+                            11 => Float32x3,
+                            12 => Float32
+                        ],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth_test.clone()),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &surface_shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: RADIANCE_FORMAT,
+                        blend: Some(wgpu::BlendState { color, alpha }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                cache: None,
+                multiview_mask: None,
+            })
+        };
+        let sheet_through_pipeline = sheet_like(
+            "sheets: what is below",
+            "fs_sheet_through",
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::Src,
+                operation: wgpu::BlendOperation::Add,
+            },
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        );
+        let sheet_pipeline = sheet_like(
+            "sheets: own terms",
+            "fs_sheet",
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            wgpu::BlendComponent::REPLACE,
+        );
         let tile_index_list = crate::tiles::TileGeometry::indices();
         let tile_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("surface tile indices"),
@@ -1264,6 +1365,8 @@ impl Renderer {
             emission_uploaded: 0,
             meshes: BTreeMap::new(),
             tile_pipeline,
+            tile_below_pipeline,
+            sheet_through_pipeline,
             sheet_pipeline,
             tile_indices,
             tile_index_count: tile_index_list.len() as u32,
@@ -1550,7 +1653,16 @@ impl Renderer {
                     })
             })
             .collect();
+        let depth_above = (!t.geometry.depth_above.is_empty()).then(|| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("surface tile depth above"),
+                    contents: bytemuck::cast_slice(&t.geometry.depth_above),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+        });
         GpuTile {
+            depth_above,
             vertices: self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1965,14 +2077,22 @@ impl Renderer {
                         continue;
                     }
                     pass.set_vertex_buffer(0, g.vertices.slice(..));
+                    if let Some(depth) = &g.depth_above {
+                        // Under shown sheets: lit through them.
+                        pass.set_pipeline(&self.tile_below_pipeline);
+                        pass.set_vertex_buffer(1, depth.slice(..));
+                    }
                     stats.triangles += range.len() / 3;
                     pass.draw_indexed(range, 0, 0..1);
                     stats.meshes += 1;
+                    if g.depth_above.is_some() {
+                        pass.set_pipeline(&self.tile_pipeline);
+                    }
                 }
-                // Sheets after every base, each tile's in layer order, with
-                // the depth test and writes on and the same index ranges
-                // (`crate::sheet_mesh`).
-                pass.set_pipeline(&self.sheet_pipeline);
+                // Sheets after every base, each tile's in layer order from
+                // the lowest up, each drawn twice (what is below, then its
+                // own terms), with the depth test and writes on and the
+                // same index ranges (`crate::sheet_mesh`).
                 for (i, draw) in scene.tiles.iter().enumerate() {
                     let t = &draw.tile;
                     if t.geometry.sheets.is_empty() {
@@ -2000,6 +2120,9 @@ impl Renderer {
                         }
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         stats.triangles += range.len() / 3;
+                        pass.set_pipeline(&self.sheet_through_pipeline);
+                        pass.draw_indexed(range.clone(), 0, 0..1);
+                        pass.set_pipeline(&self.sheet_pipeline);
                         pass.draw_indexed(range.clone(), 0, 0..1);
                         stats.meshes += 1;
                     }
@@ -2318,6 +2441,8 @@ fn sheet_vertices(
             presence: m.presence[i],
             thickness: m.thickness[i],
             extinction: m.extinction[i],
+            depth_above: m.depth_above[i],
+            mirror: m.mirror,
         })
         .collect()
 }
@@ -2375,6 +2500,7 @@ mod tile_vertex_tests {
             roughness: base.roughness.clone(),
             sheets: Vec::new(),
             base_hidden: false,
+            depth_above: Vec::new(),
         };
         for v in 0..out.albedo.len() {
             let samples: Vec<overlay::OverlaySample> = overlays
