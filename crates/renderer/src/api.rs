@@ -27,7 +27,7 @@ use crate::world::World;
 use gx_core::frames::FrameSystem;
 use gx_core::registry::FrameTree;
 use gx_core::units::{Quat, Vec3};
-pub use query::{Hit, HitKind, Picture, Projected, SurfaceHeight};
+pub use query::{Hit, HitKind, Picture, Projected, SheetTop, SurfaceHeight};
 use std::collections::{BTreeSet, VecDeque};
 
 pub mod query;
@@ -282,8 +282,59 @@ pub struct Layer {
     pub overlay: bool,
     /// The layer owns its frames exclusively.
     pub exclusive: bool,
+    /// What the layer's sections under surface keys are.
+    pub kind: LayerKind,
+    /// The id of the sheet layer an overlay is composited over, `None`
+    /// for an overlay of the base surface and for other layers.
+    pub target: Option<String>,
     /// Shown as currently applied.
     pub shown: bool,
+}
+
+impl Layer {
+    /// The layer `config` declares, shown.
+    fn of(config: &crate::protocol::LayerConfig) -> Layer {
+        let kind = if config.sheet {
+            LayerKind::Sheet
+        } else if config.overlay {
+            LayerKind::Overlay
+        } else {
+            LayerKind::Plain
+        };
+        Layer {
+            id: config.layer.clone(),
+            overlay: config.overlay,
+            exclusive: config.exclusive,
+            kind,
+            target: (kind == LayerKind::Overlay)
+                .then(|| config.target.clone())
+                .flatten(),
+            shown: true,
+        }
+    }
+}
+
+/// A layer's kind (`layers()`, `docs/api.md` section 7;
+/// `client-compute.md` section 2.2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Neither an overlay nor a sheet layer: `"plain"`.
+    Plain,
+    /// An overlay layer: `"overlay"`.
+    Overlay,
+    /// A sheet layer: `"sheet"`.
+    Sheet,
+}
+
+impl LayerKind {
+    /// The kind's name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            LayerKind::Plain => "plain",
+            LayerKind::Overlay => "overlay",
+            LayerKind::Sheet => "sheet",
+        }
+    }
 }
 
 /// The exposure (`setExposure`).
@@ -428,16 +479,7 @@ impl Api {
     /// The API with the layers of `build` (their flags; whether each is
     /// shown is read from the loop's world every tick).
     pub fn with_build(mut self, build: &BuildDescription) -> Api {
-        self.layers = build
-            .layers
-            .iter()
-            .map(|l| Layer {
-                id: l.layer.clone(),
-                overlay: l.overlay,
-                exclusive: l.exclusive,
-                shown: true,
-            })
-            .collect();
+        self.layers = build.layers.iter().map(Layer::of).collect();
         self
     }
 
@@ -803,9 +845,9 @@ impl Api {
         self.max_fps
     }
 
-    /// `surfaceHeight`: the drawn surface of `frame_id` along `direction`
-    /// (frame axes, from the frame origin) as of the last tick drawn,
-    /// `None` where no tile of the frame is drawn ([`Picture::surface_height`]).
+    /// `surfaceHeight`: the drawn base surface of `frame_id` along
+    /// `direction` (frame axes, from the frame origin) as of the last tick
+    /// drawn, under a sheet too, `None` where no tile of the frame is drawn ([`Picture::surface_height`]).
     pub fn surface_height(
         &self,
         frame_id: u64,
@@ -815,7 +857,21 @@ impl Api {
         Ok(self.picture.surface_height(frame_id, direction))
     }
 
-    /// `raycast`: the nearest drawn surface tile or cell mesh along the
+    /// `sheetTop`: the top of the sheet layer `layer_id` of `frame_id`
+    /// along `direction` (frame axes, from the frame origin) as of the
+    /// last tick drawn, `None` where it is not drawn, not present, or not
+    /// above what is below it ([`Picture::sheet_top`]).
+    pub fn sheet_top(
+        &self,
+        frame_id: u64,
+        layer_id: &str,
+        direction: [f64; 3],
+    ) -> ApiResult<Option<SheetTop>> {
+        self.live()?;
+        Ok(self.picture.sheet_top(frame_id, layer_id, direction))
+    }
+
+    /// `raycast`: the nearest drawn surface tile, sheet, or cell mesh along the
     /// ray through physical pixel `(x, y)` (top left origin) as of the
     /// last tick drawn ([`Picture::raycast`]).
     pub fn raycast(&self, x: f64, y: f64) -> ApiResult<Option<Hit>> {
@@ -1055,14 +1111,7 @@ impl Api {
         let same =
             ids.len() == self.layers.len() && ids.iter().zip(&self.layers).all(|(a, b)| *a == b.id);
         if !ids.is_empty() && !same {
-            self.layers = (ids.iter().zip(world.layer_flags()))
-                .map(|(id, &(overlay, exclusive))| Layer {
-                    id: id.clone(),
-                    overlay,
-                    exclusive,
-                    shown: true,
-                })
-                .collect();
+            self.layers = world.layer_configs().iter().map(Layer::of).collect();
         }
         let hidden = world.hidden_layers();
         for (i, l) in self.layers.iter_mut().enumerate() {

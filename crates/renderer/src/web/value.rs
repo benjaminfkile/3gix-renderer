@@ -5,7 +5,7 @@
 //! [`crate::api::Api`]'s.
 
 use crate::api::{Exposure, FlightInput, FrameInfo, Hit, HitKind, Layer, Pose, Projected};
-use crate::api::{Kind, MeshMode, Stats, Surface, SurfaceHeight, Time};
+use crate::api::{Kind, LayerKind, MeshMode, SheetTop, Stats, Surface, SurfaceHeight, Time};
 use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
 
@@ -205,13 +205,37 @@ pub fn surface_to_js(s: &Surface) -> JsValue {
     o.into()
 }
 
-/// A layer as `{ id, overlay, exclusive, shown }`.
+/// A layer as `{ id, overlay, exclusive, kind, target, shown }`, `kind`
+/// `"plain"`, `"overlay"`, or `"sheet"` and `target` an overlay's sheet
+/// layer id or null.
 pub fn layer_to_js(l: &Layer) -> JsValue {
     let o = Object::new();
     set(&o, "id", l.id.as_str());
     set(&o, "overlay", l.overlay);
     set(&o, "exclusive", l.exclusive);
+    set(&o, "kind", l.kind.name());
+    let target = l.target.as_deref().map_or(JsValue::NULL, JsValue::from_str);
+    set(&o, "target", target);
     set(&o, "shown", l.shown);
+    o.into()
+}
+
+/// A sheet top as `{ height, thickness, state, level, finer }`, `state`
+/// `"solid"` or `"fluid"`, or null.
+pub fn sheet_top_to_js(t: Option<SheetTop>) -> JsValue {
+    let Some(t) = t else {
+        return JsValue::NULL;
+    };
+    let o = Object::new();
+    set(&o, "height", t.height);
+    set(&o, "thickness", t.thickness);
+    let state = match t.state {
+        gx_core::sheet::State::Solid => "solid",
+        gx_core::sheet::State::Fluid => "fluid",
+    };
+    set(&o, "state", state);
+    set(&o, "level", t.level);
+    set(&o, "finer", t.finer);
     o.into()
 }
 
@@ -227,7 +251,8 @@ pub fn surface_height_to_js(h: Option<SurfaceHeight>) -> JsValue {
     o.into()
 }
 
-/// A raycast hit as `{ frameId, position, distance, kind }`, or null.
+/// A raycast hit as `{ frameId, position, distance, kind }`, with
+/// `layer` beside them for a sheet, or null.
 pub fn hit_to_js(h: Option<Hit>) -> Result<JsValue, JsValue> {
     let Some(h) = h else {
         return Ok(JsValue::NULL);
@@ -239,8 +264,12 @@ pub fn hit_to_js(h: Option<Hit>) -> Result<JsValue, JsValue> {
     let kind = match h.kind {
         HitKind::Surface => "surface",
         HitKind::Cells => "cells",
+        HitKind::Sheet => "sheet",
     };
     set(&o, "kind", kind);
+    if let Some(layer) = &h.layer {
+        set(&o, "layer", layer.as_str());
+    }
     Ok(o.into())
 }
 
@@ -299,6 +328,63 @@ pub fn check_surface(radius_xy: f64, radius_z: f64, height_floor: f64) -> JsValu
         radius_z,
         height_floor,
     })
+}
+
+/// A layer of `kind` (`"plain"`, `"overlay"`, or `"sheet"`) with
+/// `target`, as `layers()` hands it out. Exported for the Node checks.
+#[wasm_bindgen(js_name = checkLayer)]
+pub fn check_layer(id: &str, kind: &str, target: Option<String>) -> Result<JsValue, JsValue> {
+    let kind = match kind {
+        "plain" => LayerKind::Plain,
+        "overlay" => LayerKind::Overlay,
+        "sheet" => LayerKind::Sheet,
+        other => return Err(js_sys::Error::new(&format!("no layer kind {other:?}")).into()),
+    };
+    Ok(layer_to_js(&Layer {
+        id: id.to_string(),
+        overlay: kind == LayerKind::Overlay,
+        exclusive: false,
+        kind,
+        target,
+        shown: true,
+    }))
+}
+
+/// A sheet top, as `sheetTop` hands it out, of a solid sheet when `solid`.
+/// Exported for the Node checks.
+#[wasm_bindgen(js_name = checkSheetTop)]
+pub fn check_sheet_top(
+    height: f64,
+    thickness: f64,
+    solid: bool,
+    level: u8,
+    finer: bool,
+) -> JsValue {
+    let state = if solid {
+        gx_core::sheet::State::Solid
+    } else {
+        gx_core::sheet::State::Fluid
+    };
+    sheet_top_to_js(Some(SheetTop {
+        height,
+        thickness,
+        state,
+        level,
+        finer,
+    }))
+}
+
+/// A `raycast` hit on the sheet layer `layer`, as `raycast` hands it
+/// out. Exported for the Node checks.
+#[wasm_bindgen(js_name = checkSheetHit)]
+pub fn check_sheet_hit(frame_id: f64, layer: &str) -> Result<JsValue, JsValue> {
+    hit_to_js(Some(Hit {
+        frame_id: frame_id as u64,
+        position: [1.0, 2.0, 3.0],
+        distance: 4.0,
+        kind: HitKind::Sheet,
+        layer: Some(layer.to_string()),
+    }))
 }
 
 /// Checks a frame id as every method taking one converts it: a whole

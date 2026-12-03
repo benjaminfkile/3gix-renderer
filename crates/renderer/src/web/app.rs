@@ -209,6 +209,7 @@ fn api_picture(
 ) -> crate::api::Picture {
     crate::api::Picture::new(seen.system(), seen.camera(), draw, size)
         .with_coarse(world.surfaces().coarse_drawn())
+        .with_layers(world.layer_view().ids.clone())
 }
 
 /// The browser application: the simulation, the camera, the matter

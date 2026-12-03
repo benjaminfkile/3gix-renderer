@@ -16,6 +16,7 @@ import type {
     MeshMode,
     Pose,
     SetCameraOptions,
+    SheetTop,
     Projection,
     RaycastHit,
     RendererEvent,
@@ -165,9 +166,14 @@ export class Renderer {
         return this.inner.transform(point, fromFrame, toFrame, kind) as Vec3;
     }
 
-    /** `surfaceHeight(frameId, direction)`: the drawn surface height along a direction, or null. */
+    /** `surfaceHeight(frameId, direction)`: the drawn base surface's height along a direction, also under a sheet, or null. */
     surfaceHeight(frameId: FrameId, direction: Vec3): SurfaceHeight | null {
         return this.inner.surfaceHeight(frameId, direction) as SurfaceHeight | null;
+    }
+
+    /** `sheetTop(frameId, layer, direction)`: the top of a sheet layer along a direction as drawn, or null. */
+    sheetTop(frameId: FrameId, layer: string, direction: Vec3): SheetTop | null {
+        return this.inner.sheetTop(frameId, layer, direction) as SheetTop | null;
     }
 
     /** `raycast(x, y)`: what a CSS pixel hits, or null. */
