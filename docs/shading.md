@@ -179,6 +179,49 @@ Sprites are added on top of surfaces and volumes (additive blending),
 tested against the surface depth, and mark their pixels as covered for the
 exposure.
 
+## Inside a sheet
+
+`rendering.md` section 7 item 14, `src/inside.rs` and
+`src/shaders/inside.wgsl`. Each frame with drawn sheets, the camera's
+place is found along its own direction from the frame's origin in the
+finest drawn tile there: the distances from the origin along that
+direction to the base and to each shown sheet's top (rhythms included,
+agitation not) on the drawn triangles, ignoring the morph (at the camera a
+tile is at its own level). The camera is inside a sheet when it is closer
+than the sheet's top, farther than what is below the sheet (the highest
+of the base and the earlier present tops), and the sheet is present there
+(interpolated presence at least one half, as drawn). Then, with `k` and
+the albedo `a` of the sheet interpolated at the camera, its depth `z`
+below the top, and the top's normal `n` there:
+
+```
+E = sum over lights of I / d^2 * (n . l) * exp(-(tau + k z) / max(n . l, c))
+L = T(s) L_drawn + (1 - T(s)) (a / pi) E,    T(s) = exp(-k s) per band
+```
+
+`tau` is the optical depth of the shown sheets above (as item 10 lights a
+point under them) and `c` the floor `sheet_mesh::COSINE_FLOOR`. `E` is
+worked out on the CPU per frame (`InsideView::irradiance`), at the top
+above the camera.
+
+On the GPU the sheet's mesh is drawn a second time from beneath (front
+faces culled, depth only, discarded where not present) into a depth
+target of its own, made the first time it is needed. A full-screen pass
+then reads both depths: `s` is the distance along the pixel's line to
+the nearer of the drawn point and the top from beneath, so what lies in
+the sheet (the base, lower sheets, the top itself) is seen across the
+distance to it and what lies beyond the top (a light, other matter,
+empty space) across the distance to the top. A higher sheet's top faces
+away from a camera below it and is culled, so it does not show from
+beneath. It is drawn twice with
+the sheets' blending: the target times `T(s)`, then `(1 - T(s)) (a / pi)
+E` added. A line that meets neither ends inside the sheet. The top seen
+from beneath adds no mirror term. An opaque sheet gives its albedo lit by
+nothing (`E` is 0 under any depth). With the camera outside every sheet
+none of this runs and nothing is allocated for it. The camera is never
+moved, slowed, or stopped by a sheet. Checked headless by
+`tests/sheets_inside.rs`.
+
 ## Float target
 
 The radiance target is `Rgba16Float`: half the memory traffic of 32-bit
@@ -280,6 +323,9 @@ matter.
    depth buffer, no depth writes).
 3. Sprite pass: far field sprites, added, tested against the surface depth,
    no depth writes.
+   Only while the camera is inside a sheet: that sheet's top from
+   beneath into its own depth target, then the view from inside the sheet
+   over the radiance target (below).
 4. Exposure compute passes (the reduction runs for a fixed exposure too,
    the adaptation does not).
 5. Display pass: the tone-mapped radiance as a full-screen triangle, then

@@ -528,6 +528,7 @@ mod tests {
                 ],
                 near: 1.0,
                 fov_y: 1.0,
+                inside: None,
             };
             let need = redraw.decide(&scene, "", &exposure, now, focal, false);
             ticks += 1;

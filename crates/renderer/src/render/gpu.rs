@@ -15,6 +15,10 @@
 //!    depth);
 //! 3. the sprite pass: far field point sprites with `shaders/sprite.wgsl`,
 //!    added to the target, tested against the surface depth;
+//!    then, only while the camera is inside a sheet ([`crate::inside`],
+//!    `rendering.md` section 7 item 14), that sheet's top drawn from
+//!    beneath into a depth target of its own (`fs_sheet_beneath`) and the
+//!    full-screen pass of `shaders/inside.wgsl` over the target;
 //! 4. the exposure compute passes of `shaders/exposure.wgsl`: log-average
 //!    luminance and adaptation;
 //! 5. the display pass into the color target (a window surface or the
@@ -53,6 +57,42 @@ use wgpu_text::{BrushBuilder, TextBrush};
 
 /// Format of the depth buffer: 32-bit float, reversed-z.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Blending that multiplies what is in the target by the fragment per
+/// channel and keeps the alpha: the first draw of a sheet and of the view
+/// from inside one.
+const MULTIPLY_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::Src,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// Blending that adds the fragment to the target and sets the alpha: the
+/// second draw of a sheet and of the view from inside one.
+const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent::REPLACE,
+};
+
+/// The uniform of `shaders/inside.wgsl`.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct InsideGpu {
+    extinction: [f32; 4],
+    glow: [f32; 4],
+    view: [f32; 4],
+}
 
 /// Format of the surface pass target: radiance per band, W m^-2 sr^-1.
 pub const RADIANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -532,6 +572,22 @@ pub struct Renderer {
     /// [`Self::sheet_pipeline`] for a mesh whose top the agitation
     /// pattern moves.
     agitated_pipeline: wgpu::RenderPipeline,
+    /// Sheet meshes seen from beneath, depth only, while the camera is
+    /// inside the sheet (`crate::inside`).
+    beneath_pipeline: wgpu::RenderPipeline,
+    /// [`Self::beneath_pipeline`] for a mesh whose top the agitation
+    /// pattern moves.
+    agitated_beneath_pipeline: wgpu::RenderPipeline,
+    /// The full-screen pass inside a sheet (`shaders/inside.wgsl`): its
+    /// bind group layout, what is drawn times `T(s)`, the sheet's matter
+    /// added, and its uniform ([`InsideGpu`]).
+    inside_layout: wgpu::BindGroupLayout,
+    inside_through_pipeline: wgpu::RenderPipeline,
+    inside_pipeline: wgpu::RenderPipeline,
+    inside_uniform: wgpu::Buffer,
+    /// The depth of the sheet's top seen from beneath: made the first
+    /// time the camera is inside a sheet at this size, dropped on resize.
+    beneath_depth: Option<wgpu::TextureView>,
     tile_indices: wgpu::Buffer,
     tile_index_count: u32,
     tiles: std::collections::HashMap<TileCopyKey, GpuTile>,
@@ -1046,7 +1102,19 @@ impl Renderer {
         // A mesh whose top the agitation pattern moves is drawn by the
         // same pipelines with `vs_sheet_agitated` (`crate::agitation`),
         // so no other mesh runs the pattern.
-        let sheet_like = |label: &str, vs: &str, fs: &str, color: wgpu::BlendComponent, alpha| {
+        // `blend` `None`: depth only, the top seen from beneath
+        // (`fs_sheet_beneath`, `crate::inside`), front faces culled.
+        let sheet_like = |label: &str, vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
+            let color = blend.map(|blend| wgpu::ColorTargetState {
+                format: RADIANCE_FORMAT,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            });
+            let targets: &[Option<wgpu::ColorTargetState>] = if color.is_some() {
+                std::slice::from_ref(&color)
+            } else {
+                &[]
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&sheet_pipeline_layout),
@@ -1080,7 +1148,11 @@ impl Renderer {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
+                    cull_mode: Some(if blend.is_some() {
+                        wgpu::Face::Back
+                    } else {
+                        wgpu::Face::Front
+                    }),
                     ..Default::default()
                 },
                 depth_stencil: Some(depth_test.clone()),
@@ -1088,9 +1160,79 @@ impl Renderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &surface_shader,
                     entry_point: Some(fs),
+                    targets,
+                    compilation_options: Default::default(),
+                }),
+                cache: None,
+                multiview_mask: None,
+            })
+        };
+        let through =
+            |label: &str, vs: &str| sheet_like(label, vs, "fs_sheet_through", Some(MULTIPLY_BLEND));
+        let own_terms = |label: &str, vs: &str| sheet_like(label, vs, "fs_sheet", Some(ADD_BLEND));
+        let sheet_through_pipeline = through("sheets: what is below", "vs_sheet");
+        let sheet_pipeline = own_terms("sheets: own terms", "vs_sheet");
+        let agitated_through_pipeline =
+            through("agitated sheets: what is below", "vs_sheet_agitated");
+        let agitated_pipeline = own_terms("agitated sheets: own terms", "vs_sheet_agitated");
+        let beneath_pipeline = sheet_like(
+            "sheets: top from beneath",
+            "vs_sheet",
+            "fs_sheet_beneath",
+            None,
+        );
+        let agitated_beneath_pipeline = sheet_like(
+            "agitated sheets: top from beneath",
+            "vs_sheet_agitated",
+            "fs_sheet_beneath",
+            None,
+        );
+        // The view from inside a sheet (`crate::inside`): a full-screen
+        // pass reading both depths, drawn twice (what is drawn times
+        // `T(s)`, then the sheet's matter added).
+        let inside_shader =
+            device.create_shader_module(wgpu::include_wgsl!("../shaders/inside.wgsl"));
+        let inside_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inside a sheet"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT, false),
+                texture_entry(
+                    1,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2,
+                ),
+                texture_entry(
+                    2,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2,
+                ),
+            ],
+        });
+        let inside_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("inside a sheet"),
+                bind_group_layouts: &[Some(&inside_layout)],
+                immediate_size: 0,
+            });
+        let inside_like = |label: &str, fs: &str, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&inside_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &inside_shader,
+                    entry_point: Some("vs_inside"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &inside_shader,
+                    entry_point: Some(fs),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: RADIANCE_FORMAT,
-                        blend: Some(wgpu::BlendState { color, alpha }),
+                        blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: Default::default(),
@@ -1099,41 +1241,15 @@ impl Renderer {
                 multiview_mask: None,
             })
         };
-        let through = |label: &str, vs: &str| {
-            sheet_like(
-                label,
-                vs,
-                "fs_sheet_through",
-                wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::Src,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            )
-        };
-        let own_terms = |label: &str, vs: &str| {
-            sheet_like(
-                label,
-                vs,
-                "fs_sheet",
-                wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::One,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                wgpu::BlendComponent::REPLACE,
-            )
-        };
-        let sheet_through_pipeline = through("sheets: what is below", "vs_sheet");
-        let sheet_pipeline = own_terms("sheets: own terms", "vs_sheet");
-        let agitated_through_pipeline =
-            through("agitated sheets: what is below", "vs_sheet_agitated");
-        let agitated_pipeline = own_terms("agitated sheets: own terms", "vs_sheet_agitated");
+        let inside_through_pipeline =
+            inside_like("inside: what is drawn", "fs_inside_through", MULTIPLY_BLEND);
+        let inside_pipeline = inside_like("inside: the sheet's matter", "fs_inside", ADD_BLEND);
+        let inside_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inside a sheet"),
+            size: std::mem::size_of::<InsideGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let tile_index_list = crate::tiles::TileGeometry::indices();
         let tile_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("surface tile indices"),
@@ -1447,6 +1563,13 @@ impl Renderer {
             sheet_pipeline,
             agitated_through_pipeline,
             agitated_pipeline,
+            beneath_pipeline,
+            agitated_beneath_pipeline,
+            inside_layout,
+            inside_through_pipeline,
+            inside_pipeline,
+            inside_uniform,
+            beneath_depth: None,
             tile_indices,
             tile_index_count: tile_index_list.len() as u32,
             tiles: std::collections::HashMap::new(),
@@ -1686,8 +1809,151 @@ impl Renderer {
             &self.exposure_params,
             &self.exposure_applied,
         );
+        self.beneath_depth = None;
         self.brush
             .resize_view(width as f32, height as f32, &self.queue);
+    }
+
+    /// The view from inside a sheet (`crate::inside`, `rendering.md`
+    /// section 7 item 14), after the sprites: the sheet's top drawn from
+    /// beneath into its own depth target, then `shaders/inside.wgsl` over
+    /// the radiance target. `rhythm_at` is the render's rhythm entry of
+    /// each tile's sheets.
+    fn draw_inside(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        inside: &crate::inside::InsideView,
+        rhythm_at: &[Vec<(u32, bool)>],
+        pre: f32,
+    ) {
+        let beneath = self
+            .beneath_depth
+            .get_or_insert_with(|| {
+                texture_2d(
+                    &self.device,
+                    "sheet top from beneath",
+                    self.width,
+                    self.height,
+                    DEPTH_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+                .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+            .clone();
+        let glow = inside.glow();
+        let k = inside.extinction;
+        let u = InsideGpu {
+            extinction: [k[0], k[1], k[2], 0.0],
+            glow: [glow[0] * pre, glow[1] * pre, glow[2] * pre, 0.0],
+            view: [
+                scene.near,
+                (0.5 * scene.fov_y).tan(),
+                self.width as f32 / self.height as f32,
+                0.0,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.inside_uniform, 0, bytemuck::bytes_of(&u));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sheet top from beneath"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &beneath,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.surface_bind, &[]);
+            pass.set_index_buffer(self.tile_indices.slice(..), wgpu::IndexFormat::Uint32);
+            let first_tile = scene.surfaces.len();
+            for (i, draw) in scene.tiles.iter().enumerate() {
+                let t = &draw.tile;
+                if t.geometry.key.frame_id != inside.frame_id {
+                    continue;
+                }
+                let copy = (
+                    t.geometry.key,
+                    std::sync::Arc::as_ptr(&t.geometry) as usize,
+                    t.anchor.generation,
+                );
+                let Some(g) = self.tiles.get(&copy) else {
+                    continue;
+                };
+                let range = t.indices.start.min(self.tile_index_count)
+                    ..t.indices.end.min(self.tile_index_count);
+                let sheets = t.geometry.sheets.iter().zip(&g.sheets);
+                for (n, (m, buffer)) in sheets.enumerate() {
+                    if m.layer != inside.layer {
+                        continue;
+                    }
+                    pass.set_bind_group(
+                        1,
+                        &self.model_bind,
+                        &[((first_tile + i) as u64 * MODEL_STRIDE) as u32],
+                    );
+                    let (entry, agitated) = rhythm_at[i][n];
+                    pass.set_bind_group(
+                        2,
+                        &self.rhythm_bind,
+                        &[(u64::from(entry) * RHYTHM_STRIDE) as u32],
+                    );
+                    pass.set_pipeline(if agitated {
+                        &self.agitated_beneath_pipeline
+                    } else {
+                        &self.beneath_pipeline
+                    });
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
+        }
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inside a sheet"),
+            layout: &self.inside_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.inside_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.targets.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&beneath),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("inside a sheet"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.radiance,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &bind, &[]);
+        pass.set_pipeline(&self.inside_through_pipeline);
+        pass.draw(0..3, 0..1);
+        pass.set_pipeline(&self.inside_pipeline);
+        pass.draw(0..3, 0..1);
     }
 
     /// Uploads a mesh: positions relative to the cell origin in `f32`, and
@@ -2382,6 +2648,9 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.sprites.buffer.slice(..));
             pass.draw(0..6, 0..self.sprites.len);
             stats.sprites = self.sprites.len as usize;
+        }
+        if let (Some(inside), MeshMode::Surfaces) = (&scene.inside, scene.mesh_mode) {
+            self.draw_inside(&mut encoder, scene, inside, &rhythm_at, pre);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

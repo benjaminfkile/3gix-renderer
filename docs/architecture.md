@@ -70,6 +70,7 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `memory` | The memory report, `memory-report` feature only: counting allocator, decode timings, the report types | |
 | `redraw` | Whether a scene differs visibly from the last one drawn | `rendering.md` 4 |
 | `agitation` | The agitation pattern: CPU reference, uniforms, displacement bounds | `rendering.md` 7.13 |
+| `inside` | Where the camera is among a frame's sheets, and what the sheet holding it adds to the view | `rendering.md` 7.14 |
 | `web` | The browser build: canvas loop, `fetch` and `WebSocket` hub client, the Cache API cache, the Web Worker driver, the browser fetcher, the `Renderer` class (the web binding of `docs/api.md`) | `space-model.md` 2 and 10, `client-compute.md` 4 and 6 |
 
 Shaders: `src/shaders/surface.wgsl` (lit surfaces), `src/shaders/volume.wgsl`
@@ -700,6 +701,17 @@ matter. The optical depth that lights what is below a sheet still uses
 the stored tops. A scene needs drawing when the largest change of a
 drawn tile's offsets since the last frame, seen from the tile's nearest
 distance, reaches a quarter pixel (`redraw::rhythm_moved`).
+
+The view from inside a sheet (`rendering.md` 7.14, module `inside`):
+`render::scene::add_matter` sets `Scene::inside` each frame from the
+drawn tiles (`inside::view`): along the camera's direction from each
+frame's origin with drawn sheets, the finest drawn tile there gives the
+base and each shown sheet's top (rhythms included, agitation not), and
+the camera is inside the sheet it is below the top of, above what is
+below, where present. `render::gpu` then draws that sheet's top from
+beneath into its own depth target and runs `shaders/inside.wgsl` after
+the sprites (`docs/shading.md`, "Inside a sheet"). `Scene::inside` is
+`None` outside every sheet, and the frame is drawn as before.
 
 An arrived tile is held built (its geometry and decoded sheets) or
 compact (its surface and sheet section bytes, its overlays, its empty
