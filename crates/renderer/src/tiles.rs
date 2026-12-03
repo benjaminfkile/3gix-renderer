@@ -1975,7 +1975,7 @@ impl Surfaces {
                 half_x * VIEW_MARGIN,
                 half_y * VIEW_MARGIN,
             );
-            self.select_in_frame(frame, cam, forward, focal, cone, sides, &mut drawn);
+            self.select_in_view(frame, cam, forward, focal, (cone, sides), &mut drawn);
         }
         self.drawn = drawn;
         for k in &self.used {
@@ -1996,7 +1996,20 @@ impl Surfaces {
         forward: [f64; 3],
         focal: f64,
         cone: f64,
-        sides: [[f64; 3]; 4],
+        drawn: &mut Vec<TileDrawInfo>,
+    ) {
+        self.select_in_view(frame, cam, forward, focal, (cone, [[0.0; 3]; 4]), drawn);
+    }
+
+    /// [`Surfaces::select_in_frame`] for a view with sides: `view` is the
+    /// cone's half angle and the four sides ([`view_sides`]).
+    fn select_in_view(
+        &mut self,
+        frame: u64,
+        cam: [f64; 3],
+        forward: [f64; 3],
+        focal: f64,
+        (cone, sides): (f64, [[f64; 3]; 4]),
         drawn: &mut Vec<TileDrawInfo>,
     ) {
         let anchor = self.anchor(frame, cam);
@@ -3408,7 +3421,6 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
-            [[0.0; 3]; 4],
             &mut drawn,
         );
         (drawn.iter())
@@ -3987,7 +3999,6 @@ pub(crate) mod tests {
             up_tangent,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
-            [[0.0; 3]; 4],
             &mut again,
         );
         assert_eq!(keys(&again), want);
@@ -4198,7 +4209,7 @@ pub(crate) mod tests {
                 s.complete(key, outcome);
             }
             let mut drawn = Vec::new();
-            s.select_in_frame(FRAME, cam, forward, focal, cone, [[0.0; 3]; 4], &mut drawn);
+            s.select_in_frame(FRAME, cam, forward, focal, cone, &mut drawn);
             if s.requests.is_empty() {
                 return drawn;
             }
@@ -4236,7 +4247,6 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
-            [[0.0; 3]; 4],
             &mut drawn,
         );
         s.compact_unwanted();
@@ -4490,7 +4500,6 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
-            [[0.0; 3]; 4],
             &mut drawn,
         );
         s.compact_unwanted();
@@ -5323,7 +5332,6 @@ pub(crate) mod tests {
             forward,
             focal_px(720.0, FIELD_OF_VIEW_Y),
             0.9,
-            [[0.0; 3]; 4],
             &mut drawn,
         );
         let q = parent
