@@ -222,6 +222,8 @@ pub struct World {
     uses_origin: Vec<bool>,
     /// The drawn sheets' rhythm grids, kept from tick to tick.
     rhythms: crate::rhythm::Rhythms,
+    /// Emitter shifts held from one draw to the next.
+    emitter_shifts: crate::seen::EmitterShifts,
     /// When the current selection was applied, while its cells are not
     /// all extracted for it yet; `None` once it is shown.
     building_since: Option<f64>,
@@ -282,6 +284,7 @@ impl World {
             layer_configs: Vec::new(),
             uses_origin: Vec::new(),
             rhythms: crate::rhythm::Rhythms::new(),
+            emitter_shifts: crate::seen::EmitterShifts::default(),
             building_since: None,
             cache: CellCache::new(),
             pool: ExtractPool::new(threads),
@@ -1442,10 +1445,12 @@ impl World {
         let merged = merge_frame_emitters(emitters.iter().map(|(f, e)| (*f, *e)));
         let lights = strongest_lights(&merged, system, camera);
         let mut frame_lights = BTreeMap::new();
+        // Taken for the draw: the closures below borrow the world.
+        let shifts = std::mem::take(&mut self.emitter_shifts);
         let mut lit = |frame: u64| -> Vec<PointLight> {
             frame_lights
                 .entry(frame)
-                .or_insert_with(|| lights_for(&lights, frame, |l, e| seen.emitter_shift(l, e)))
+                .or_insert_with(|| lights_for(&lights, frame, |l, e| shifts.shift(seen, l, e)))
                 .clone()
         };
         for m in &meshes {
@@ -1547,6 +1552,7 @@ impl World {
                 )
             })
             .collect();
+        self.emitter_shifts = shifts;
         DrawList {
             meshes,
             tiles,

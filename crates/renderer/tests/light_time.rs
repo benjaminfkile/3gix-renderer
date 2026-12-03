@@ -243,6 +243,61 @@ fn the_day_side_faces_the_emitters_retarded_position() {
     assert_eq!(seen.emitter_shift(EMITTER, EMITTER), Vec3::zero());
 }
 
+/// A held emitter shift is used again while the times it was worked out
+/// from have moved too little to matter, stays within the tolerance of
+/// the fresh one, and is worked out again once they have moved further.
+#[test]
+fn a_held_emitter_shift_is_kept_within_its_tolerance() {
+    use renderer::seen::{EmitterShifts, SHIFT_TOLERANCE};
+    let camera = camera();
+    let at = |t: f64| {
+        let mut sim = Simulation::at_now(system(), Seconds::new(EPOCH + t));
+        sim.prepare_light(&camera);
+        sim
+    };
+    let held = EmitterShifts::default();
+
+    let sim = at(14_400.0);
+    let seen = sim.seen(&camera);
+    let first = held.shift(&seen, FAR, EMITTER);
+    assert_eq!(first, seen.emitter_shift(FAR, EMITTER));
+    assert!(first.length() > 1.0e9, "{first:?}");
+    // The same moment again is the same shift.
+    assert_eq!(held.shift(&seen, FAR, EMITTER), first);
+    assert_eq!(held.shift(&seen, EMITTER, EMITTER), Vec3::zero());
+
+    // One second on: the emitter (1e6 m/s) cannot have moved the shift
+    // by 2^-16 of a light-hour, so the held one is used.
+    let sim = at(14_401.0);
+    let seen = sim.seen(&camera);
+    let kept = held.shift(&seen, FAR, EMITTER);
+    assert_eq!(kept, first);
+    let off = (kept - seen.emitter_shift(FAR, EMITTER)).length();
+    assert!(off <= SHIFT_TOLERANCE * LIGHT_HOUR, "{off}");
+
+    // A hundred seconds on it could have: worked out again.
+    let sim = at(14_500.0);
+    let seen = sim.seen(&camera);
+    let fresh = held.shift(&seen, FAR, EMITTER);
+    assert_eq!(fresh, seen.emitter_shift(FAR, EMITTER));
+
+    // Seen from elsewhere at that moment, the frames are seen at other
+    // times: worked out again, not taken from the held one.
+    let mut elsewhere = camera;
+    elsewhere.position = Vec3::new(0.0, LIGHT_HOUR, 0.0);
+    let mut sim = Simulation::at_now(system(), Seconds::new(EPOCH + 14_500.0));
+    sim.prepare_light(&elsewhere);
+    let seen = sim.seen(&elsewhere);
+    assert_eq!(
+        held.shift(&seen, FAR, EMITTER),
+        seen.emitter_shift(FAR, EMITTER)
+    );
+
+    // Without light time there is no shift, held or not.
+    let instant = Seen::instant(sim.system(), &camera);
+    assert_eq!(held.shift(&instant, FAR, EMITTER), Vec3::zero());
+}
+
 #[test]
 fn just_after_the_origin_frames_are_seen_from_before_it() {
     let t = EPOCH + 600.0;

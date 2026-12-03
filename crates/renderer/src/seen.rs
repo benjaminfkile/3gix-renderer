@@ -344,3 +344,96 @@ fn root_state(system: &FrameSystem, frame_id: u64) -> FrameState {
             .angular_velocity,
     }
 }
+
+/// The largest part of the distance from an emitter to a lit frame that a
+/// held emitter shift may be off by before it is worked out again
+/// ([`EmitterShifts`]): 2^-16, which moves the light's direction by at most
+/// that many radians and its irradiance by twice that part.
+pub const SHIFT_TOLERANCE: f64 = 1.0 / 65536.0;
+
+/// Emitter shifts ([`Seen::emitter_shift`]) held from one draw to the next.
+///
+/// A shift is the difference of two positions of one emitter at two times,
+/// so it changes no faster than twice the emitter's speed, and each
+/// light-time solution behind it costs several steps of the whole system.
+/// A held shift is used again while the times and places it was worked out
+/// from have moved so little that it is within [`SHIFT_TOLERANCE`] of the
+/// distance from the emitter to the lit frame; else it is worked out again.
+#[derive(Debug, Default)]
+pub struct EmitterShifts {
+    held: RefCell<BTreeMap<(u64, u64), HeldShift>>,
+}
+
+/// One held shift and what it was worked out from.
+#[derive(Copy, Clone, Debug)]
+struct HeldShift {
+    shift: Vec3,
+    lit: SeenFrame,
+    emitter: SeenFrame,
+}
+
+impl EmitterShifts {
+    /// [`Seen::emitter_shift`] of `seen`, from the held shift when that is
+    /// within [`SHIFT_TOLERANCE`].
+    pub fn shift(&self, seen: &Seen, lit: u64, emitter: u64) -> Vec3 {
+        let (Some(l), Some(e)) = (seen.frame(lit), seen.frame(emitter)) else {
+            return Vec3::zero();
+        };
+        if seen.history.is_none() || lit == emitter {
+            return Vec3::zero();
+        }
+        if let Some(h) = self.held.borrow().get(&(lit, emitter)) {
+            if h.holds(l, e) {
+                return h.shift;
+            }
+        }
+        let shift = seen.emitter_shift(lit, emitter);
+        self.held.borrow_mut().insert(
+            (lit, emitter),
+            HeldShift {
+                shift,
+                lit: *l,
+                emitter: *e,
+            },
+        );
+        shift
+    }
+
+    /// Forgets every held shift.
+    pub fn clear(&mut self) {
+        self.held.get_mut().clear();
+    }
+}
+
+impl HeldShift {
+    /// Whether the shift still holds for the lit frame seen as `l` and the
+    /// emitter seen as `e`.
+    ///
+    /// The shift is the emitter's position at the lit frame's retarded
+    /// time less the light's travel, minus its position at its own
+    /// retarded time. When those two times move by `dl` and `de`, the
+    /// first position moves by at most the emitter's speed times `2 dl`
+    /// (the travel time changes by less than `dl` for frames slower than
+    /// light) and the second by its speed times `de`. The speed is taken
+    /// as twice the larger of the emitter's two seen speeds, which allows
+    /// for its change in between. A frame seen somewhere its speed cannot
+    /// have taken it (a changed registry) does not hold.
+    fn holds(&self, l: &SeenFrame, e: &SeenFrame) -> bool {
+        let dl = (l.light.time - self.lit.light.time).value().abs();
+        let de = (e.light.time - self.emitter.light.time).value().abs();
+        let speed = |a: &SeenFrame, b: &SeenFrame| {
+            2.0 * a.state.velocity.length().max(b.state.velocity.length())
+        };
+        let moved = |a: &SeenFrame, b: &SeenFrame| (a.state.position - b.state.position).length();
+        // Rounding in a position, far from the root origin.
+        let slack = |a: &SeenFrame| 64.0 * f64::EPSILON * a.state.position.length();
+        let (vl, ve) = (speed(l, &self.lit), speed(e, &self.emitter));
+        if !(moved(l, &self.lit) <= vl * dl + slack(l))
+            || !(moved(e, &self.emitter) <= ve * de + slack(e))
+        {
+            return false;
+        }
+        let distance = (l.state.position - e.state.position).length();
+        ve * (2.0 * dl + de) <= SHIFT_TOLERANCE * distance
+    }
+}
