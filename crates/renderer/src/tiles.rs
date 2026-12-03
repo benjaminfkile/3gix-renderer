@@ -1222,6 +1222,10 @@ pub struct Surfaces {
     /// Sheet tiles arrived (empty or not) and sheet tiles that failed, so
     /// far ([`SheetCounts`]).
     sheet_counts: SheetCounts,
+    /// The bytes of every held tile's layers and of every held sheet, as
+    /// last counted tile by tile ([`Surfaces::recount`]): kept as running
+    /// totals, so the budget's count costs no walk over every tile.
+    held: HeldTotals,
     /// The time, seconds, of the latest selection: the clock tiles'
     /// arrivals and [`OVERLAY_WAIT_SECONDS`] are measured on.
     now: f64,
@@ -1416,6 +1420,7 @@ impl Surfaces {
             self.tiles.insert(*key, state);
             frames.insert(key.frame_id);
         }
+        self.recount_all();
         for frame in frames {
             self.update_has_surface(frame);
         }
@@ -1485,6 +1490,7 @@ impl Surfaces {
             let state = restate(*key, l, &self.hidden, &self.tiles, &mut self.recompose);
             self.tiles.insert(*key, state);
         }
+        self.recount_all();
         for frame in frames {
             self.update_has_surface(frame);
         }
@@ -1533,7 +1539,7 @@ impl Surfaces {
     /// sheets held now (`crate::budget`, the overlay text).
     pub fn sheet_counts(&self) -> SheetCounts {
         SheetCounts {
-            bytes: (self.layers.values()).map(TileLayers::sheet_bytes).sum(),
+            bytes: self.held.sheets,
             ..self.sheet_counts
         }
     }
@@ -1618,6 +1624,7 @@ impl Surfaces {
                 restate(key, l, &self.hidden, &self.tiles, &mut self.recompose)
             };
             self.tiles.insert(key, state);
+            self.recount(key);
             return;
         }
         self.building.remove(&key);
@@ -1646,10 +1653,11 @@ impl Surfaces {
                     (false, _) => restate(key, l, &self.hidden, &self.tiles, &mut self.recompose),
                 };
                 self.tiles.insert(key, state);
+                self.recount(key);
             }
             Err(reason) => {
                 tracing::warn!(key = %key, "surface tile is invalid: {reason}");
-                self.layers.remove(&key);
+                self.forget_layers(key);
                 self.pending.remove(&key);
                 self.tiles.insert(key, State::Gone);
             }
@@ -1696,7 +1704,9 @@ impl Surfaces {
             }
             if now - l.wanted_at >= BUILT_GRACE_SECONDS {
                 l.compact();
-                self.tiles.insert(*key, l.state(&self.hidden));
+                let state = l.state(&self.hidden);
+                self.held.recount(l, Some(&state));
+                self.tiles.insert(*key, state);
             }
         }
     }
@@ -1778,7 +1788,7 @@ impl Surfaces {
             self.pending.remove(&key);
             self.refresh.remove(&key);
         }
-        let held = self.layers.remove(&key);
+        let held = self.forget_layers(key);
         let state = match outcome {
             Ok(DecodedTile {
                 bases,
@@ -1850,6 +1860,7 @@ impl Surfaces {
                     arrived_at,
                     wanted_at,
                     used_at: self.now,
+                    counted: (0, 0),
                 };
                 if !keep && layers.can_compact() {
                     layers.compact();
@@ -1866,6 +1877,7 @@ impl Surfaces {
             }
         };
         self.tiles.insert(key, state);
+        self.recount(key);
         if key.level == 0 {
             self.update_has_surface(key.frame_id);
         }
@@ -2295,15 +2307,47 @@ impl Surfaces {
     /// Bytes every held tile counts against the memory budget
     /// (`crate::budget`): each entry's key and state, and each arrived
     /// tile's sections, overlays, and geometry.
+    ///
+    /// Read from the running totals: every change to a tile counts it
+    /// again ([`Surfaces::recount`]), so this costs no walk over the tiles.
     pub fn held_bytes(&self) -> u64 {
+        debug_assert_eq!(self.held, self.count_held(), "running totals drifted");
         let entry = std::mem::size_of::<(SurfaceKey, State)>() as u64;
-        let mut n = self.tiles.len() as u64 * entry;
+        self.tiles.len() as u64 * entry + self.held.layers
+    }
+
+    /// The totals counted afresh by walking every tile: what the running
+    /// totals must equal.
+    fn count_held(&self) -> HeldTotals {
+        let mut n = HeldTotals::default();
         for (k, l) in &self.layers {
             if let Some(s) = self.tiles.get(k) {
-                n += l.bytes(s);
+                n.layers += l.bytes(s);
             }
+            n.sheets += l.sheet_bytes();
         }
         n
+    }
+
+    /// Counts `key` again after its layers or its state changed.
+    fn recount(&mut self, key: SurfaceKey) {
+        if let Some(l) = self.layers.get_mut(&key) {
+            self.held.recount(l, self.tiles.get(&key));
+        }
+    }
+
+    /// Counts every tile again, after a change to all of them.
+    fn recount_all(&mut self) {
+        for (k, l) in &mut self.layers {
+            self.held.recount(l, self.tiles.get(k));
+        }
+    }
+
+    /// Drops `key`'s layers, taking them off the running totals.
+    fn forget_layers(&mut self, key: SurfaceKey) -> Option<TileLayers> {
+        let l = self.layers.remove(&key)?;
+        self.held.forget(&l);
+        Some(l)
     }
 
     /// The drawn tiles and every ancestor the selection walks to reach
@@ -2357,6 +2401,7 @@ impl Surfaces {
             l.compact();
             let state = l.state(&self.hidden);
             let after = l.bytes(&state);
+            self.held.recount(l, Some(&state));
             self.tiles.insert(c.key, state);
             *over = over.saturating_sub(before.saturating_sub(after));
             done += 1;
@@ -2397,7 +2442,7 @@ impl Surfaces {
     pub fn drop_tiles(&mut self, keys: &[SurfaceKey]) {
         for k in keys {
             self.tiles.remove(k);
-            self.layers.remove(k);
+            self.forget_layers(*k);
             self.pending.remove(k);
             self.building.remove(k);
         }
@@ -2500,6 +2545,36 @@ struct TileLayers {
     /// When a selection last looked at the tile, on the selection's
     /// clock: what eviction over the budget orders by.
     used_at: f64,
+    /// The bytes this tile adds to the running totals
+    /// ([`HeldTotals`]): its layers and, of them, its sheets.
+    counted: (u64, u64),
+}
+
+/// Running totals of the bytes held tiles count against the memory
+/// budget: each tile's share is taken off and added again whenever the
+/// tile changes ([`HeldTotals::recount`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct HeldTotals {
+    /// Every tile's [`TileLayers::bytes`], for tiles with a state.
+    layers: u64,
+    /// Every tile's [`TileLayers::sheet_bytes`].
+    sheets: u64,
+}
+
+impl HeldTotals {
+    /// Counts `l` again, drawn as `state` (`None`: the tile has no entry).
+    fn recount(&mut self, l: &mut TileLayers, state: Option<&State>) {
+        let now = (state.map_or(0, |s| l.bytes(s)), l.sheet_bytes());
+        self.layers = self.layers - l.counted.0 + now.0;
+        self.sheets = self.sheets - l.counted.1 + now.1;
+        l.counted = now;
+    }
+
+    /// Takes `l`, which is no longer held, off the totals.
+    fn forget(&mut self, l: &TileLayers) {
+        self.layers -= l.counted.0;
+        self.sheets -= l.counted.1;
+    }
 }
 
 impl TileLayers {
