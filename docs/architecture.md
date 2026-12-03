@@ -606,7 +606,21 @@ with the key's priority. An exclusive layer empties neither. Each tile
 holds its sheets in layer order beside its overlays
 (`tiles::Surfaces::sheets`); an invalid one is logged once and left out.
 An overlay with a `target` is held, marked with its sheet
-(`tiles::DecodedTile::targets`), and never composited over the base.
+(`tiles::DecodedTile::targets`), and never composited over the base:
+when shown it is composited over that sheet's albedo and roughness per
+vertex in layer order (`rendering.md` 7.13,
+`gx_core::overlay::composite_material`, so an AGITATION_ONLY tile leaves
+them alone), and waited for and rebuilt on arrival or on showing and
+hiding exactly as an overlay of the base. On a fluid sheet the same
+overlays give per vertex the agitation (`SheetMesh::agitation`,
+`gx_core::overlay::composite_agitation`; the direction is its part along
+the top, normalized, or zero for none; empty for a solid sheet or where
+no overlay gives height). The top is not moved yet: the sheet's vertex
+roughness sent to the GPU is the mirror reflection's,
+`SheetMesh::mirror_roughness`, which widens the GGX `alpha = r^2` by the
+pattern's root mean square slope, `alpha' = min(1, sqrt(alpha^2 +
+(q h / L)^2))` with `q = 2 pi` (`sheet_mesh::SLOPE_TO_ALPHA`, derived in
+its docs). Checked headless by `tests/sheets_agitated.rs`.
 Each shown sheet of a built tile becomes its own mesh on the tile's
 vertex grid (`sheet_mesh::with_sheets`, `rendering.md` 7.9): positions
 from its top over the base tile's reference ellipsoid by the core

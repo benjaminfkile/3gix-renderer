@@ -872,6 +872,7 @@ fn rhythm_tile(
         albedo: Vec::new(),
         extinction: Vec::new(),
         roughness: Vec::new(),
+        agitation: Vec::new(),
         temperature: Vec::new(),
         mirror: 0.0,
         depth_above: Vec::new(),
