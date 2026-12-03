@@ -370,11 +370,14 @@ fn grid_hits(
     // Blocks of 8 x 8 quads, each tested against the box of its positions
     // and targets first.
     const BLOCK: usize = 8;
+    // A drawn part may be smaller than a block: no block reaches past it.
+    let (iend, jend) = (qi.end, qj.end);
     for bj in qj.step_by(BLOCK) {
         for bi in qi.clone().step_by(BLOCK) {
+            let (bie, bje) = ((bi + BLOCK).min(iend), (bj + BLOCK).min(jend));
             let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for j in bj..=bj + BLOCK {
-                for i in bi..=bi + BLOCK {
+            for j in bj..=bje {
+                for i in bi..=bie {
                     for v in ends(i + side * j) {
                         for a in 0..3 {
                             lo[a] = lo[a].min(v[a]);
@@ -387,8 +390,8 @@ fn grid_hits(
             if ray_box(o, d, lo, hi).is_none() {
                 continue;
             }
-            for j in bj..bj + BLOCK {
-                for i in bi..bi + BLOCK {
+            for j in bj..bje {
+                for i in bi..bie {
                     // Split from (i, j) to (i + 1, j + 1), as the index list.
                     let n = [
                         i + side * j,
@@ -946,6 +949,33 @@ mod tests {
                 1e-3,
                 "surface height",
             );
+        }
+    }
+
+    #[test]
+    fn a_ray_hits_a_tile_drawn_as_a_part_smaller_than_a_block() {
+        // The tile draws only the area of a descendant three and four
+        // levels down: 8 by 8 and 4 by 4 quads in its last corner.
+        for (levels, i) in [(3u8, 60), (4, 62)] {
+            let mut t = draw(sheet_tile(key(), SheetShape::Level(40.0)), 100, 0.0);
+            let k = key();
+            let last = (1u32 << levels) - 1;
+            let part = SurfaceKey::new(
+                FRAME,
+                k.face,
+                k.level + levels,
+                (k.x << levels) | last,
+                (k.y << levels) | last,
+            )
+            .unwrap();
+            t.indices = crate::tiles::part_indices(k, part).expect("a part of the tile");
+            let (d, n, camera) = over(&t, i, i);
+            let p = picture(vec![t.clone()], camera);
+            let hit = p.cast(n.map(|x| -x)).expect("a hit below the camera");
+            assert_eq!(hit.kind, HitKind::Sheet, "{levels} levels down");
+            close(hit.distance, 960.0, 1e-3, "distance");
+            let base = p.surface_height(FRAME, d).expect("a base");
+            close(base.height, 0.0, 1e-3, "surface height");
         }
     }
 
