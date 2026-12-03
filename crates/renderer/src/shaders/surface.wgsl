@@ -5,6 +5,9 @@
 // 500 nm), the order of BAND_EDGES in gx-core (long to short wavelength).
 // Alpha 1 marks a covered pixel for the exposure pass.
 //
+// Sheets (src/sheet_mesh.rs, vs_sheet and fs_sheet) are drawn as opaque
+// surfaces with their own material, discarded where not present.
+//
 // Radiance leaving a surface point toward the camera, per band:
 //
 //   L = emission + sum over lights of (albedo / pi + specular) * E
@@ -129,6 +132,11 @@ struct TileIn {
 // offset, so they are drawn at the same point.
 @vertex
 fn vs_tile(in: TileIn) -> VsOut {
+    return tile_vertex(in);
+}
+
+// The body of vs_tile, shared with vs_sheet.
+fn tile_vertex(in: TileIn) -> VsOut {
     let rot = mat3x3<f32>(model.c0.xyz, model.c1.xyz, model.c2.xyz);
     let d = length(rot * in.position + model.offset.xyz);
     let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
@@ -151,6 +159,82 @@ fn vs_tile(in: TileIn) -> VsOut {
     return out;
 }
 
+struct SheetIn {
+    // The tile vertex's fields, for the sheet's top (src/sheet_mesh.rs).
+    @location(0) position: vec3<f32>,
+    @location(1) target_position: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) target_normal: vec3<f32>,
+    @location(4) albedo: vec3<f32>,
+    @location(5) roughness: f32,
+    @location(6) emission_index: u32,
+    // Presence, own (x) and the parent's (y), 0 to 1.
+    @location(7) presence: vec2<f32>,
+    // Thickness, own and the parent's, meters (for seeing through).
+    @location(8) thickness: vec2<f32>,
+    // Extinction per band, per meter (for seeing through).
+    @location(9) extinction: vec3<f32>,
+};
+
+// VsOut's fields and the presence, morphed between own and the parent's.
+struct SheetOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) albedo: vec3<f32>,
+    @location(3) roughness: f32,
+    @location(4) emission: vec3<f32>,
+    @location(5) weight: f32,
+    @location(6) presence: f32,
+};
+
+// A sheet vertex (src/sheet_mesh.rs): moved and shaded exactly as a tile
+// vertex of the same tile, with its presence moved the same way.
+@vertex
+fn vs_sheet(in: SheetIn) -> SheetOut {
+    var tile: TileIn;
+    tile.position = in.position;
+    tile.target_position = in.target_position;
+    tile.normal = in.normal;
+    tile.target_normal = in.target_normal;
+    tile.albedo = in.albedo;
+    tile.roughness = in.roughness;
+    tile.emission_index = in.emission_index;
+    let rot = mat3x3<f32>(model.c0.xyz, model.c1.xyz, model.c2.xyz);
+    let d = length(rot * in.position + model.offset.xyz);
+    let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
+    let v = tile_vertex(tile);
+    var out: SheetOut;
+    out.clip = v.clip;
+    out.rel = v.rel;
+    out.normal = v.normal;
+    out.albedo = v.albedo;
+    out.roughness = v.roughness;
+    out.emission = v.emission;
+    out.weight = v.weight;
+    out.presence = mix(in.presence.x, in.presence.y, k);
+    return out;
+}
+
+// An opaque sheet: lit as every surface, and not drawn where the
+// interpolated presence is below one half. Where its top is under what is
+// below it, the depth test hides it.
+@fragment
+fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
+    if in.presence < 0.5 {
+        discard;
+    }
+    var v: VsOut;
+    v.clip = in.clip;
+    v.rel = in.rel;
+    v.normal = in.normal;
+    v.albedo = in.albedo;
+    v.roughness = in.roughness;
+    v.emission = in.emission;
+    v.weight = in.weight;
+    return shade(v);
+}
+
 // Debug drawing of a mesh's vertices or edges: a fixed unlit color.
 @fragment
 fn fs_mesh_debug(in: VsOut) -> @location(0) vec4<f32> {
@@ -159,6 +243,11 @@ fn fs_mesh_debug(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_surface(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in);
+}
+
+// The lit radiance of a surface point (the rule at the top of this file).
+fn shade(in: VsOut) -> vec4<f32> {
     let n = normalize(in.normal);
     let v = normalize(-in.rel);
     let alpha = max(in.roughness * in.roughness, MIN_ALPHA);

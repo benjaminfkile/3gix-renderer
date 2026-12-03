@@ -607,7 +607,24 @@ holds its sheets in layer order beside its overlays
 (`tiles::Surfaces::sheets`); an invalid one is logged once and left out.
 An overlay with a `target` is held, marked with its sheet
 (`tiles::DecodedTile::targets`), and never composited over the base.
-Sheets are not drawn yet. Their counts and bytes are
+Each shown sheet of a built tile becomes its own mesh on the tile's
+vertex grid (`sheet_mesh::with_sheets`, `rendering.md` 7.9): positions
+from its top over the base tile's reference ellipsoid by the core
+library's geometry in `f64`, normals from the top's border ring, morph
+targets from the parent's top, and per vertex its presence and the
+parent's, its thickness and the parent's (what is below is the highest
+of the base height and the earlier shown sheets' tops present there),
+albedo, extinction per band, roughness, and radiating temperature.
+Sheets are drawn opaque for now (`vs_sheet` and `fs_sheet` in
+`shaders/surface.wgsl`): after every base, in layer order, depth tested
+and written, lit as the base, discarded where the morphed presence is
+below one half, with the tile's own index range, so they follow every
+quarter and part fallback. A tile's bounds hold its sheets' tops, hidden
+ones too (`sheet_mesh::include_sheets`). Where a sheet is present at
+every vertex, own and parent, and hides what is below it
+(`gx_core::sheet::hides`) at every vertex, the base and the lower sheets
+are left out (`rendering.md` 7.11), counted as `FrameStats::hidden_below`.
+A tile without shown sheets keeps its geometry as before. Sheet counts and bytes are
 `tiles::Surfaces::sheet_counts`, shown on the overlay text once a sheet
 tile has come and written to `--stats-json`.
 

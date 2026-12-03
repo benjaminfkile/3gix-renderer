@@ -25,8 +25,9 @@
 //! section 2.2, [`decode_tile`]): plain layers give the base, overlay
 //! layers overlays, sheet layers sheet tiles (`matter-format.md` section
 //! 13). Each tile holds its sheet layers' decoded tiles in layer order
-//! beside its overlays ([`Surfaces::sheets`]); nothing here draws them
-//! yet. An overlay with a `target` is held, marked with that sheet layer
+//! beside its overlays ([`Surfaces::sheets`]); a built tile's drawn
+//! geometry carries a mesh per shown sheet ([`crate::sheet_mesh`]), and
+//! its bounds hold the sheets' tops. An overlay with a `target` is held, marked with that sheet layer
 //! ([`DecodedTile::targets`]), and not composited over the base.
 //!
 //! Positions are computed once per tile in `f64` frame coordinates
@@ -83,6 +84,7 @@
 use crate::camera::Camera;
 use crate::farfield::focal_px;
 use crate::protocol::{LayerKind, LayerKinds};
+use crate::sheet_mesh::SheetMesh;
 use gx_core::frames::FrameSystem;
 use gx_core::key::{SurfaceKey, SURFACE_FACES};
 use gx_core::overlay::{self, Overlay, OverlayTile};
@@ -134,6 +136,12 @@ pub struct TileGeometry {
     pub albedo: Vec<[f32; 3]>,
     /// Roughness per vertex: the base's, or the composite's.
     pub roughness: Vec<f32>,
+    /// The shown sheets' meshes, in layer order (`rendering.md` section 7
+    /// item 9, [`crate::sheet_mesh::with_sheets`]); empty for a tile without shown sheets.
+    pub sheets: Vec<Arc<SheetMesh>>,
+    /// Whether the base is left out because a sheet above it hides it
+    /// over the whole tile (`rendering.md` section 7 item 11).
+    pub base_hidden: bool,
 }
 
 /// A tile's shape: positions and their morph targets in `f64` frame
@@ -155,8 +163,15 @@ pub struct TileShape {
     pub target_normals: Vec<[f32; 3]>,
     /// Radiating temperature per vertex, kelvin.
     pub temperature: Vec<f32>,
+    /// The base surface's height above the reference ellipsoid per vertex,
+    /// meters: what is below the first sheet (`matter-format.md` 13.1).
+    pub heights: Vec<f32>,
+    /// The parent's height at the even vertices `(2k, 2m)`, `k, m` in
+    /// `0 ..= 32`, row major with `m` outer, meters.
+    pub parent_heights: Vec<f32>,
     /// Smallest and largest corner of the box holding every position and
-    /// target, frame coordinates.
+    /// target, and the tops of the tile's sheets ([`crate::sheet_mesh::include_sheets`]),
+    /// frame coordinates.
     pub bounds: ([f64; 3], [f64; 3]),
     /// Length of the tile's edge along the reference shape, meters
     /// (approximately: a quarter of the x-y plane's circumference over `2^level`).
@@ -232,93 +247,129 @@ fn mean_unit(ns: &[[f32; 3]]) -> [f32; 3] {
     }
 }
 
+/// Positions, morph targets, normals, and bounds of one grid of heights
+/// over a tile's vertices (`rendering.md` section 7 items 3 and 9): the
+/// base surface's or a sheet's top, by the same rule.
+pub(crate) struct Grid {
+    pub(crate) positions: Vec<[f64; 3]>,
+    pub(crate) targets: Vec<[f64; 3]>,
+    pub(crate) normals: Vec<[f32; 3]>,
+    pub(crate) target_normals: Vec<[f32; 3]>,
+    pub(crate) bounds: ([f64; 3], [f64; 3]),
+}
+
+/// The position on the parent level's surface of vertex `(i, j)`, `(i, j)`
+/// in `0 ..= 64`, from `f` at the even vertices: the parent's triangles
+/// split each 2 x 2 block of quads along the same diagonal as the tile's,
+/// from `(2k, 2m)` to `(2k + 2, 2m + 2)`, so an odd vertex takes the
+/// middle of a parent edge or diagonal. Returns the one or two even
+/// vertices `(k, m)` whose mean it is.
+pub(crate) fn parent_corners(i: i64, j: i64) -> [(i64, i64); 2] {
+    let (k0, m0) = (i.div_euclid(2), j.div_euclid(2));
+    match (i % 2 == 1, j % 2 == 1) {
+        (false, false) => [(k0, m0), (k0, m0)],
+        (true, false) => [(k0, m0), (k0 + 1, m0)],
+        (false, true) => [(k0, m0), (k0, m0 + 1)],
+        (true, true) => [(k0, m0), (k0 + 1, m0 + 1)],
+    }
+}
+
+/// Builds a [`Grid`] for `key` over the reference ellipsoid `(a, c)`:
+/// `height(i, j)` meters above it at the vertices `-1 ..= 65` (the border
+/// ring gives the normals), `parent(k, m)` the parent's height at the
+/// even vertices `(2k, 2m)`, `k, m` in `-1 ..= 33`. Positions are the core
+/// library's, in `f64`, so a vertex shared by two grids from equal heights
+/// has the same bits in both (`rendering.md` section 7 item 4).
+pub(crate) fn build_grid(
+    key: &SurfaceKey,
+    a: f64,
+    c: f64,
+    height: &dyn Fn(i64, i64) -> f64,
+    parent: &dyn Fn(i64, i64) -> f64,
+) -> Grid {
+    let q = TILE_QUADS as i64;
+    // Every height's position, border included.
+    let side = (q + 3) as usize;
+    let mut grid = Vec::with_capacity(side * side);
+    for j in -1..=(q + 1) {
+        for i in -1..=(q + 1) {
+            grid.push(vertex_position(key, i, j, height(i, j), a, c));
+        }
+    }
+    let g = |i: i64, j: i64| grid[(i + 1) as usize + side * (j + 1) as usize];
+    // The parent's surface at the even vertices, border included.
+    let half = q / 2;
+    let pside = (half + 3) as usize;
+    let mut pgrid = Vec::with_capacity(pside * pside);
+    for m in -1..=(half + 1) {
+        for k in -1..=(half + 1) {
+            pgrid.push(vertex_position(key, 2 * k, 2 * m, parent(k, m), a, c));
+        }
+    }
+    let pg = |k: i64, m: i64| pgrid[(k + 1) as usize + pside * (m + 1) as usize];
+    let parent_normal = |k: i64, m: i64| {
+        unit_cross(
+            sub(pg(k + 1, m), pg(k - 1, m)),
+            sub(pg(k, m + 1), pg(k, m - 1)),
+        )
+    };
+    let mut out = Grid {
+        positions: Vec::with_capacity(VERTEX_COUNT),
+        targets: Vec::with_capacity(VERTEX_COUNT),
+        normals: Vec::with_capacity(VERTEX_COUNT),
+        target_normals: Vec::with_capacity(VERTEX_COUNT),
+        bounds: ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+    };
+    for j in 0..=q {
+        for i in 0..=q {
+            let p = g(i, j);
+            out.positions.push(p);
+            out.normals.push(unit_cross(
+                sub(g(i + 1, j), g(i - 1, j)),
+                sub(g(i, j + 1), g(i, j - 1)),
+            ));
+            let [(k0, m0), (k1, m1)] = parent_corners(i, j);
+            let (target, tn) = if (k0, m0) == (k1, m1) {
+                (pg(k0, m0), parent_normal(k0, m0))
+            } else {
+                let (x, y) = (pg(k0, m0), pg(k1, m1));
+                (
+                    core::array::from_fn(|n| 0.5 * (x[n] + y[n])),
+                    mean_unit(&[parent_normal(k0, m0), parent_normal(k1, m1)]),
+                )
+            };
+            out.targets.push(target);
+            out.target_normals.push(tn);
+            for v in [p, target] {
+                let (lo, hi) = &mut out.bounds;
+                for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(v) {
+                    *l = l.min(x);
+                    *h = h.max(x);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl TileGeometry {
     /// Builds a tile's geometry (off the frame thread: about `5 * 67^2`
     /// square roots).
     pub fn new(t: &SurfaceTile) -> TileGeometry {
         let (a, c) = (t.radius_xy, t.radius_z);
         let key = t.key;
+        let grid = build_grid(&key, a, c, &|i, j| f64::from(t.height(i, j)), &|k, m| {
+            f64::from(t.parent_height(k, m))
+        });
         let q = TILE_QUADS as i64;
-        let at = |i: i64, j: i64| vertex_position(&key, i, j, f64::from(t.height(i, j)), a, c);
-        // Every height's position, border included.
-        let side = (q + 3) as usize;
-        let mut grid = Vec::with_capacity(side * side);
-        for j in -1..=(q + 1) {
-            for i in -1..=(q + 1) {
-                grid.push(at(i, j));
-            }
-        }
-        let g = |i: i64, j: i64| grid[(i + 1) as usize + side * (j + 1) as usize];
-        // The parent's surface at the even vertices, border included.
-        let half = q / 2;
-        let pside = (half + 3) as usize;
-        let mut parent = Vec::with_capacity(pside * pside);
-        for m in -1..=(half + 1) {
-            for k in -1..=(half + 1) {
-                parent.push(vertex_position(
-                    &key,
-                    2 * k,
-                    2 * m,
-                    f64::from(t.parent_height(k, m)),
-                    a,
-                    c,
-                ));
-            }
-        }
-        let pg = |k: i64, m: i64| parent[(k + 1) as usize + pside * (m + 1) as usize];
-        let parent_normal = |k: i64, m: i64| {
-            unit_cross(
-                sub(pg(k + 1, m), pg(k - 1, m)),
-                sub(pg(k, m + 1), pg(k, m - 1)),
-            )
-        };
-        let mut positions = Vec::with_capacity(VERTEX_COUNT);
-        let mut targets = Vec::with_capacity(VERTEX_COUNT);
-        let mut normals = Vec::with_capacity(VERTEX_COUNT);
-        let mut target_normals = Vec::with_capacity(VERTEX_COUNT);
-        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for j in 0..=q {
-            for i in 0..=q {
-                let p = g(i, j);
-                positions.push(p);
-                normals.push(unit_cross(
-                    sub(g(i + 1, j), g(i - 1, j)),
-                    sub(g(i, j + 1), g(i, j - 1)),
-                ));
-                // The parent's triangles split each 2 x 2 block of quads
-                // along the same diagonal as the tile's, from (2k, 2m) to
-                // (2k + 2, 2m + 2): an odd vertex lies on the middle of a
-                // parent edge or diagonal.
-                let (k0, m0) = (i.div_euclid(2), j.div_euclid(2));
-                let (oi, oj) = (i % 2 == 1, j % 2 == 1);
-                let mid = |x: [f64; 3], y: [f64; 3]| -> [f64; 3] {
-                    core::array::from_fn(|n| 0.5 * (x[n] + y[n]))
-                };
-                let (target, tn) = match (oi, oj) {
-                    (false, false) => (pg(k0, m0), parent_normal(k0, m0)),
-                    (true, false) => (
-                        mid(pg(k0, m0), pg(k0 + 1, m0)),
-                        mean_unit(&[parent_normal(k0, m0), parent_normal(k0 + 1, m0)]),
-                    ),
-                    (false, true) => (
-                        mid(pg(k0, m0), pg(k0, m0 + 1)),
-                        mean_unit(&[parent_normal(k0, m0), parent_normal(k0, m0 + 1)]),
-                    ),
-                    (true, true) => (
-                        mid(pg(k0, m0), pg(k0 + 1, m0 + 1)),
-                        mean_unit(&[parent_normal(k0, m0), parent_normal(k0 + 1, m0 + 1)]),
-                    ),
-                };
-                targets.push(target);
-                target_normals.push(tn);
-                for v in [p, target] {
-                    for n in 0..3 {
-                        lo[n] = lo[n].min(v[n]);
-                        hi[n] = hi[n].max(v[n]);
-                    }
-                }
-            }
-        }
+        let heights = (0..=q)
+            .flat_map(|j| (0..=q).map(move |i| (i, j)))
+            .map(|(i, j)| t.height(i, j))
+            .collect();
+        let parent_heights = (0..=q / 2)
+            .flat_map(|m| (0..=q / 2).map(move |k| (k, m)))
+            .map(|(k, m)| t.parent_height(k, m))
+            .collect();
         let albedo = t
             .albedo
             .iter()
@@ -327,12 +378,14 @@ impl TileGeometry {
         let roughness = t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect();
         let tile_shape = Arc::new(TileShape {
             key,
-            positions,
-            targets,
-            normals,
-            target_normals,
+            positions: grid.positions,
+            targets: grid.targets,
+            normals: grid.normals,
+            target_normals: grid.target_normals,
             temperature: t.temperature.clone(),
-            bounds: (lo, hi),
+            heights,
+            parent_heights,
+            bounds: grid.bounds,
             edge: std::f64::consts::FRAC_PI_2 * a / (1u64 << key.level) as f64,
             max_edge: 2.0 * a.max(c) / (1u64 << key.level) as f64,
             occluder: a.min(c) + t.height_floor,
@@ -346,6 +399,8 @@ impl TileGeometry {
             tile_shape,
             albedo,
             roughness,
+            sheets: Vec::new(),
+            base_hidden: false,
         }
     }
 
@@ -575,6 +630,7 @@ fn decode_sections<S: AsRef<[u8]>>(
             Err(e) => return Err(format!("code {}: {}", e.code, e.reason)),
         }
     }
+    crate::sheet_mesh::include_sheets(&mut out.bases, &out.sheets);
     Ok(out)
 }
 
@@ -662,6 +718,8 @@ pub fn composite_tile(base: &TileGeometry, overlays: &[&OverlayTile]) -> TileGeo
         tile_shape: Arc::clone(&base.tile_shape),
         albedo,
         roughness,
+        sheets: Vec::new(),
+        base_hidden: false,
     }
 }
 
@@ -787,10 +845,9 @@ pub type BuildOutcome = Result<BuiltTile, String>;
 /// the overlays shown under the request's hidden set, so the frame thread
 /// only stores the result ([`Surfaces::complete_build`]).
 pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
-    let bases =
+    let mut bases =
         decode_shared_tile(&req.key, &req.sections, &req.layers, &LayerKinds::default())?.bases;
-    let drawn = composite_shown(&bases, &req.overlays, &req.targets, &req.hidden);
-    let sheets = (req.sheet_sections.iter())
+    let sheets: Vec<(usize, Arc<Sheet>)> = (req.sheet_sections.iter())
         .filter_map(|(layer, bytes)| match sheet::decode(&req.key, bytes) {
             Ok(t) => Some((*layer, Arc::new(t))),
             Err(e) => {
@@ -799,6 +856,8 @@ pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
             }
         })
         .collect();
+    crate::sheet_mesh::include_sheets(&mut bases, &sheets);
+    let drawn = composite_shown(&bases, &req.overlays, &req.targets, &sheets, &req.hidden);
     Ok(BuiltTile {
         bases,
         hidden: req.hidden.clone(),
@@ -812,11 +871,13 @@ pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
 /// composited over it, or that base itself when no overlay is shown;
 /// `None` when every base is hidden. An overlay in `targets` targets a
 /// sheet and is not composited over the base (`rendering.md` section 7
-/// item 13).
+/// item 13). The sheets not in `hidden` get their meshes
+/// ([`crate::sheet_mesh::with_sheets`]).
 fn composite_shown(
     bases: &[(usize, Arc<TileGeometry>)],
     overlays: &[(usize, Arc<OverlayTile>)],
     targets: &[(usize, usize)],
+    sheets: &[(usize, Arc<Sheet>)],
     hidden: &BTreeSet<usize>,
 ) -> Option<Arc<TileGeometry>> {
     let (_, g) = bases.iter().find(|(l, _)| !hidden.contains(l))?;
@@ -824,11 +885,12 @@ fn composite_shown(
         .filter(|(l, _)| !hidden.contains(l) && !targets.iter().any(|(o, _)| o == l))
         .map(|(_, o)| o.as_ref())
         .collect();
-    Some(if shown.is_empty() {
+    let g = if shown.is_empty() {
         Arc::clone(g)
     } else {
         Arc::new(composite_tile(g, &shown))
-    })
+    };
+    Some(crate::sheet_mesh::with_sheets(g, sheets, hidden))
 }
 
 /// Sorts `builds` largest projected size first, ties by key, so the
@@ -873,6 +935,16 @@ impl TileDrawInfo {
     /// when the tile is drawn whole or a smaller part of it.
     pub fn quarter(&self) -> Option<usize> {
         (0..4).find(|&q| quarter_indices(q) == self.indices)
+    }
+
+    /// Triangles drawn for the tile: its base unless a sheet hides it,
+    /// and each shown sheet not hidden by one above it
+    /// (`crate::sheet_mesh`), over the same index range.
+    pub fn triangles(&self) -> usize {
+        let g = &self.geometry;
+        let meshes =
+            usize::from(!g.base_hidden) + g.sheets.iter().filter(|m| !m.hidden_below).count();
+        meshes * self.indices.len() / 3
     }
 
     /// Whether only a part of the tile is drawn (a quarter or smaller).
@@ -2114,7 +2186,10 @@ impl TileLayers {
             return State::Compact(base.summary);
         };
         let bases = [(base.layer, Arc::clone(g))];
-        match composite_shown(&bases, &self.overlays, &self.targets, hidden) {
+        let sheets: Vec<(usize, Arc<Sheet>)> = (self.sheets.iter())
+            .filter_map(|h| Some((h.layer, Arc::clone(h.sheet.as_ref()?))))
+            .collect();
+        match composite_shown(&bases, &self.overlays, &self.targets, &sheets, hidden) {
             Some(g) => State::Ready(g),
             None => State::Empty,
         }
@@ -2173,7 +2248,11 @@ impl TileGeometry {
     /// `docs/architecture.md`). The shape is counted apart
     /// ([`TileShape::heap_bytes`]), once however many geometries share it.
     pub fn heap_bytes(&self) -> u64 {
-        (std::mem::size_of::<TileGeometry>() + cap(&self.albedo) + cap(&self.roughness)) as u64
+        (std::mem::size_of::<TileGeometry>()
+            + cap(&self.albedo)
+            + cap(&self.roughness)
+            + cap(&self.sheets)) as u64
+            + self.sheets.iter().map(|m| m.heap_bytes()).sum::<u64>()
     }
 }
 
@@ -2186,7 +2265,9 @@ impl TileShape {
             + cap(&self.targets)
             + cap(&self.normals)
             + cap(&self.target_normals)
-            + cap(&self.temperature)) as u64
+            + cap(&self.temperature)
+            + cap(&self.heights)
+            + cap(&self.parent_heights)) as u64
     }
 }
 
@@ -3261,6 +3342,19 @@ pub(crate) mod tests {
         floor: f64,
         focal: f64,
     ) -> Vec<TileDrawInfo> {
+        settle_with_sheets(s, cam, forward, max_level, floor, focal, &|_| Vec::new())
+    }
+
+    /// [`settle_full`] with the sheets `sheets` gives each tile, shown.
+    fn settle_with_sheets(
+        s: &mut Surfaces,
+        cam: [f64; 3],
+        forward: [f64; 3],
+        max_level: u8,
+        floor: f64,
+        focal: f64,
+        sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
+    ) -> Vec<TileDrawInfo> {
         let cone = 0.9;
         for face in 0..SURFACE_FACES {
             s.want(SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap(), 1.0);
@@ -3268,9 +3362,16 @@ pub(crate) mod tests {
         for _ in 0..64 {
             for key in s.take_requests() {
                 let outcome = if key.level <= max_level {
-                    Ok(Some(Arc::new(TileGeometry::new(&tile_with_floor(
-                        key, floor,
-                    )))))
+                    let base = Arc::new(TileGeometry::new(&tile_with_floor(key, floor)));
+                    let mut bases = [(0, base)];
+                    let sheets = sheets(key);
+                    crate::sheet_mesh::include_sheets(&mut bases, &sheets);
+                    let [(_, base)] = bases;
+                    Ok(Some(crate::sheet_mesh::with_sheets(
+                        base,
+                        &sheets,
+                        &BTreeSet::new(),
+                    )))
                 } else {
                     Ok(None)
                 };
@@ -3666,12 +3767,18 @@ pub(crate) mod tests {
 
     /// A drawn tile's vertices where the GPU puts them (`vs_tile`): moved
     /// toward the parent level by the morph factor of their distance.
-    fn morphed(t: &TileDrawInfo, cam: [f64; 3]) -> Vec<[f64; 3]> {
+    /// The vertices of mesh `mesh` of `t` (0 the base, `n` its sheet
+    /// `n - 1`), morphed as the GPU morphs them.
+    fn morphed_mesh(t: &TileDrawInfo, mesh: usize, cam: [f64; 3]) -> Vec<[f64; 3]> {
         let g = &t.geometry;
+        let (positions, targets) = match mesh {
+            0 => (&g.positions, &g.targets),
+            n => (&g.sheets[n - 1].positions, &g.sheets[n - 1].targets),
+        };
         let [m0, m1] = t.morph.map(f64::from);
-        g.positions
+        positions
             .iter()
-            .zip(&g.targets)
+            .zip(targets)
             .map(|(p, q)| {
                 let d = sub(*p, cam);
                 let d = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -3729,12 +3836,87 @@ pub(crate) mod tests {
             focal_px(1620.0, FIELD_OF_VIEW_Y),
         ] {
             for (face, i0, j) in [(4u8, 20i64, 9i64), (0, 26, 32)] {
-                meet_without_gaps(focal, face, i0, j);
+                meet_without_gaps(focal, face, i0, j, 12, &|_| Vec::new());
             }
+        }
+        // Sheet meshes (`rendering.md` 7.9): a level sheet, a sheet with a
+        // hole, and two stacked sheets over the same rough heights.
+        let focal = focal_px(720.0, FIELD_OF_VIEW_Y);
+        let level = |k: SurfaceKey| vec![(1, synthetic_sheet(k, &|_| 40.0, &|_| true))];
+        let hole = |k: SurfaceKey| {
+            vec![(
+                1,
+                synthetic_sheet(
+                    k,
+                    &|d| (120.0 + 60.0 * (11.0 * d[0]).sin() * (13.0 * d[2]).cos()) as f32,
+                    &|d| (17.0 * d[0]).sin() * (19.0 * d[1]).sin() < 0.4,
+                ),
+            )]
+        };
+        let stacked = |k: SurfaceKey| {
+            vec![
+                (1, synthetic_sheet(k, &|_| -20.0, &|_| true)),
+                (
+                    2,
+                    synthetic_sheet(k, &|d| (90.0 + 200.0 * (9.0 * d[1]).sin()) as f32, &|d| {
+                        (7.0 * d[2]).cos() > -0.3
+                    }),
+                ),
+            ]
+        };
+        type Sheets<'a> = &'a dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>;
+        let configs: [Sheets; 3] = [&level, &hole, &stacked];
+        for sheets in configs {
+            meet_without_gaps(focal, 4, 20, 9, 2, sheets);
         }
     }
 
-    fn meet_without_gaps(focal: f64, face: u8, i0: i64, j0: i64) {
+    /// A synthetic sheet tile of `key`: its top `top` and its presence
+    /// `present` of the unit direction of each vertex, so neighbors and
+    /// parents agree; made-up material.
+    fn synthetic_sheet(
+        key: SurfaceKey,
+        top: &dyn Fn([f64; 3]) -> f32,
+        present: &dyn Fn([f64; 3]) -> bool,
+    ) -> Arc<Sheet> {
+        let dir = |i: i64, j: i64| gx_core::surface::vertex_direction(&key, i, j);
+        let q = TILE_QUADS as i64;
+        let byte = |b: bool| if b { 255u8 } else { 0 };
+        let tops = (-1..=q + 1).flat_map(|j| (-1..=q + 1).map(move |i| (i, j)));
+        let parents = (-1..=q / 2 + 1).flat_map(|m| (-1..=q / 2 + 1).map(move |k| (k, m)));
+        let inner = (0..=q).flat_map(|j| (0..=q).map(move |i| (i, j)));
+        let inner_parents = (0..=q / 2).flat_map(|m| (0..=q / 2).map(move |k| (k, m)));
+        Arc::new(Sheet::Tile(Box::new(sheet::SheetTile {
+            key,
+            state: sheet::State::Fluid,
+            density: 777.0,
+            refractive_index: 1.21,
+            rhythm_rates: Vec::new(),
+            top: tops.map(|(i, j)| top(dir(i, j))).collect(),
+            parent_top: parents.map(|(k, m)| top(dir(2 * k, 2 * m))).collect(),
+            presence: inner.map(|(i, j)| byte(present(dir(i, j)))).collect(),
+            parent_presence: (inner_parents)
+                .map(|(k, m)| byte(present(dir(2 * k, 2 * m))))
+                .collect(),
+            albedo: vec![[30, 90, 170]; VERTEX_COUNT],
+            clarity: vec![[150, 140, 130]; VERTEX_COUNT],
+            roughness: vec![20; VERTEX_COUNT],
+            temperature: vec![SURFACE_KELVIN; VERTEX_COUNT],
+            rhythm_terms: Vec::new(),
+            parent_rhythm_terms: Vec::new(),
+        })))
+    }
+
+    /// The seam check of [`drawn_tiles_meet_without_gaps`] over `steps`
+    /// cameras, for the base and every sheet mesh `sheets` gives.
+    fn meet_without_gaps(
+        focal: f64,
+        face: u8,
+        i0: i64,
+        j0: i64,
+        steps: i64,
+        sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
+    ) {
         let (a, c) = (RADIUS_XY, RADIUS_Z);
         let n = TILE_VERTICES;
         let boundary: Vec<usize> = (0..n)
@@ -3742,7 +3924,7 @@ pub(crate) mod tests {
             .collect();
         let mut checked = 0usize;
         let mut levels = std::collections::BTreeSet::new();
-        for step in 0..12 {
+        for step in 0..steps {
             let mut s = Surfaces::new();
             // 3 km up, moving along the surface, looking down 25 degrees.
             let d = gx_core::surface::vertex_direction(
@@ -3754,66 +3936,75 @@ pub(crate) mod tests {
             let cam: [f64; 3] = core::array::from_fn(|k| p[k] + 3000.0 * nrm[k]);
             let tangent = unit_cross([0.0, 0.0, 1.0], nrm).map(f64::from);
             let forward: [f64; 3] = core::array::from_fn(|k| 0.9 * tangent[k] - 0.42 * nrm[k]);
-            let drawn = settle_full(&mut s, cam, forward, 11, -400.0, focal);
+            let drawn = settle_with_sheets(&mut s, cam, forward, 11, -400.0, focal, sheets);
             assert!(drawn.len() > 20, "{} tiles drawn", drawn.len());
-            let placed: Vec<Vec<[f64; 3]>> = drawn.iter().map(|t| morphed(t, cam)).collect();
-            for (ti, t) in drawn.iter().enumerate() {
-                levels.insert(t.geometry.key.level);
-                let key = t.geometry.key;
-                for &v in &boundary {
-                    let p = placed[ti][v];
-                    let (vi, vj) = ((v % n) as i64, (v / n) as i64);
-                    // Just outside the tile's edge (or corner) in face
-                    // coordinates, crossing onto the next face if needed.
-                    let q = TILE_QUADS as i64;
-                    let out = |c: i64| {
-                        if c == 0 {
-                            -1.0
-                        } else if c == q {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    };
-                    let (di, dj) = (out(vi), out(vj));
-                    let eps = 1e-7;
-                    let sc = gx_core::surface::face_coord(key.level, key.x, vi) + di * eps;
-                    let tc = gx_core::surface::face_coord(key.level, key.y, vj) + dj * eps;
-                    let (fnm, fu, fv) = gx_core::surface::face_axes(key.face);
-                    let dir: [f64; 3] = core::array::from_fn(|k| fnm[k] + sc * fu[k] + tc * fv[k]);
-                    let Some(ui) = locate_drawn(&drawn, dir, ti) else {
-                        // Nothing drawn there: the edge of the drawn region.
-                        continue;
-                    };
-                    let qv = &placed[ui];
-                    let on = |idx: &dyn Fn(usize) -> usize| {
-                        (0..n - 1).any(|i| {
-                            let (x, y) = (qv[idx(i)], qv[idx(i + 1)]);
-                            let e = sub(y, x);
-                            let w = sub(p, x);
-                            let ee = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
-                            let tt =
-                                ((w[0] * e[0] + w[1] * e[1] + w[2] * e[2]) / ee).clamp(0.0, 1.0);
-                            let r = sub(w, e.map(|x| x * tt));
-                            (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() < 1e-4
-                        })
-                    };
-                    let ok = on(&|i| i)
-                        || on(&|i| i + n * (n - 1))
-                        || on(&|i| n * i)
-                        || on(&|i| n * i + n - 1);
-                    assert!(
+            let meshes = 1 + drawn[0].geometry.sheets.len();
+            assert!(drawn.iter().all(|t| t.geometry.sheets.len() + 1 == meshes));
+            for mesh in 0..meshes {
+                let placed: Vec<Vec<[f64; 3]>> =
+                    drawn.iter().map(|t| morphed_mesh(t, mesh, cam)).collect();
+                for (ti, t) in drawn.iter().enumerate() {
+                    levels.insert(t.geometry.key.level);
+                    let key = t.geometry.key;
+                    for &v in &boundary {
+                        let p = placed[ti][v];
+                        let (vi, vj) = ((v % n) as i64, (v / n) as i64);
+                        // Just outside the tile's edge (or corner) in face
+                        // coordinates, crossing onto the next face if needed.
+                        let q = TILE_QUADS as i64;
+                        let out = |c: i64| {
+                            if c == 0 {
+                                -1.0
+                            } else if c == q {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        };
+                        let (di, dj) = (out(vi), out(vj));
+                        let eps = 1e-7;
+                        let sc = gx_core::surface::face_coord(key.level, key.x, vi) + di * eps;
+                        let tc = gx_core::surface::face_coord(key.level, key.y, vj) + dj * eps;
+                        let (fnm, fu, fv) = gx_core::surface::face_axes(key.face);
+                        let dir: [f64; 3] =
+                            core::array::from_fn(|k| fnm[k] + sc * fu[k] + tc * fv[k]);
+                        let Some(ui) = locate_drawn(&drawn, dir, ti) else {
+                            // Nothing drawn there: the edge of the drawn region.
+                            continue;
+                        };
+                        let qv = &placed[ui];
+                        let on = |idx: &dyn Fn(usize) -> usize| {
+                            (0..n - 1).any(|i| {
+                                let (x, y) = (qv[idx(i)], qv[idx(i + 1)]);
+                                let e = sub(y, x);
+                                let w = sub(p, x);
+                                let ee = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+                                let tt = ((w[0] * e[0] + w[1] * e[1] + w[2] * e[2]) / ee)
+                                    .clamp(0.0, 1.0);
+                                let r = sub(w, e.map(|x| x * tt));
+                                (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() < 1e-4
+                            })
+                        };
+                        let ok = on(&|i| i)
+                            || on(&|i| i + n * (n - 1))
+                            || on(&|i| n * i)
+                            || on(&|i| n * i + n - 1);
+                        assert!(
                         ok,
                         "step {step}: vertex ({vi}, {vj}) of {key} (level {}) at {p:?} is not on the edge of its neighbor {} (level {})",
                         key.level,
                         drawn[ui].geometry.key,
                         drawn[ui].geometry.key.level
                     );
-                    checked += 1;
+                        checked += 1;
+                    }
                 }
             }
         }
-        assert!(checked > 10_000, "{checked} boundary vertices checked");
+        assert!(
+            checked > 3_000 * steps as usize,
+            "{checked} boundary vertices checked"
+        );
         assert!(levels.len() >= 5, "levels {levels:?}");
     }
 

@@ -182,7 +182,7 @@ fn api_stats(world: &World, fetcher: &WebFetcher, scene: &Scene, fps: f64) -> cr
             + scene
                 .tiles
                 .iter()
-                .map(|d| d.tile.indices.len() / 3)
+                .map(|d| d.tile.triangles())
                 .sum::<usize>(),
         cells_drawn: scene.surfaces.len(),
         streaming: world.counts().cache.pending,

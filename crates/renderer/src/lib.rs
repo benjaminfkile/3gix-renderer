@@ -110,6 +110,7 @@ pub mod redraw;
 pub mod render;
 pub mod seen;
 pub mod selector;
+pub mod sheet_mesh;
 pub mod sim;
 pub mod spawn;
 pub mod stream;

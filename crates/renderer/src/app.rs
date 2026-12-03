@@ -185,7 +185,7 @@ pub fn matter_stats(world: &World, fetcher: Option<&Fetcher>, scene: &Scene) -> 
             + scene
                 .tiles
                 .iter()
-                .map(|d| d.tile.indices.len() / 3)
+                .map(|d| d.tile.triangles())
                 .sum::<usize>(),
         volumes_drawn: scene.volumes.len(),
         sprites_drawn: scene.sprites.len(),
