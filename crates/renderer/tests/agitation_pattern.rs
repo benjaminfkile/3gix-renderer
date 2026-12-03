@@ -32,6 +32,25 @@ fn agit_probe(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = probes[n];
     probe_out[n] = pattern(p.rel.xyz, p.g, i32(p.rel.w));
 }
+
+// The normal of the moved top at each sample, for the unit normal of
+// the reference ellipsoid normal_probes[n]: three values a sample.
+@group(3) @binding(2) var<storage, read> normal_probes: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn agit_normal_probe(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = id.x;
+    if 3u * n >= arrayLength(&probe_out) {
+        return;
+    }
+    let p = probes[n];
+    let j = i32(p.rel.w);
+    let h0 = pattern(p.rel.xyz, p.g, j);
+    let m = agit_normal(p.rel.xyz, normal_probes[n].xyz, p.g, j, h0);
+    probe_out[3u * n] = m.x;
+    probe_out[3u * n + 1u] = m.y;
+    probe_out[3u * n + 2u] = m.z;
+}
 "#;
 
 /// Floats in the `Rhythm` uniform before the bands: own 84, parent 28,
@@ -44,7 +63,8 @@ struct Gpu {
     pipeline: wgpu::ComputePipeline,
 }
 
-fn gpu() -> Gpu {
+/// The device and the probe pipeline of entry point `entry`.
+fn gpu(entry: &str) -> Gpu {
     pollster::block_on(async {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -75,7 +95,7 @@ fn gpu() -> Gpu {
             label: Some("agitation probe"),
             layout: None,
             module: &module,
-            entry_point: Some("agit_probe"),
+            entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -87,8 +107,14 @@ fn gpu() -> Gpu {
     })
 }
 
-/// The pattern at each `(rel, packed agitation, j_min)` on the GPU.
-fn run(g: &Gpu, bands: &Bands, samples: &[([f32; 3], [f32; 4], i32)]) -> Vec<f32> {
+/// The pattern at each `(rel, packed agitation, j_min)` on the GPU, or,
+/// given `normals`, the moved top's normal there (three values each).
+fn run(
+    g: &Gpu,
+    bands: &Bands,
+    samples: &[([f32; 3], [f32; 4], i32)],
+    normals: Option<&[[f32; 3]]>,
+) -> Vec<f32> {
     let mut uniform = vec![0.0f32; HEAD];
     uniform[HEAD - 2] = 1.0;
     for v in bands.flat() {
@@ -108,7 +134,8 @@ fn run(g: &Gpu, bands: &Bands, samples: &[([f32; 3], [f32; 4], i32)]) -> Vec<f32
         contents: bytemuck::cast_slice(&probes),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let size = (samples.len() * 4) as u64;
+    let per = if normals.is_some() { 3 } else { 1 };
+    let size = (samples.len() * 4 * per) as u64;
     let obuf = d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("out"),
         size,
@@ -129,19 +156,34 @@ fn run(g: &Gpu, bands: &Bands, samples: &[([f32; 3], [f32; 4], i32)]) -> Vec<f32
             resource: ubuf.as_entire_binding(),
         }],
     });
+    let nbuf = normals.map(|n| {
+        let v: Vec<f32> = n.iter().flat_map(|a| [a[0], a[1], a[2], 0.0]).collect();
+        d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("normals"),
+            contents: bytemuck::cast_slice(&v),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    });
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: pbuf.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: obuf.as_entire_binding(),
+        },
+    ];
+    if let Some(b) = &nbuf {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: b.as_entire_binding(),
+        });
+    }
     let b3 = d.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &g.pipeline.get_bind_group_layout(3),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: pbuf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: obuf.as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     });
     let empty = |n: u32| {
         d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -175,7 +217,7 @@ const G: f64 = 5.9;
 
 #[test]
 fn the_shader_is_the_reference() {
-    let g = gpu();
+    let g = gpu("agit_probe");
     let anchor = [2.7e6, -1.9e6, 3.3e5];
     let stats = [
         Agitation {
@@ -207,7 +249,7 @@ fn the_shader_is_the_reference() {
             let j = if i % 4 == 0 { 2 } else { -100 };
             samples.push((rel, agitation::pack(s), j));
         }
-        let got = run(&g, &bands, &samples);
+        let got = run(&g, &bands, &samples, None);
         for ((rel, packed, j), gpu) in samples.iter().zip(&got) {
             let s = agitation::unpack(*packed);
             let cpu = agitation::at_anchor(&bands, *rel, s.height, s.length, s.direction, *j);
@@ -227,5 +269,62 @@ fn the_shader_is_the_reference() {
             got.iter().any(|v| v.abs() > 1e-3),
             "the pattern is not flat"
         );
+    }
+}
+
+/// The normal of the moved top in the shader (`agit_normal`) is the
+/// reference's path (`agitation::normal_at_anchor`), and it tilts: the
+/// normal follows the moved top, the same in both builds.
+#[test]
+fn the_shader_normal_is_the_reference() {
+    let g = gpu("agit_normal_probe");
+    let anchor = [-1.2e6, 3.4e6, 2.2e6];
+    let s = Agitation {
+        height: 0.9,
+        length: 30.0,
+        direction: [0.0, 0.6, 0.8],
+    };
+    let unit = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        v.map(|x| x / l)
+    };
+    for t in [0.0, 71.5, 6.0e7 + 0.25] {
+        let bands = Bands::new(anchor, t, G);
+        let mut samples = Vec::new();
+        let mut normals = Vec::new();
+        for i in 0..64 {
+            let rel = [
+                (i as f32 - 30.0) * 2.9,
+                (i % 7) as f32 * 4.3 - 13.0,
+                (i % 3) as f32 * 1.1,
+            ];
+            samples.push((rel, agitation::pack(&s), 3));
+            normals.push(unit([0.2 + 0.01 * i as f32, 0.9, -0.3]));
+        }
+        let got = run(&g, &bands, &samples, Some(&normals));
+        let mut tilt = 0.0f32;
+        for (n, ((rel, _, j), up)) in samples.iter().zip(&normals).enumerate() {
+            let h0 = agitation::at_anchor(&bands, *rel, s.height, s.length, s.direction, *j);
+            let cpu = agitation::normal_at_anchor(
+                &bands,
+                *rel,
+                *up,
+                s.height,
+                s.length,
+                s.direction,
+                *j,
+                h0,
+            );
+            let gpu = [got[3 * n], got[3 * n + 1], got[3 * n + 2]];
+            for k in 0..3 {
+                assert!(
+                    (gpu[k] - cpu[k]).abs() < 1e-2,
+                    "t {t} at {rel:?}: gpu {gpu:?}, cpu {cpu:?}"
+                );
+            }
+            let dot = up[0] * cpu[0] + up[1] * cpu[1] + up[2] * cpu[2];
+            tilt = tilt.max(1.0 - dot);
+        }
+        assert!(tilt > 1e-3, "the normal follows the moved top: {tilt}");
     }
 }

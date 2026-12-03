@@ -574,4 +574,114 @@ mod tests {
         assert_eq!(r.decide(&s, "b", &e, 4.1, 1000.0, false), Need::Overlay);
         assert_eq!(r.decide(&s, "a", &e, 3.5, 1000.0, true), Need::Change);
     }
+
+    /// A tile of level 14 with one level, present sheet, agitated
+    /// everywhere with height `h` and length `l` (meters) along frame x,
+    /// the bands its quads carry set by the level as
+    /// `crate::sheet_mesh::with_sheets` sets them.
+    fn agitated_tile(h: f32, l: f32) -> crate::tiles::TileDrawInfo {
+        use crate::tiles::tests::{sheet_tile, tile, SheetShape, FRAME, RADIUS_XY};
+        use crate::tiles::{Anchor, TileGeometry, WHOLE_INDICES};
+        let level = 14;
+        let side = 1u32 << level;
+        let key = gx_core::key::SurfaceKey::new(FRAME, 4, level, side / 3, side / 5).unwrap();
+        let t = sheet_tile(key, SheetShape::Level(40.0));
+        let sheets = [(1, Arc::new(gx_core::sheet::Sheet::Tile(Box::new(t))))];
+        let base = Arc::new(TileGeometry::under_sheets(&tile(key)));
+        let set = std::collections::BTreeSet::new();
+        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &[], &set);
+        let mut geo = (*geometry).clone();
+        let mut m = (*geo.sheets[0]).clone();
+        let from =
+            crate::agitation::displaced_from(crate::agitation::quad_length(RADIUS_XY, level));
+        assert_eq!(m.displaced_from, [from, from + 1]);
+        m.agitation = vec![
+            gx_core::overlay::Agitation {
+                height: h,
+                length: l,
+                direction: [1.0, 0.0, 0.0],
+            };
+            m.positions.len()
+        ];
+        m.agitation_peak = [h, l];
+        geo.sheets[0] = Arc::new(m);
+        crate::tiles::TileDrawInfo {
+            anchor: Anchor {
+                position: geo.positions[0],
+                generation: 0,
+            },
+            geometry: Arc::new(geo),
+            morph: [f32::INFINITY; 2],
+            indices: WHOLE_INDICES,
+            rhythms: Vec::new(),
+            agitation: None,
+        }
+    }
+
+    /// Ticks ten times a second for `seconds` a view of `tile` `distance`
+    /// meters away, its pattern's uniforms renewed each tick at the time
+    /// shown (as `crate::world` renews them): the frames drawn.
+    fn agitated_draws(tile: &crate::tiles::TileDrawInfo, distance: f32, seconds: u32) -> usize {
+        use crate::render::scene::TileDraw;
+        let exposure = Exposure {
+            bias_stops: 0.0,
+            fixed_stops: Some(0.0),
+            adapt_seconds: None,
+        };
+        let mut redraw = Redraw::new();
+        let mut draws = 0;
+        for n in 0..seconds * 10 {
+            let now = f64::from(n) / 10.0;
+            let mut t = tile.clone();
+            let b = crate::agitation::Bands::new(t.anchor.position, 1.0e6 + now, 7.3);
+            t.agitation = Some(Arc::new(b));
+            let mut s = scene(yaw(0.0), [0.0, 0.0, -1000.0]);
+            s.markers.clear();
+            s.sprites.clear();
+            s.tiles = vec![TileDraw {
+                tile: t,
+                offset: [0.0, 0.0, -distance],
+                rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                weight: 1.0,
+                lights: [[0.0; 3]; crate::light::MAX_LIGHTS],
+            }];
+            let need = redraw.decide(&s, "", &exposure, now, 1000.0, false);
+            if need.draw() {
+                draws += 1;
+                redraw.drawn(s, String::new(), exposure, now, need);
+            } else {
+                assert_eq!(need, Need::None);
+            }
+        }
+        draws
+    }
+
+    /// While a displaced band moves a drawn vertex by a quarter pixel or
+    /// more a frame, every frame is drawn (`rendering.md` section 4 and
+    /// section 7 item 13).
+    #[test]
+    fn a_displaced_band_moving_draws_frames() {
+        let tile = agitated_tile(0.5, 200.0);
+        assert!(tile.geometry.sheets[0].displaces());
+        let per_tick = crate::agitation::largest_move(
+            0.5,
+            200.0,
+            tile.geometry.sheets[0].displaced_from[0],
+            7.3,
+            0.1,
+        );
+        assert!(per_tick > 0.0);
+        let draws = agitated_draws(&tile, 300.0, 10);
+        assert_eq!(draws, 100, "{draws} frames over 100 ticks");
+    }
+
+    /// A view where no band is displaced (the length too short for the
+    /// quads) rests as before: one frame, however the time moves.
+    #[test]
+    fn a_view_where_no_band_is_displaced_rests() {
+        let tile = agitated_tile(0.5, 10.0);
+        assert!(!tile.geometry.sheets[0].displaces());
+        let draws = agitated_draws(&tile, 300.0, 10);
+        assert_eq!(draws, 1, "{draws} frames over 100 ticks");
+    }
 }

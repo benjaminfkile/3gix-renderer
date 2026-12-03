@@ -4915,6 +4915,84 @@ pub(crate) mod tests {
         assert!(g.sheets[0].agitation.is_empty());
     }
 
+    /// Agitation changes neither the presence, the thickness, nor the
+    /// stored top of a sheet mesh (`rendering.md` section 7 item 13): the
+    /// pattern moves the top only in `vs_sheet` and the reference
+    /// (`crate::agitation::moved`), and over a tile many times its length
+    /// those moves average to nothing, so the mean top stays where it was.
+    /// The roughness widens only by the share of the bands not displaced.
+    #[test]
+    fn agitation_leaves_presence_and_the_mean_top() {
+        let key = calm_key();
+        let a = agitated(
+            overlay_tile(key, 255, 10, 200),
+            190,
+            60,
+            [90, -40, 7],
+            false,
+        );
+        let level = || sheet_tile(key, SheetShape::Level(350.0));
+        let (_, calm) = drawn_with(level(), &[], &[], &[]);
+        let (_, stirred) = drawn_with(level(), &[(2, a)], &[(2, 1)], &[]);
+        let (c, m) = (&calm.sheets[0], &stirred.sheets[0]);
+        assert!(!m.agitation.is_empty() && c.agitation.is_empty());
+        assert_eq!(c.presence, m.presence);
+        assert_eq!(c.thickness, m.thickness);
+        assert_eq!(c.positions, m.positions);
+        assert_eq!(c.targets, m.targets);
+        assert_eq!(c.normals, m.normals);
+        // The mean move over a tile of level 14 (quads of about 6 m),
+        // agitated with bands displaced, at several times.
+        let level = 14;
+        let side = 1u32 << level;
+        let key = SurfaceKey::new(FRAME, 4, level, side / 3, side / 5).unwrap();
+        let (_, g) = drawn_with(sheet_tile(key, SheetShape::Level(40.0)), &[], &[], &[]);
+        let mut m = (*g.sheets[0]).clone();
+        let h = 0.7;
+        m.agitation = vec![
+            overlay::Agitation {
+                height: h,
+                length: 50.0,
+                direction: [0.0, 1.0, 0.0],
+            };
+            m.positions.len()
+        ];
+        m.agitation_peak = [h, 50.0];
+        assert!(m.displaces());
+        let (ra, rc) = (RADIUS_XY, RADIUS_Z);
+        for t in [0.0, 17.25, 4.0e6 + 0.5] {
+            let (mut sum, mut sq) = (0.0, 0.0);
+            for v in 0..m.positions.len() {
+                let [p, _] = crate::agitation::moved(&m, v, t, 7.3, ra, rc);
+                let up = crate::rhythm::up(m.positions[v], ra, rc);
+                let d: f64 = (0..3).map(|k| (p[k] - m.positions[v][k]) * up[k]).sum();
+                sum += d;
+                sq += d * d;
+            }
+            let n = m.positions.len() as f64;
+            let (mean, rms) = (sum / n, (sq / n).sqrt());
+            assert!(rms > 0.1 * f64::from(h), "the top moves: rms {rms}");
+            assert!(mean.abs() < 0.1 * f64::from(h), "mean move {mean} at {t}");
+        }
+        // The roughness widens by the bands the quads cannot carry only.
+        let g = m.agitation[0];
+        let fine = crate::agitation::undisplaced_height(
+            f64::from(g.height),
+            f64::from(g.length),
+            m.displaced_from[0],
+        );
+        assert!(fine < f64::from(h));
+        let want = crate::sheet_mesh::mirror_roughness(
+            m.roughness[0],
+            &overlay::Agitation {
+                height: fine as f32,
+                ..g
+            },
+        );
+        assert_eq!(m.mirror_roughness(0), want);
+        assert!(want < crate::sheet_mesh::mirror_roughness(m.roughness[0], &g));
+    }
+
     /// The mirror roughness: `alpha' = min(1, sqrt(alpha^2 + (q h / L)^2))`
     /// with `alpha = r^2` and `q = 2 pi` (`crate::sheet_mesh::SLOPE_TO_ALPHA`).
     #[test]

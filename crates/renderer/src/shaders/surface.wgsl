@@ -115,7 +115,8 @@ struct Rhythm {
     // the sheet has rhythms; w unused.
     radii: vec4<f32>,
     // The agitation pattern (src/agitation.rs): x, y the finest band
-    // displaced, own and the parent's; z 1 when the pattern is on.
+    // displaced, own and the parent's; z 1 when the pattern is on (the
+    // mesh is drawn by vs_sheet_agitated).
     agit: vec4<f32>,
     // Per band from AGIT_J_LOW: phase a (whole cell, travel in cells),
     // phase b (the same), the anchor's fraction and phase a's weight.
@@ -399,12 +400,18 @@ struct SheetOut {
     @location(10) mirror: f32,
 };
 
-// A sheet vertex (src/sheet_mesh.rs): moved and shaded exactly as a tile
-// vertex of the same tile, with its presence moved the same way.
-@vertex
-fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
-    // The rhythms' offsets at this vertex, own and the parent's, along the
-    // normal (src/rhythm.rs, displaced).
+// A sheet vertex on its way through the vertex stage: the tile vertex,
+// and the moves of the top along the normal, own and the parent's, the
+// thickness grows by.
+struct SheetMoved {
+    tile: TileIn,
+    own: f32,
+    parent: f32,
+};
+
+// A sheet vertex (src/sheet_mesh.rs) moved by the rhythms' offsets, own
+// and the parent's, along the normal (src/rhythm.rs, displaced).
+fn sheet_moved(in: SheetIn, vertex: u32) -> SheetMoved {
     let i = vertex % 65u;
     let j = vertex / 65u;
     let own = rhythm_at(i, j, 9u, 8u, false);
@@ -418,34 +425,23 @@ fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
     }
     tile.normal = in.normal;
     tile.target_normal = in.target_normal;
-    // The agitation pattern moves the top along the reference ellipsoid's
-    // normal by the bands the quads carry (rendering.md section 7 item
-    // 13), as a function of the stored top's position and the time only;
-    // the target by the mean of its moves at the parent's two vertices.
-    var own_move = 0.0;
-    var parent_move = 0.0;
-    if rhythm.agit.z > 0.0 {
-        let jo = i32(rhythm.agit.x);
-        let jp = i32(rhythm.agit.y);
-        own_move = pattern(in.position, in.agitation, jo);
-        tile.position += own_move * rhythm_up(in.position);
-        tile.normal = agit_normal(in.position, in.normal, in.agitation, jo, own_move);
-        let c0 = in.target_position - in.corner_half;
-        let c1 = in.target_position + in.corner_half;
-        let m0 = pattern(c0, in.corner_agitation0, jp);
-        let m1 = pattern(c1, in.corner_agitation1, jp);
-        tile.target_position += 0.5 * (m0 * rhythm_up(c0) + m1 * rhythm_up(c1));
-        parent_move = 0.5 * (m0 + m1);
-        let mt = pattern(in.target_position, in.corner_agitation0, jp);
-        tile.target_normal = agit_normal(in.target_position, in.target_normal, in.corner_agitation0, jp, mt);
-    }
     tile.albedo = in.albedo;
     tile.roughness = in.roughness;
     tile.emission_index = in.emission_index;
+    var m: SheetMoved;
+    m.tile = tile;
+    m.own = own;
+    m.parent = parent;
+    return m;
+}
+
+// The sheet vertex moved by m: shaded exactly as a tile vertex of the
+// same tile, with its presence moved the same way.
+fn sheet_out(in: SheetIn, m: SheetMoved) -> SheetOut {
     let rot = mat3x3<f32>(model.c0.xyz, model.c1.xyz, model.c2.xyz);
-    let d = length(rot * tile.position + model.offset.xyz);
+    let d = length(rot * m.tile.position + model.offset.xyz);
     let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
-    let v = tile_vertex(tile);
+    let v = tile_vertex(m.tile);
     var out: SheetOut;
     out.clip = v.clip;
     out.rel = v.rel;
@@ -455,21 +451,61 @@ fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
     out.emission = v.emission;
     out.weight = v.weight;
     out.presence = mix(in.presence_thickness.x, in.presence_thickness.y, k);
-    // The moving top's thickness: the stored one plus the rhythms' and the
-    // pattern's moves where the sheet has matter (src/rhythm.rs,
-    // src/agitation.rs).
+    // The moving top's thickness: the stored one plus the top's moves
+    // where the sheet has matter (src/rhythm.rs, src/agitation.rs).
     var thickness = in.presence_thickness.zw;
     if thickness.x > 0.0 {
-        thickness.x = max(thickness.x + own + own_move, 0.0);
+        thickness.x = max(thickness.x + m.own, 0.0);
     }
     if thickness.y > 0.0 {
-        thickness.y = max(thickness.y + parent + parent_move, 0.0);
+        thickness.y = max(thickness.y + m.parent, 0.0);
     }
     out.thickness = mix(thickness.x, thickness.y, k);
     out.extinction = in.extinction;
     out.depth_above = mix(in.depth_above, in.parent_depth_above, k);
     out.mirror = in.mirror;
     return out;
+}
+
+// A sheet vertex of a mesh the agitation pattern does not move.
+@vertex
+fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
+    return sheet_out(in, sheet_moved(in, vertex));
+}
+
+// A sheet vertex of a mesh whose top the agitation pattern moves: a
+// pipeline of its own, so a mesh without it runs none of this. The
+// pattern moves the top along the reference ellipsoid's normal by the
+// bands the quads carry (rendering.md section 7 item 13), as a function
+// of the stored top's position and the time only; the target by the mean
+// of its moves at the parent's two vertices; the normals follow.
+@vertex
+fn vs_sheet_agitated(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
+    var m = sheet_moved(in, vertex);
+    let jo = i32(rhythm.agit.x);
+    let jp = i32(rhythm.agit.y);
+    let own_move = pattern(in.position, in.agitation, jo);
+    m.tile.position += own_move * rhythm_up(in.position);
+    m.own += own_move;
+    // The morph factor sheet_out takes: the own normal is used only below
+    // 1, the target and its normal only above 0 (mix by 0 or 1 is exact).
+    let rot = mat3x3<f32>(model.c0.xyz, model.c1.xyz, model.c2.xyz);
+    let d = length(rot * m.tile.position + model.offset.xyz);
+    let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
+    if k < 1.0 {
+        m.tile.normal = agit_normal(in.position, in.normal, in.agitation, jo, own_move);
+    }
+    if k > 0.0 {
+        let c0 = in.target_position - in.corner_half;
+        let c1 = in.target_position + in.corner_half;
+        let m0 = pattern(c0, in.corner_agitation0, jp);
+        let m1 = pattern(c1, in.corner_agitation1, jp);
+        m.tile.target_position += 0.5 * (m0 * rhythm_up(c0) + m1 * rhythm_up(c1));
+        let mt = pattern(in.target_position, in.corner_agitation0, jp);
+        m.tile.target_normal = agit_normal(in.target_position, in.target_normal, in.corner_agitation0, jp, mt);
+        m.parent += 0.5 * (m0 + m1);
+    }
+    return sheet_out(in, m);
 }
 
 // T(s_v) per band at a sheet fragment (the rule at the top of this file).

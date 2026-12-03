@@ -526,6 +526,12 @@ pub struct Renderer {
     sheet_through_pipeline: wgpu::RenderPipeline,
     /// Sheet meshes, second draw: the sheet's own terms added.
     sheet_pipeline: wgpu::RenderPipeline,
+    /// [`Self::sheet_through_pipeline`] for a mesh whose top the
+    /// agitation pattern moves (`vs_sheet_agitated`).
+    agitated_through_pipeline: wgpu::RenderPipeline,
+    /// [`Self::sheet_pipeline`] for a mesh whose top the agitation
+    /// pattern moves.
+    agitated_pipeline: wgpu::RenderPipeline,
     tile_indices: wgpu::Buffer,
     tile_index_count: u32,
     tiles: std::collections::HashMap<TileCopyKey, GpuTile>,
@@ -1037,13 +1043,16 @@ impl Renderer {
         // (`fs_sheet_through`), then the fragment added (`fs_sheet`). The
         // alpha that marks a covered pixel is kept, then set to 1. Plain
         // blending, which every build has.
-        let sheet_like = |label: &str, fs: &str, color: wgpu::BlendComponent, alpha| {
+        // A mesh whose top the agitation pattern moves is drawn by the
+        // same pipelines with `vs_sheet_agitated` (`crate::agitation`),
+        // so no other mesh runs the pattern.
+        let sheet_like = |label: &str, vs: &str, fs: &str, color: wgpu::BlendComponent, alpha| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&sheet_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &surface_shader,
-                    entry_point: Some("vs_sheet"),
+                    entry_point: Some(vs),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<SheetGpuVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
@@ -1090,30 +1099,41 @@ impl Renderer {
                 multiview_mask: None,
             })
         };
-        let sheet_through_pipeline = sheet_like(
-            "sheets: what is below",
-            "fs_sheet_through",
-            wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::Src,
-                operation: wgpu::BlendOperation::Add,
-            },
-            wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        );
-        let sheet_pipeline = sheet_like(
-            "sheets: own terms",
-            "fs_sheet",
-            wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            wgpu::BlendComponent::REPLACE,
-        );
+        let through = |label: &str, vs: &str| {
+            sheet_like(
+                label,
+                vs,
+                "fs_sheet_through",
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::Src,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            )
+        };
+        let own_terms = |label: &str, vs: &str| {
+            sheet_like(
+                label,
+                vs,
+                "fs_sheet",
+                wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                wgpu::BlendComponent::REPLACE,
+            )
+        };
+        let sheet_through_pipeline = through("sheets: what is below", "vs_sheet");
+        let sheet_pipeline = own_terms("sheets: own terms", "vs_sheet");
+        let agitated_through_pipeline =
+            through("agitated sheets: what is below", "vs_sheet_agitated");
+        let agitated_pipeline = own_terms("agitated sheets: own terms", "vs_sheet_agitated");
         let tile_index_list = crate::tiles::TileGeometry::indices();
         let tile_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("surface tile indices"),
@@ -1425,6 +1445,8 @@ impl Renderer {
             tile_below_pipeline,
             sheet_through_pipeline,
             sheet_pipeline,
+            agitated_through_pipeline,
+            agitated_pipeline,
             tile_indices,
             tile_index_count: tile_index_list.len() as u32,
             tiles: std::collections::HashMap::new(),
@@ -2036,9 +2058,11 @@ impl Renderer {
             self.queue.write_buffer(&self.models, 0, &model_bytes);
         }
         // The sheets' rhythms: a zero entry, then one per drawn sheet mesh
-        // with rhythms; `rhythm_at[tile][sheet]` is its entry.
+        // with rhythms or a top the agitation pattern moves;
+        // `rhythm_at[tile][sheet]` is its entry and whether the pattern
+        // moves it.
         let mut rhythm_entries: Vec<RhythmGpu> = vec![RhythmGpu::zeroed()];
-        let rhythm_at: Vec<Vec<u32>> = (scene.tiles.iter())
+        let rhythm_at: Vec<Vec<(u32, bool)>> = (scene.tiles.iter())
             .map(|draw| {
                 let t = &draw.tile;
                 let shape = &t.geometry.tile_shape.shape;
@@ -2050,7 +2074,7 @@ impl Renderer {
                         let bands = (t.agitation.as_ref())
                             .filter(|_| !m.agitation.is_empty() && m.displaces());
                         if rhythms.is_none() && bands.is_none() {
-                            return 0;
+                            return (0, false);
                         }
                         let mut e = RhythmGpu::zeroed();
                         e.anchor = [a[0] as f32, a[1] as f32, a[2] as f32, 0.0];
@@ -2066,7 +2090,7 @@ impl Renderer {
                             e.bands.copy_from_slice(&b.flat());
                         }
                         rhythm_entries.push(e);
-                        (rhythm_entries.len() - 1) as u32
+                        ((rhythm_entries.len() - 1) as u32, bands.is_some())
                     })
                     .collect()
             })
@@ -2255,7 +2279,8 @@ impl Renderer {
                             stats.hidden_below += 1;
                             continue;
                         }
-                        let entry = u64::from(rhythm_at[i][n]);
+                        let (entry, agitated) = rhythm_at[i][n];
+                        let entry = u64::from(entry);
                         pass.set_bind_group(
                             2,
                             &self.rhythm_bind,
@@ -2263,9 +2288,14 @@ impl Renderer {
                         );
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         stats.triangles += range.len() / 3;
-                        pass.set_pipeline(&self.sheet_through_pipeline);
+                        let (through, own) = if agitated {
+                            (&self.agitated_through_pipeline, &self.agitated_pipeline)
+                        } else {
+                            (&self.sheet_through_pipeline, &self.sheet_pipeline)
+                        };
+                        pass.set_pipeline(through);
                         pass.draw_indexed(range.clone(), 0, 0..1);
-                        pass.set_pipeline(&self.sheet_pipeline);
+                        pass.set_pipeline(own);
                         pass.draw_indexed(range.clone(), 0, 0..1);
                         stats.meshes += 1;
                     }
