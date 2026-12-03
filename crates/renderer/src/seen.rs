@@ -428,12 +428,10 @@ impl HeldShift {
         // Rounding in a position, far from the root origin.
         let slack = |a: &SeenFrame| 64.0 * f64::EPSILON * a.state.position.length();
         let (vl, ve) = (speed(l, &self.lit), speed(e, &self.emitter));
-        if !(moved(l, &self.lit) <= vl * dl + slack(l))
-            || !(moved(e, &self.emitter) <= ve * de + slack(e))
-        {
-            return false;
-        }
+        // A comparison with a number that is not one is false: not held.
+        let lit_near = moved(l, &self.lit) <= vl * dl + slack(l);
+        let emitter_near = moved(e, &self.emitter) <= ve * de + slack(e);
         let distance = (l.state.position - e.state.position).length();
-        ve * (2.0 * dl + de) <= SHIFT_TOLERANCE * distance
+        lit_near && emitter_near && ve * (2.0 * dl + de) <= SHIFT_TOLERANCE * distance
     }
 }
