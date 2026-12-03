@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(t.rhythm_rates.is_empty(), !rhythms);
         let sheets = [(1, Arc::new(Sheet::Tile(Box::new(t))))];
         let base = Arc::new(TileGeometry::under_sheets(&tile(key)));
-        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &BTreeSet::new());
+        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new());
         TileDrawInfo {
             anchor: Anchor {
                 position: geometry.positions[0],
@@ -448,7 +448,7 @@ mod tests {
         st.rhythm_terms = vec![terms(RHYTHM_COUNT)];
         st.parent_rhythm_terms = vec![terms(PARENT_RHYTHM_COUNT)];
         let sheets = [(1, Arc::new(gx_core::sheet::Sheet::Tile(Box::new(st))))];
-        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &BTreeSet::new());
+        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new());
         let mut tiles = vec![TileDrawInfo {
             anchor: Anchor {
                 position: geometry.positions[0],

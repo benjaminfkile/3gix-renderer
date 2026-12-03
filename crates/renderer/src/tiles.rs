@@ -941,7 +941,8 @@ pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
 /// composited over it, or that base itself when no overlay is shown;
 /// `None` when every base is hidden. An overlay in `targets` targets a
 /// sheet and is not composited over the base (`rendering.md` section 7
-/// item 13). The sheets not in `hidden` get their meshes
+/// item 13): when shown it is composited over that sheet's material. The
+/// sheets not in `hidden` get their meshes
 /// ([`crate::sheet_mesh::with_sheets`]).
 fn composite_shown(
     bases: &[(usize, Arc<TileGeometry>)],
@@ -960,7 +961,16 @@ fn composite_shown(
     } else {
         Arc::new(composite_tile(g, &shown))
     };
-    Some(crate::sheet_mesh::with_sheets(g, sheets, hidden))
+    // The shown overlays that target a shown sheet, with that sheet's
+    // layer, in layer order (`rendering.md` section 7 item 13).
+    let targeted: Vec<(usize, &OverlayTile)> = (overlays.iter())
+        .filter(|(l, _)| !hidden.contains(l))
+        .filter_map(|(l, o)| {
+            let (_, t) = targets.iter().find(|(x, _)| x == l)?;
+            Some((*t, o.as_ref()))
+        })
+        .collect();
+    Some(crate::sheet_mesh::with_sheets(g, sheets, &targeted, hidden))
 }
 
 /// Sorts `builds` largest projected size first, ties by key, so the
@@ -3626,7 +3636,7 @@ pub(crate) mod tests {
                         } else {
                             TileGeometry::under_sheets(&t)
                         });
-                        crate::sheet_mesh::with_sheets(base, &sheets, &BTreeSet::new())
+                        crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new())
                     });
                     Ok(Some(Arc::clone(g)))
                 } else {
@@ -4579,7 +4589,7 @@ pub(crate) mod tests {
             (3, Arc::new(Sheet::Tile(Box::new(upper)))),
         ];
         let base = Arc::new(TileGeometry::under_sheets(&t));
-        let g = crate::sheet_mesh::with_sheets(base, &sheets, &BTreeSet::new());
+        let g = crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new());
         let (lo, hi) = (&g.sheets[0], &g.sheets[1]);
         assert_eq!(g.depth_above.len(), VERTEX_COUNT);
         let mut thick = 0;
@@ -4598,8 +4608,223 @@ pub(crate) mod tests {
         assert!(thick > 0, "both sheets have thickness somewhere");
         assert_eq!(hi.mirror, sheet::mirror_reflectance(1.21));
         // Without sheets: nothing above.
-        let bare =
-            crate::sheet_mesh::with_sheets(Arc::new(TileGeometry::new(&t)), &[], &BTreeSet::new());
+        let bare = crate::sheet_mesh::with_sheets(
+            Arc::new(TileGeometry::new(&t)),
+            &[],
+            &[],
+            &BTreeSet::new(),
+        );
         assert!(bare.depth_above.is_empty());
+    }
+
+    /// An agitation-carrying copy of `o`: height and length codes, a
+    /// direction, and AGITATION_ONLY when `only`.
+    fn agitated(
+        mut o: OverlayTile,
+        height: u8,
+        length: u8,
+        dir: [i8; 3],
+        only: bool,
+    ) -> OverlayTile {
+        o.agitation = Some(Box::new(overlay::AgitationChannels {
+            only,
+            height: vec![height; VERTEX_COUNT],
+            length: vec![length; VERTEX_COUNT],
+            direction: vec![dir; VERTEX_COUNT],
+        }));
+        o
+    }
+
+    /// The drawn geometry of one base (layer 0), one sheet (layer 1), and
+    /// `overlays` with `targets`, under `hidden`.
+    fn drawn_with(
+        sheet: sheet::SheetTile,
+        overlays: &[(usize, OverlayTile)],
+        targets: &[(usize, usize)],
+        hidden: &[usize],
+    ) -> (Arc<TileGeometry>, Arc<TileGeometry>) {
+        let key = sheet.key;
+        let base = Arc::new(TileGeometry::under_sheets(&tile(key)));
+        let overlays: Vec<(usize, Arc<OverlayTile>)> = (overlays.iter())
+            .map(|(l, o)| (*l, Arc::new(o.clone())))
+            .collect();
+        let sheets = vec![(1, Arc::new(Sheet::Tile(Box::new(sheet))))];
+        let hidden: BTreeSet<usize> = hidden.iter().copied().collect();
+        let g = composite_shown(
+            &[(0, Arc::clone(&base))],
+            &overlays,
+            targets,
+            &sheets,
+            &hidden,
+        );
+        (base, g.expect("a shown base"))
+    }
+
+    fn calm_key() -> SurfaceKey {
+        SurfaceKey::new(FRAME, 2, 3, 1, 4).unwrap()
+    }
+
+    /// A targeted overlay changes its sheet's material and not the
+    /// base's; an untargeted one changes only the base's; hiding the
+    /// overlay restores the calm sheet (`rendering.md` section 7 item 13).
+    #[test]
+    fn a_targeted_overlay_changes_its_sheet_and_not_the_base() {
+        let key = calm_key();
+        let level = || sheet_tile(key, SheetShape::Level(350.0));
+        let o = overlay_tile(key, 200, 240, 90);
+        let (base, calm) = drawn_with(level(), &[], &[], &[]);
+        let own = &calm.sheets[0];
+        let (_, on_sheet) = drawn_with(level(), &[(2, o.clone())], &[(2, 1)], &[]);
+        assert_eq!(on_sheet.albedo, base.albedo);
+        assert_eq!(on_sheet.roughness, base.roughness);
+        let m = &on_sheet.sheets[0];
+        let mut changed = 0;
+        for v in 0..VERTEX_COUNT {
+            let (a, r) = overlay::composite(own.albedo[v], own.roughness[v], &[o.sample(v)]);
+            assert_eq!((m.albedo[v], m.roughness[v]), (a, r));
+            changed += usize::from(m.albedo[v] != own.albedo[v]);
+        }
+        assert!(changed > 0);
+        assert!(m.agitation.is_empty(), "no overlay carries agitation");
+        // The same overlay without a target: the base only.
+        let (_, on_base) = drawn_with(level(), &[(2, o.clone())], &[], &[]);
+        assert_eq!(on_base.sheets[0].albedo, own.albedo);
+        assert_eq!(on_base.sheets[0].roughness, own.roughness);
+        assert_eq!(on_base.albedo, composite_tile(&base, &[&o]).albedo);
+        // Hidden: the calm sheet again.
+        let (_, hidden) = drawn_with(level(), &[(2, o)], &[(2, 1)], &[2]);
+        assert_eq!(hidden.sheets[0].as_ref(), own.as_ref());
+    }
+
+    /// Two overlays on one sheet composite in layer order; an
+    /// AGITATION_ONLY overlay leaves the material alone and gives
+    /// agitation (`rendering.md` section 7 item 13).
+    #[test]
+    fn overlays_on_a_sheet_composite_in_order_and_agitation_only_leaves_the_material() {
+        let key = calm_key();
+        let level = || sheet_tile(key, SheetShape::Level(350.0));
+        let (first, second) = (
+            overlay_tile(key, 255, 10, 200),
+            overlay_tile(key, 128, 250, 30),
+        );
+        let (_, calm) = drawn_with(level(), &[], &[], &[]);
+        let own = &calm.sheets[0];
+        let both = [(2, first.clone()), (3, second.clone())];
+        let (_, g) = drawn_with(level(), &both, &[(2, 1), (3, 1)], &[]);
+        let m = &g.sheets[0];
+        for v in 0..VERTEX_COUNT {
+            let want = overlay::composite(
+                own.albedo[v],
+                own.roughness[v],
+                &[first.sample(v), second.sample(v)],
+            );
+            assert_eq!((m.albedo[v], m.roughness[v]), want);
+        }
+        let v = 3 * TILE_VERTICES + 5;
+        let swapped = overlay::composite(
+            own.albedo[v],
+            own.roughness[v],
+            &[second.sample(v), first.sample(v)],
+        );
+        assert_ne!((m.albedo[v], m.roughness[v]), swapped, "order matters");
+        // AGITATION_ONLY: material untouched, agitation given.
+        let only = agitated(overlay_tile(key, 255, 10, 200), 180, 75, [100, 0, 0], true);
+        let (_, g) = drawn_with(level(), &[(2, only)], &[(2, 1)], &[]);
+        let m = &g.sheets[0];
+        assert_eq!((&m.albedo, &m.roughness), (&own.albedo, &own.roughness));
+        assert_eq!(m.agitation.len(), VERTEX_COUNT);
+        let want_h = overlay::agitation_height(180);
+        assert_eq!(m.agitation[v].height, want_h);
+        assert_eq!(m.agitation[v].length, overlay::agitation_length(75));
+        assert!(m.mirror_roughness(v) > m.roughness[v]);
+        // The first row is not covered: no agitation there.
+        assert_eq!(m.agitation[1].height, 0.0);
+        assert_eq!(m.mirror_roughness(1), m.roughness[1]);
+    }
+
+    /// Agitation composites by `gx_core::overlay::composite_agitation`,
+    /// its direction is the part along the top, normalized; a solid sheet
+    /// and an overlay without a target ignore it.
+    #[test]
+    fn agitation_acts_on_fluid_sheets_only() {
+        let key = calm_key();
+        let a = agitated(
+            overlay_tile(key, 255, 10, 200),
+            190,
+            60,
+            [90, -40, 7],
+            false,
+        );
+        let b = agitated(overlay_tile(key, 100, 10, 200), 210, 80, [0, 0, 0], false);
+        let level = || sheet_tile(key, SheetShape::Level(350.0));
+        let (_, g) = drawn_with(
+            level(),
+            &[(2, a.clone()), (3, b.clone())],
+            &[(2, 1), (3, 1)],
+            &[],
+        );
+        let m = &g.sheets[0];
+        for v in [TILE_VERTICES + 1, 40 * TILE_VERTICES + 33] {
+            let want =
+                overlay::composite_agitation(&[a.agitation_sample(v), b.agitation_sample(v)]);
+            let got = m.agitation[v];
+            assert_eq!((got.height, got.length), (want.height, want.length));
+            // The last overlay with coverage gives a zero direction.
+            assert_eq!(got.direction, [0.0; 3]);
+        }
+        let (_, g) = drawn_with(level(), &[(2, a.clone())], &[(2, 1)], &[]);
+        let m = &g.sheets[0];
+        let v = 40 * TILE_VERTICES + 33;
+        let (d, n) = (m.agitation[v].direction, m.normals[v]);
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "{len}");
+        assert!((d[0] * n[0] + d[1] * n[1] + d[2] * n[2]).abs() < 1e-5);
+        // A direction along the normal has no part along the top.
+        let normal: [i8; 3] = n.map(|x| (x * 100.0).round() as i8);
+        let up = agitated(overlay_tile(key, 255, 10, 200), 190, 60, normal, false);
+        let (_, g) = drawn_with(level(), &[(2, up)], &[(2, 1)], &[]);
+        let along = g.sheets[0].agitation[v].direction;
+        let small = along == [0.0; 3] || {
+            // The rounded normal keeps a sliver along the top: still a
+            // unit vector then, as any other direction.
+            (along.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 1e-5
+        };
+        assert!(small);
+        // Solid: no agitation, the mirror roughness is the top's.
+        let (_, g) = drawn_with(
+            sheet_tile(key, SheetShape::Hole(350.0)),
+            &[(2, a.clone())],
+            &[(2, 1)],
+            &[],
+        );
+        let m = &g.sheets[0];
+        assert!(m.agitation.is_empty());
+        assert!((0..VERTEX_COUNT).all(|v| m.mirror_roughness(v) == m.roughness[v]));
+        // Untargeted: nothing on the sheet.
+        let (_, g) = drawn_with(level(), &[(2, a)], &[], &[]);
+        assert!(g.sheets[0].agitation.is_empty());
+    }
+
+    /// The mirror roughness: `alpha' = min(1, sqrt(alpha^2 + (q h / L)^2))`
+    /// with `alpha = r^2` and `q = 2 pi` (`crate::sheet_mesh::SLOPE_TO_ALPHA`).
+    #[test]
+    fn mirror_roughness_grows_by_the_pattern_slope() {
+        use crate::sheet_mesh::{mirror_roughness, SLOPE_TO_ALPHA};
+        let g = |height: f32, length: f32| overlay::Agitation {
+            height,
+            length,
+            direction: [0.0; 3],
+        };
+        assert_eq!(SLOPE_TO_ALPHA, 2.0 * std::f32::consts::PI);
+        assert_eq!(mirror_roughness(0.3, &g(0.0, 5.0)), 0.3);
+        assert_eq!(mirror_roughness(0.3, &overlay::Agitation::NONE), 0.3);
+        // A calm mirror: alpha is the pattern's slope.
+        let r = mirror_roughness(0.0, &g(0.1, 20.0));
+        assert!((r * r - SLOPE_TO_ALPHA * 0.1 / 20.0).abs() < 1e-6);
+        // Quadrature in alpha.
+        let r = mirror_roughness(0.5, &g(0.2, 10.0));
+        let want = (0.0625f32 + (SLOPE_TO_ALPHA * 0.02).powi(2)).sqrt().sqrt();
+        assert!((r - want).abs() < 1e-6);
+        assert_eq!(mirror_roughness(0.2, &g(5.0, 1.0)), 1.0);
     }
 }

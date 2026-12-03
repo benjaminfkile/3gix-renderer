@@ -317,6 +317,8 @@ struct SheetGpuVertex {
     normal: [f32; 3],
     target_normal: [f32; 3],
     albedo: [f32; 3],
+    /// The roughness of the mirror reflection: the top's, widened by its
+    /// agitation (`crate::sheet_mesh::SheetMesh::mirror_roughness`).
     roughness: f32,
     emission_index: u32,
     /// Presence, own and the parent's, 0 to 1.
@@ -2550,7 +2552,9 @@ fn sheet_vertices(
             normal: m.normals[i],
             target_normal: m.target_normals[i],
             albedo: m.albedo[i],
-            roughness: m.roughness[i],
+            // The mirror reflection's roughness, widened by agitation
+            // (`rendering.md` section 7 item 13).
+            roughness: m.mirror_roughness(i),
             emission_index: emission.index_for(f64::from(m.temperature[i])),
             presence: m.presence[i],
             thickness: m.thickness[i],

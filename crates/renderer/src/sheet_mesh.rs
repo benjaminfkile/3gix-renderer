@@ -33,10 +33,24 @@
 //! of the shown sheets above them ([`SheetMesh::depth_above`],
 //! [`crate::tiles::TileGeometry::depth_above`]): the shader divides it by
 //! `max(n . l, c)` for each light to get `k s_l`.
+//!
+//! Overlays on a sheet (`rendering.md` section 7 item 13,
+//! `matter-format.md` section 12): the shown overlays whose layer targets a
+//! sheet layer are composited over that sheet's albedo and roughness per
+//! vertex by `gx_core::overlay::composite_material`, in layer order (an
+//! AGITATION_ONLY tile leaves them alone). On a fluid sheet the same
+//! overlays give per vertex the agitation by
+//! `gx_core::overlay::composite_agitation` ([`SheetMesh::agitation`]), its
+//! direction reduced to its part along the top, normalized, or none; a
+//! solid sheet ignores agitation. In this version the top is never moved:
+//! everywhere the roughness used for the mirror reflection grows by the
+//! slope the pattern would have ([`mirror_roughness`],
+//! [`SLOPE_TO_ALPHA`]).
 
 use crate::tiles::{build_grid, parent_corners, TileGeometry};
 use gx_core::key::SurfaceKey;
-use gx_core::sheet::{self, Sheet, SheetTile};
+use gx_core::overlay::{self, Agitation, OverlayTile};
+use gx_core::sheet::{self, Sheet, SheetTile, State};
 use gx_core::surface::{vertex_position, TILE_QUADS, TILE_VERTICES, VERTEX_COUNT};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -46,6 +60,40 @@ use std::sync::Arc;
 /// stays inside a sheet for at most `1 / c`, 20, times its thickness.
 /// `COSINE_FLOOR` in `shaders/surface.wgsl` holds the same value.
 pub const COSINE_FLOOR: f32 = 0.05;
+
+/// The constant `q` that turns an agitation of root mean square height
+/// `h` and length `L` into the GGX `alpha` the shading model uses
+/// (`shaders/surface.wgsl`: `alpha = roughness^2`), `alpha = q h / L`
+/// (`rendering.md` section 7 item 13: where the shape cannot show, the
+/// roughness of the mirror reflection grows by the slope the pattern
+/// would have).
+///
+/// Derivation. The pattern is isotropic with root mean square height `h`
+/// and features one length `L` long: a height field `h sqrt 2 cos(k . x)`
+/// with `|k| = 2 pi / L` has mean square gradient `|k|^2 h^2`, so its
+/// root mean square slope is `s = 2 pi h / L` (a spread of lengths about
+/// `L` changes this by a factor of order one). For the Beckmann
+/// distribution of microfacet slopes, `alpha^2` is the mean square slope
+/// over both axes, so the pattern alone is a surface of `alpha = s`; GGX
+/// is used with the Beckmann `alpha` (Walter et al. 2007, which match the
+/// two at their peak). Slopes of the pattern and of the stored roughness
+/// are independent, so their mean squares add: `alpha'^2 = alpha^2 + s^2`.
+/// Hence `q = 2 pi`.
+pub const SLOPE_TO_ALPHA: f32 = 2.0 * std::f32::consts::PI;
+
+/// The roughness used for the mirror reflection of a top with roughness
+/// `r` agitated by `g` (module docs, [`SLOPE_TO_ALPHA`]): with
+/// `alpha = r^2` and `s = q h / L`, `alpha' = min(1, sqrt(alpha^2 + s^2))`
+/// and the result `sqrt(alpha')`. `r` itself without agitation (height or
+/// length 0).
+pub fn mirror_roughness(r: f32, g: &Agitation) -> f32 {
+    if g.height <= 0.0 || g.length <= 0.0 {
+        return r;
+    }
+    let alpha = r * r;
+    let s = SLOPE_TO_ALPHA * g.height / g.length;
+    (alpha * alpha + s * s).sqrt().min(1.0).sqrt()
+}
 
 /// A box in frame coordinates: its smallest and largest corner, meters.
 pub type Bounds = ([f64; 3], [f64; 3]);
@@ -77,8 +125,14 @@ pub struct SheetMesh {
     pub albedo: Vec<[f32; 3]>,
     /// Extinction inside the matter per vertex, per band, per meter.
     pub extinction: Vec<[f32; 3]>,
-    /// Roughness of the top per vertex.
+    /// Roughness of the top per vertex, after the shown overlays that
+    /// target the sheet (module docs).
     pub roughness: Vec<f32>,
+    /// Agitation of the top per vertex after the shown overlays that
+    /// target the sheet (`rendering.md` section 7 item 13), its direction
+    /// the part along the top, normalized, or zero for none. Empty for a
+    /// solid sheet and where no overlay gives any agitation height.
+    pub agitation: Vec<Agitation>,
     /// Radiating temperature of the top per vertex, kelvin.
     pub temperature: Vec<f32>,
     /// Mirror reflectance of the top at normal incidence, from the tile's
@@ -115,9 +169,83 @@ impl SheetMesh {
             + cap(&self.albedo)
             + cap(&self.extinction)
             + cap(&self.roughness)
+            + cap(&self.agitation)
             + cap(&self.temperature)
             + cap(&self.depth_above)) as u64
     }
+
+    /// The roughness the mirror reflection uses at vertex `v`: the top's
+    /// roughness widened by its agitation ([`mirror_roughness`]).
+    pub fn mirror_roughness(&self, v: usize) -> f32 {
+        match self.agitation.get(v) {
+            Some(g) => mirror_roughness(self.roughness[v], g),
+            None => self.roughness[v],
+        }
+    }
+}
+
+/// The shown overlays of a tile that target a sheet: the targeted sheet
+/// layer's index and the overlay tile, in layer order.
+pub type Targeted<'a> = [(usize, &'a OverlayTile)];
+
+/// The albedo and roughness of `t` after the overlays of `targeted` that
+/// target `layer`, in order, and, for a fluid sheet, its agitation
+/// (module docs), with `normals` the top's unit normals.
+fn material(
+    layer: usize,
+    t: &SheetTile,
+    normals: &[[f32; 3]],
+    targeted: &Targeted,
+) -> (Vec<[f32; 3]>, Vec<f32>, Vec<Agitation>) {
+    let mine: Vec<&OverlayTile> = (targeted.iter())
+        .filter(|(l, _)| *l == layer)
+        .map(|(_, o)| *o)
+        .collect();
+    let mut albedo: Vec<[f32; 3]> = (t.albedo.iter())
+        .map(|b| b.map(|v| f32::from(v) / 255.0))
+        .collect();
+    let mut roughness: Vec<f32> = t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect();
+    if mine.is_empty() {
+        return (albedo, roughness, Vec::new());
+    }
+    let mut samples = Vec::with_capacity(mine.len());
+    for v in 0..albedo.len() {
+        samples.clear();
+        samples.extend(mine.iter().map(|o| (o.sample(v), o.composites_material())));
+        (albedo[v], roughness[v]) = overlay::composite_material(albedo[v], roughness[v], &samples);
+    }
+    let carries = mine.iter().any(|o| o.agitation.is_some());
+    if t.state != State::Fluid || !carries {
+        return (albedo, roughness, Vec::new());
+    }
+    let mut agitation = Vec::with_capacity(albedo.len());
+    let mut any = false;
+    let mut g_samples = Vec::with_capacity(mine.len());
+    for (v, n) in normals.iter().enumerate() {
+        g_samples.clear();
+        g_samples.extend(mine.iter().map(|o| o.agitation_sample(v)));
+        let mut g = overlay::composite_agitation(&g_samples);
+        g.direction = along_top(g.direction, *n);
+        any |= g.height > 0.0;
+        agitation.push(g);
+    }
+    if !any {
+        agitation = Vec::new();
+    }
+    (albedo, roughness, agitation)
+}
+
+/// The part of `d` along a top with unit normal `n`, normalized, or zero
+/// when `d` has none (`matter-format.md` section 12.3).
+fn along_top(d: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    let dn = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+    let t = [d[0] - dn * n[0], d[1] - dn * n[1], d[2] - dn * n[2]];
+    let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+    let whole = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if whole == 0.0 || len <= 1e-6 * whole {
+        return [0.0; 3];
+    }
+    t.map(|x| x / len)
 }
 
 /// The non-empty sheets of `sheets` not in `hidden`, in layer order.
@@ -135,13 +263,16 @@ fn shown<'a>(
 }
 
 /// `g` with a mesh for each sheet of `sheets` (with their layer indices,
-/// in layer order) not in `hidden` (module docs). `g` itself when no
+/// in layer order) not in `hidden` (module docs), each with the overlays
+/// of `targeted` (shown, in layer order) that target it composited over
+/// its material. `g` itself when no
 /// sheet is shown, so a tile without sheets is drawn as before. Off the
 /// frame thread when built ([`crate::tiles::build_tile`]); on it only
 /// when the hidden layers change or a sheet arrives.
 pub fn with_sheets(
     g: Arc<TileGeometry>,
     sheets: &[(usize, Arc<Sheet>)],
+    targeted: &Targeted,
     hidden: &BTreeSet<usize>,
 ) -> Arc<TileGeometry> {
     let shown = shown(sheets, hidden);
@@ -207,6 +338,7 @@ pub fn with_sheets(
             *b = sheet::below(*b, &[(parent_present[p], t.parent_top(k, m))]);
         }
         hides.push(hiding);
+        let (albedo, roughness, agitation) = material(layer, t, &grid.normals, targeted);
         meshes.push(SheetMesh {
             layer,
             positions: grid.positions,
@@ -215,11 +347,10 @@ pub fn with_sheets(
             target_normals: grid.target_normals,
             presence,
             thickness,
-            albedo: (t.albedo.iter())
-                .map(|b| b.map(|v| f32::from(v) / 255.0))
-                .collect(),
+            albedo,
             extinction,
-            roughness: t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect(),
+            roughness,
+            agitation,
             temperature: t.temperature.clone(),
             mirror: sheet::mirror_reflectance(t.refractive_index),
             depth_above: Vec::new(),
