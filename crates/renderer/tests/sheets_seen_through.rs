@@ -237,6 +237,21 @@ fn picture(
             "sheet layer {l} is drawn"
         );
     }
+    // Nothing of a hidden sheet layer is drawn, as a mesh or as optical
+    // depth over the base.
+    for t in &scene.tiles {
+        let g = &t.tile.geometry;
+        assert!(
+            g.sheets.iter().all(|m| Some(m.layer) == shown),
+            "{}: a hidden sheet layer is drawn",
+            g.key
+        );
+        assert!(
+            shown.is_some() || g.depth_above.is_empty(),
+            "{}: optical depth over the base without a shown sheet",
+            g.key
+        );
+    }
     headless.render(&scene, None).unwrap();
     (headless.read_radiance().unwrap(), u)
 }

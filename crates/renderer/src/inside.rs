@@ -190,6 +190,11 @@ pub fn column(t: &TileDrawInfo, d: [f64; 3]) -> Option<Column> {
     let shape = &g.tile_shape.shape;
     let mut sheets = Vec::with_capacity(g.sheets.len());
     for (n, m) in g.sheets.iter().enumerate() {
+        // A mesh that cannot show has no data and lies nowhere above the
+        // base (`crate::sheet_mesh::can_show`).
+        if !m.can_show {
+            continue;
+        }
         let grids = t.rhythms.get(n).and_then(Option::as_ref);
         let position = |v: usize| match grids {
             Some(r) => crate::rhythm::displaced(m, r, v, shape.radius_xy, shape.radius_z)[0],

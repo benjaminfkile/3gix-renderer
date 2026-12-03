@@ -390,12 +390,13 @@ struct SheetGpuVertex {
 }
 
 /// A surface tile uploaded to the GPU for one anchor: the base and each
-/// shown sheet's mesh, in layer order, and with shown sheets the base's
-/// optical depth above.
+/// shown sheet's mesh, in layer order (`None` for a mesh that cannot show,
+/// [`crate::sheet_mesh::SheetMesh::can_show`]: it has no copy), and with
+/// shown sheets the base's optical depth above.
 struct GpuTile {
     vertices: wgpu::Buffer,
     depth_above: Option<wgpu::Buffer>,
-    sheets: Vec<wgpu::Buffer>,
+    sheets: Vec<Option<wgpu::Buffer>>,
     last_drawn: u64,
 }
 
@@ -404,7 +405,12 @@ impl GpuTile {
     fn bytes(&self) -> u64 {
         self.vertices.size()
             + self.depth_above.as_ref().map_or(0, wgpu::Buffer::size)
-            + self.sheets.iter().map(wgpu::Buffer::size).sum::<u64>()
+            + self
+                .sheets
+                .iter()
+                .flatten()
+                .map(wgpu::Buffer::size)
+                .sum::<u64>()
     }
 }
 
@@ -1860,7 +1866,9 @@ impl Renderer {
     ) {
         let mut above: Vec<usize> = (scene.tiles.iter())
             .filter(|t| t.tile.geometry.key.frame_id == inside.frame_id)
-            .flat_map(|t| t.tile.geometry.sheets.iter().map(|m| m.layer))
+            .flat_map(|t| t.tile.geometry.sheets.iter())
+            .filter(|m| m.can_show)
+            .map(|m| m.layer)
             .filter(|&l| l > inside.layer)
             .collect();
         if above.is_empty() {
@@ -1912,9 +1920,9 @@ impl Renderer {
                     ..t.indices.end.min(self.tile_index_count);
                 let sheets = t.geometry.sheets.iter().zip(&g.sheets);
                 for (n, (m, buffer)) in sheets.enumerate() {
-                    if m.layer != layer {
+                    let Some(buffer) = buffer.as_ref().filter(|_| m.layer == layer) else {
                         continue;
-                    }
+                    };
                     pass.set_bind_group(
                         1,
                         &self.model_bind,
@@ -2020,9 +2028,9 @@ impl Renderer {
                     ..t.indices.end.min(self.tile_index_count);
                 let sheets = t.geometry.sheets.iter().zip(&g.sheets);
                 for (n, (m, buffer)) in sheets.enumerate() {
-                    if m.layer != inside.layer {
+                    let Some(buffer) = buffer.as_ref().filter(|_| m.layer == inside.layer) else {
                         continue;
-                    }
+                    };
                     pass.set_bind_group(
                         1,
                         &self.model_bind,
@@ -2144,15 +2152,18 @@ impl Renderer {
     /// Uploads a surface tile relative to its frame's anchor.
     fn upload_tile(&mut self, t: &crate::tiles::TileDrawInfo) -> GpuTile {
         let vertices = tile_vertices(t, &mut self.emission);
+        // A mesh that cannot show gets no copy.
         let sheets = (t.geometry.sheets.iter())
             .map(|m| {
-                let v = sheet_vertices(m, t.anchor.position, &mut self.emission);
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("sheet vertices"),
-                        contents: bytemuck::cast_slice(&v),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    })
+                m.can_show.then(|| {
+                    let v = sheet_vertices(m, t.anchor.position, &mut self.emission);
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("sheet vertices"),
+                            contents: bytemuck::cast_slice(&v),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        })
+                })
             })
             .collect();
         let depth_above = (!t.geometry.depth_above.is_empty()).then(|| {
@@ -2465,6 +2476,9 @@ impl Renderer {
                 (0..t.geometry.sheets.len())
                     .map(|n| {
                         let m = &t.geometry.sheets[n];
+                        if !m.can_show {
+                            return (0, false);
+                        }
                         let rhythms = t.rhythms.get(n).and_then(Option::as_ref);
                         let bands = (t.agitation.as_ref())
                             .filter(|_| !m.agitation.is_empty() && m.displaces());
@@ -2674,6 +2688,11 @@ impl Renderer {
                             stats.hidden_below += 1;
                             continue;
                         }
+                        // A mesh that cannot show is not drawn
+                        // (`crate::sheet_mesh::can_show`).
+                        let Some(buffer) = buffer else {
+                            continue;
+                        };
                         let (entry, agitated) = rhythm_at[i][n];
                         let entry = u64::from(entry);
                         pass.set_bind_group(

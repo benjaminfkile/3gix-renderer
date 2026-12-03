@@ -157,6 +157,11 @@ pub struct SheetMesh {
     /// Whether this sheet is left out because a sheet above it hides it
     /// over the whole tile (`rendering.md` section 7 item 11).
     pub hidden_below: bool,
+    /// Whether the sheet can show anywhere in the tile ([`can_show`],
+    /// `rendering.md` section 7 item 9). A mesh that cannot is held but
+    /// not drawn: no draw call, no GPU copy, no triangles, nothing in
+    /// the tile's drawn bounds.
+    pub can_show: bool,
     /// The box holding every position and target ([`top_bounds`]).
     pub bounds: Bounds,
     /// The sheet tile's rhythms, `None` when it has none
@@ -222,6 +227,102 @@ impl SheetMesh {
     }
 }
 
+/// Whether sheet meshes that cannot show are skipped ([`can_show`]):
+/// on unless [`set_skipping`] switched it off.
+static SKIPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Switches the skipping of sheet meshes that cannot show on or off for
+/// the whole process, for tests that compare the picture with and without
+/// it: while off, [`can_show`] answers `true` for every sheet, so every
+/// mesh is built and drawn as before the skipping. Applies to meshes
+/// built after the call.
+pub fn set_skipping(on: bool) {
+    SKIPPING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a sheet can show anywhere in its tile (`rendering.md` section
+/// 7 item 9: a sheet is drawn only where it is present and its top is
+/// above what is below it). `t` is the sheet tile, `base` the base
+/// heights at the tile's vertices (row major, `j` outer) and
+/// `parent_base` the parent's at its even vertices, and `lift` the most
+/// the top can rise above its stored height anywhere in the tile, meters:
+/// [`crate::rhythm::largest_offset`] plus, on a fluid sheet,
+/// [`crate::agitation::peak_height`] of the largest agitation height.
+///
+/// Derivation. A vertex is drawn morphed between its own value and the
+/// parent's there (the mean of the parent's two even vertices its edge
+/// or diagonal joins), with a factor from its own distance: the sheet's
+/// vertex and the base's sit at different heights, so their factors may
+/// differ. The drawn top at a vertex is then at most the larger of its own
+/// and its parent's stored top plus `lift`, the drawn base at least the
+/// smaller of its own and its parent's height, and the drawn presence at
+/// most the larger of its own and its parent's. Across a triangle both
+/// are interpolated linearly from the vertices, and a linear
+/// interpolation never exceeds its vertex values, so vertex checks cover
+/// the whole tile. The sheet cannot show when its presence is below one
+/// half at every vertex, own and parent, or when the highest possible top
+/// is not above the lowest possible base at every vertex. Whatever lies
+/// below a sheet is at least the base, so the base alone suffices, and
+/// presence and top are checked apart (not vertex by vertex) because a
+/// vertex where the sheet is absent with a high top and one where it is
+/// present with a low top can still show between them. Always `true`
+/// while [`set_skipping`] has the skipping off.
+pub fn can_show(t: &SheetTile, base: &[f32], parent_base: &[f32], lift: f64) -> bool {
+    if !SKIPPING.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let q = TILE_QUADS as i64;
+    let parent = |f: &dyn Fn(i64, i64) -> f32, i: i64, j: i64| -> f32 {
+        let [(k0, m0), (k1, m1)] = parent_corners(i, j);
+        0.5 * (f(k0, m0) + f(k1, m1))
+    };
+    let presence =
+        |k: i64, m: i64| f32::from(t.parent_presence[k as usize + PARENT_SIDE * m as usize]);
+    let parent_base_at = |k: i64, m: i64| parent_base[k as usize + PARENT_SIDE * m as usize];
+    let parent_top = |k: i64, m: i64| t.parent_top(k, m);
+    let mut present = false;
+    let mut above = false;
+    for j in 0..=q {
+        for i in 0..=q {
+            let v = i as usize + TILE_VERTICES * j as usize;
+            let p = f32::from(t.presence[v]).max(parent(&presence, i, j));
+            present |= 2.0 * p >= 255.0;
+            let top = f64::from(t.top(i, j).max(parent(&parent_top, i, j))) + lift;
+            let low = base[v].min(parent(&parent_base_at, i, j));
+            above |= top > f64::from(low);
+            if present && above {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The base heights of `g` at its vertices and at its parent's even
+/// vertices, the frame's lowest height where it has none (a tile decoded
+/// without its base heights).
+fn base_heights(g: &TileGeometry) -> (Vec<f32>, Vec<f32>) {
+    let shape = &g.tile_shape;
+    let floor = shape.shape.height_floor as f32;
+    let mut base = shape.heights.clone();
+    base.resize(VERTEX_COUNT, floor);
+    let mut parent = shape.parent_heights.clone();
+    parent.resize(PARENT_SIDE * PARENT_SIDE, floor);
+    (base, parent)
+}
+
+/// Whether sheet `t` of layer `layer` can show anywhere over base `g`
+/// with every overlay of `targeted` that targets it shown: [`can_show`]
+/// with its rhythm and agitation bound. Hiding an overlay only lowers the
+/// bound, so `false` here holds for every hidden set: what a compact
+/// tile's bounds leave out (`crate::tiles`).
+pub fn can_show_over(g: &TileGeometry, layer: usize, t: &SheetTile, targeted: &Targeted) -> bool {
+    let (base, parent) = base_heights(g);
+    let lift = crate::rhythm::largest_offset(t)
+        + crate::agitation::peak_height(f64::from(agitation_height(layer, t, targeted)));
+    can_show(t, &base, &parent, lift)
+}
+
 /// The shown overlays of a tile that target a sheet: the targeted sheet
 /// layer's index and the overlay tile, in layer order.
 pub type Targeted<'a> = [(usize, &'a OverlayTile)];
@@ -272,6 +373,26 @@ fn material(
         agitation = Vec::new();
     }
     (albedo, roughness, agitation)
+}
+
+/// The largest composited agitation height over the vertices of sheet
+/// `t` (layer `layer`) under the overlays of `targeted` that target it,
+/// meters, as [`material`] composites it: zero for a solid sheet or
+/// without agitation. Cheap: no material is composited.
+fn agitation_height(layer: usize, t: &SheetTile, targeted: &Targeted) -> f32 {
+    let mine: Vec<&OverlayTile> = (targeted.iter())
+        .filter(|(l, _)| *l == layer)
+        .map(|(_, o)| *o)
+        .collect();
+    if t.state != State::Fluid || !mine.iter().any(|o| o.agitation.is_some()) {
+        return 0.0;
+    }
+    let mut samples = Vec::with_capacity(mine.len());
+    (0..t.albedo.len()).fold(0.0f32, |h, v| {
+        samples.clear();
+        samples.extend(mine.iter().map(|o| o.agitation_sample(v)));
+        h.max(overlay::composite_agitation(&samples).height)
+    })
 }
 
 /// The part of `d` along a top with unit normal `n`, normalized, or zero
@@ -326,14 +447,48 @@ pub fn with_sheets(
     // even vertices.
     // A tile decoded without its base heights (no sheet then) has the
     // frame's lowest height below its sheets.
-    let floor = shape.shape.height_floor as f32;
-    let mut below = shape.heights.clone();
-    below.resize(VERTEX_COUNT, floor);
-    let mut parent_below = shape.parent_heights.clone();
-    parent_below.resize(PARENT_SIDE * PARENT_SIDE, floor);
+    let (base, parent_base) = base_heights(&g);
+    let (mut below, mut parent_below) = (base.clone(), parent_base.clone());
     let mut meshes: Vec<SheetMesh> = Vec::with_capacity(shown.len());
     let mut hides = Vec::with_capacity(shown.len());
     for (layer, t) in shown {
+        let quad = crate::agitation::quad_length(a, key.level);
+        let from = crate::agitation::displaced_from(quad);
+        let rhythms = crate::rhythm::rhythms_of(t);
+        let lift = rhythms
+            .as_deref()
+            .map_or(0.0, crate::rhythm::largest_offset)
+            + crate::agitation::peak_height(f64::from(agitation_height(layer, t, targeted)));
+        if !can_show(t, &base, &parent_base, lift) {
+            // No mesh data at all: what is below is unchanged (the top is
+            // nowhere above the base where present), the sheet adds no
+            // thickness and hides nothing.
+            hides.push(false);
+            meshes.push(SheetMesh {
+                layer,
+                positions: Vec::new(),
+                targets: Vec::new(),
+                normals: Vec::new(),
+                target_normals: Vec::new(),
+                presence: Vec::new(),
+                thickness: Vec::new(),
+                albedo: Vec::new(),
+                extinction: Vec::new(),
+                roughness: Vec::new(),
+                agitation: Vec::new(),
+                displaced_from: [from, from + 1],
+                agitation_peak: [0.0; 2],
+                temperature: Vec::new(),
+                mirror: sheet::mirror_reflectance(t.refractive_index),
+                depth_above: Vec::new(),
+                hidden_below: false,
+                can_show: false,
+                bounds: ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                rhythms,
+                state: t.state,
+            });
+            continue;
+        }
         let grid = build_grid(&key, a, c, &|i, j| f64::from(t.top(i, j)), &|k, m| {
             f64::from(t.parent_top(k, m))
         });
@@ -385,8 +540,6 @@ pub fn with_sheets(
             .map(|&p| crate::rhythm::up(p, a, c).map(|x| x as f32))
             .collect();
         let (albedo, roughness, agitation) = material(layer, t, &ups, targeted);
-        let quad = crate::agitation::quad_length(a, key.level);
-        let from = crate::agitation::displaced_from(quad);
         let peak = agitation
             .iter()
             .fold([0.0f32; 2], |m, g| [m[0].max(g.height), m[1].max(g.length)]);
@@ -408,8 +561,9 @@ pub fn with_sheets(
             mirror: sheet::mirror_reflectance(t.refractive_index),
             depth_above: Vec::new(),
             hidden_below: false,
+            can_show: true,
             bounds: grid.bounds,
-            rhythms: crate::rhythm::rhythms_of(t),
+            rhythms,
             state: t.state,
         });
     }
@@ -420,6 +574,10 @@ pub fn with_sheets(
     // the highest, then each sheet's own added for what is below it.
     let mut depth = vec![[[0.0f32; 3]; 2]; VERTEX_COUNT];
     for m in meshes.iter_mut().rev() {
+        // A mesh that cannot show has no thickness and no data.
+        if !m.can_show {
+            continue;
+        }
         m.depth_above = depth.clone();
         for (v, d) in depth.iter_mut().enumerate() {
             let (k, s) = (m.extinction[v], m.thickness[v]);

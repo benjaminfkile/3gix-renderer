@@ -276,7 +276,7 @@ pub fn agitation_moved(
     }
     let dt = gb.time - ga.time;
     let change = (b.geometry.sheets.iter())
-        .filter(|m| !m.agitation.is_empty() && m.displaces())
+        .filter(|m| m.can_show && !m.agitation.is_empty() && m.displaces())
         .map(|m| {
             let [h, l] = m.agitation_peak.map(f64::from);
             let j = m.displaced_from[0].min(m.displaced_from[1]);
@@ -576,8 +576,8 @@ mod tests {
         assert_eq!(r.decide(&s, "a", &e, 3.5, 1000.0, true), Need::Change);
     }
 
-    /// A tile of level 14 with one level, present sheet, agitated
-    /// everywhere with height `h` and length `l` (meters) along frame x,
+    /// A tile of level 14 with one level, present sheet above its base,
+    /// agitated everywhere with height `h` and length `l` (meters) along frame x,
     /// the bands its quads carry set by the level as
     /// `crate::sheet_mesh::with_sheets` sets them.
     fn agitated_tile(h: f32, l: f32) -> crate::tiles::TileDrawInfo {
@@ -586,7 +586,8 @@ mod tests {
         let level = 14;
         let side = 1u32 << level;
         let key = gx_core::key::SurfaceKey::new(FRAME, 4, level, side / 3, side / 5).unwrap();
-        let t = sheet_tile(key, SheetShape::Level(40.0));
+        // Above the base everywhere, so drawn.
+        let t = sheet_tile(key, SheetShape::Level(400.0));
         let sheets = [(1, Arc::new(gx_core::sheet::Sheet::Tile(Box::new(t))))];
         let base = Arc::new(TileGeometry::under_sheets(&tile(key)));
         let set = std::collections::BTreeSet::new();

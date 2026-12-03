@@ -879,6 +879,7 @@ fn rhythm_tile(
         mirror: 0.0,
         depth_above: Vec::new(),
         hidden_below: false,
+        can_show: true,
         bounds: ([0.0; 3], [0.0; 3]),
         rhythms,
         state: gx_core::sheet::State::Fluid,
@@ -992,5 +993,176 @@ fn rhythms_at_4096_tiles() {
             "rhythms p95 {v95:.3} ms as a view selects, at most 1 ms"
         );
         assert!(q95 <= 0.1, "no rhythms p95 {q95:.3} ms, at most 0.1 ms");
+    }
+}
+
+/// Sheet tiles arriving for 4096 drawn tiles keep the frame-thread step
+/// inside its limits (`rendering.md` sections 4 and 5, section 7 item 9):
+/// a sheet that cannot show builds no mesh data at all, and the meshes of
+/// one that can are built off the frame thread
+/// ([`renderer::tiles::Surfaces::take_builds`]), so the frame thread only
+/// stores what arrived and what was built. Level-0 tiles of 683 made-up
+/// frames over rough heights, every base already drawn; the sheet layer's
+/// tiles arrive 128 a frame, one in eight above the base, the rest under
+/// it everywhere. Then the sheet layer is hidden and shown again. Each
+/// frame times the arrivals, the builds handed out, and the builds stored;
+/// the builds themselves run between frames, as on the decode threads.
+#[test]
+fn sheets_at_4096_tiles() {
+    use gx_core::key::SurfaceKey;
+    use gx_core::sheet::{self, Sheet, SheetTile};
+    use gx_core::surface::{
+        vertex_direction, SurfaceTile, HEIGHT_SIDE, PARENT_SIDE, TILE_QUADS, VERTEX_COUNT,
+    };
+    use renderer::tiles::{build_tile, DecodedTile, Surfaces, TileGeometry};
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const BASE: usize = 1;
+    const SHEET: usize = 2;
+    const SHOWN_EVERY: usize = 8;
+    let keys: Vec<SurfaceKey> = (0..4096u32)
+        .map(|n| SurfaceKey::new(100 + u64::from(n / 6), (n % 6) as u8, 0, 0, 0).unwrap())
+        .collect();
+    // One base and two sheets per face, shared by the frames: rough
+    // heights within 300 m, a level top above them all and one under them.
+    let q = TILE_QUADS as i64;
+    let height = |k: &SurfaceKey, i: i64, j: i64| {
+        let d = vertex_direction(k, i, j);
+        (250.0 * (7.0 * d[0]).sin() * (5.0 * d[1]).cos() + 40.0 * (23.0 * d[2]).sin()) as f32
+    };
+    let base = |key: SurfaceKey| {
+        let heights = (-1..=q + 1)
+            .flat_map(|j| (-1..=q + 1).map(move |i| (i, j)))
+            .map(|(i, j)| height(&key, i, j))
+            .collect::<Vec<_>>();
+        assert_eq!(heights.len(), HEIGHT_SIDE * HEIGHT_SIDE);
+        let parent_heights = (-1..=q / 2 + 1)
+            .flat_map(|m| (-1..=q / 2 + 1).map(move |k| (k, m)))
+            .map(|(k, m)| height(&key, 2 * k, 2 * m))
+            .collect::<Vec<_>>();
+        assert_eq!(parent_heights.len(), PARENT_SIDE * PARENT_SIDE);
+        let t = SurfaceTile {
+            key,
+            radius_xy: 1.0e6,
+            radius_z: 0.99e6,
+            height_floor: -500.0,
+            heights,
+            parent_heights,
+            albedo: vec![[90, 80, 70]; VERTEX_COUNT],
+            roughness: vec![200; VERTEX_COUNT],
+            temperature: vec![260.0; VERTEX_COUNT],
+        };
+        Arc::new(TileGeometry::under_sheets(&t))
+    };
+    let level = |key: SurfaceKey, top: f32| {
+        Arc::new(Sheet::Tile(Box::new(SheetTile {
+            key,
+            state: sheet::State::Fluid,
+            density: 900.0,
+            refractive_index: 1.1,
+            rhythm_rates: Vec::new(),
+            top: vec![top; sheet::TOP_COUNT],
+            parent_top: vec![top; sheet::PARENT_TOP_COUNT],
+            presence: vec![255; VERTEX_COUNT],
+            parent_presence: vec![255; gx_core::overlay::PARENT_COUNT],
+            albedo: vec![[30, 70, 160]; VERTEX_COUNT],
+            clarity: vec![[150; 3]; VERTEX_COUNT],
+            roughness: vec![50; VERTEX_COUNT],
+            temperature: vec![270.0; VERTEX_COUNT],
+            rhythm_terms: Vec::new(),
+            parent_rhythm_terms: Vec::new(),
+        })))
+    };
+    let faces: Vec<_> = (0..6u8)
+        .map(|f| {
+            let key = SurfaceKey::new(100, f, 0, 0, 0).unwrap();
+            (base(key), level(key, 400.0), level(key, -400.0))
+        })
+        .collect();
+    let mut s = Surfaces::new();
+    s.set_sheet_layers([SHEET].into());
+    // Every base drawn, the sheet still to come.
+    for key in &keys {
+        let d = DecodedTile {
+            bases: vec![(BASE, Arc::clone(&faces[key.face as usize].0))],
+            waiting: vec![SHEET],
+            ..DecodedTile::default()
+        };
+        s.complete_layers(*key, Ok(d), true);
+    }
+    assert!(
+        s.take_builds().is_empty(),
+        "nothing to build without sheets"
+    );
+    let mut ms = Vec::new();
+    let mut built = Vec::new();
+    // Each key with whether its sheet is above the base.
+    let arrivals: Vec<(SurfaceKey, bool)> = (keys.iter().enumerate())
+        .map(|(n, k)| (*k, n % SHOWN_EVERY == 0))
+        .collect();
+    let mut frame = |s: &mut Surfaces, arrive: &[(SurfaceKey, bool)], toggle: Option<bool>| {
+        let start = Instant::now();
+        for (key, outcome) in built.drain(..) {
+            s.complete_build(key, outcome);
+        }
+        for (key, above) in arrive {
+            let (b, high, low) = &faces[key.face as usize];
+            let sheet = if *above { high } else { low };
+            let d = DecodedTile {
+                bases: vec![(BASE, Arc::clone(b))],
+                sheets: vec![(SHEET, Arc::clone(sheet))],
+                ..DecodedTile::default()
+            };
+            s.complete_layers(*key, Ok(d), false);
+        }
+        if let Some(hide) = toggle {
+            let hidden = if hide {
+                [SHEET].into()
+            } else {
+                Default::default()
+            };
+            s.set_hidden_layers(hidden);
+        }
+        let reqs = s.take_builds();
+        ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        // Off the frame thread.
+        built = reqs.iter().map(|r| (r.key, build_tile(r))).collect();
+    };
+    for chunk in arrivals.chunks(128) {
+        frame(&mut s, chunk, None);
+    }
+    frame(&mut s, &[], None);
+    frame(&mut s, &[], Some(true));
+    frame(&mut s, &[], None);
+    frame(&mut s, &[], Some(false));
+    frame(&mut s, &[], None);
+    frame(&mut s, &[], None);
+    drop(frame);
+    assert!(s.settled(), "every sheet mesh built");
+    let (mut shown, mut skipped) = (0, 0);
+    for key in &keys {
+        let g = s.drawn_geometry(key).expect("drawn");
+        let m = &g.sheets[0];
+        if m.can_show {
+            shown += 1;
+        } else {
+            assert!(m.positions.is_empty(), "no mesh data for {key}");
+            skipped += 1;
+        }
+    }
+    assert_eq!(shown, keys.len() / SHOWN_EVERY);
+    assert_eq!(skipped, keys.len() - shown);
+    ms.sort_by(f64::total_cmp);
+    let p95 = ms[ms.len() * 95 / 100];
+    let max = ms[ms.len() - 1];
+    println!(
+        "budget: sheet tiles arriving for 4096 drawn tiles ({shown} meshes built, {skipped} cannot show), frame-thread step over {} frames: p50 {:.3} ms, p95 {p95:.3} ms, max {max:.3} ms",
+        ms.len(),
+        ms[ms.len() / 2]
+    );
+    if cfg!(debug_assertions) {
+        println!("budget: debug build, the sheet arrivals are not timed");
+    } else {
+        assert!(p95 <= 4.0, "sheet arrivals p95 {p95:.3} ms, at most 4 ms");
+        assert!(max <= 16.0, "sheet arrivals max {max:.3} ms, at most 16 ms");
     }
 }

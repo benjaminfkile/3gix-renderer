@@ -488,6 +488,27 @@ pub const SLOPE_BOUND: f64 = 2.0 * 1.875 * std::f64::consts::SQRT_2;
 /// A bound on the magnitude of one band of [`noise`].
 pub const PEAK_BOUND: f64 = 1.5;
 
+/// A bound on how far the pattern can move a top of root mean square
+/// height `h` from its stored height, meters, over every band, time, and
+/// position: what [`crate::sheet_mesh::can_show`] adds to the highest
+/// possible top.
+///
+/// Derivation. [`band`] blends two phases of [`noise`], each at most
+/// [`PEAK_BOUND`] in magnitude, with weights `w_a + w_b = 1`, and divides
+/// by `sqrt(w_a^2 + w_b^2)`, at least `1 / sqrt 2`: one band is at most
+/// `sqrt 2 PEAK_BOUND`. [`height`] sums at most three bands with the
+/// amplitudes of [`amplitudes`], `h c_k / (NOISE_RMS sqrt(sum c^2))`,
+/// whose sum is at most `sqrt 3 h / NOISE_RMS` (Cauchy and Schwarz). So
+/// the pattern moves a top by at most `sqrt 6 PEAK_BOUND h / NOISE_RMS`,
+/// and so does the morph target, a mean of two such moves. Zero for
+/// `h <= 0`.
+pub fn peak_height(h: f64) -> f64 {
+    if h <= 0.0 {
+        return 0.0;
+    }
+    6.0f64.sqrt() * PEAK_BOUND * h / NOISE_RMS
+}
+
 /// The moves of vertex `v` of `m` by the pattern at time `t` under
 /// gravity `g`, frame coordinates, as `vs_sheet` makes them (the reference
 /// in `f64`): `[position, target]` moved along the reference ellipsoid's

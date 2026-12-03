@@ -2163,6 +2163,7 @@ impl FetchEvent {
                             .filter_map(|(l, t)| Some((moved(l)?, t)))
                             .collect(),
                         drawn: b.drawn,
+                        recomposed: b.recomposed,
                     }
                 }),
             },

@@ -583,7 +583,8 @@ impl Picture {
                 consider(frame, HitKind::Surface, None, place, &mut hits);
             }
             for (n, m) in tile.geometry.sheets.iter().enumerate() {
-                if m.hidden_below {
+                // A sheet that cannot show is not drawn, so not hit.
+                if m.hidden_below || !m.can_show {
                     continue;
                 }
                 sheet_hits(tile, n, o, df, o, &mut on_sheet);
@@ -685,7 +686,11 @@ impl Picture {
         let mut best: Option<(GridHit, &TileDrawInfo, usize)> = None;
         let mut hits = Vec::new();
         for tile in (self.tiles.iter()).filter(|t| t.geometry.key.frame_id == frame_id) {
-            let Some(n) = tile.geometry.sheets.iter().position(|m| m.layer == layer) else {
+            // A mesh that cannot show lies nowhere above the base, so its
+            // top is never the answer (`crate::sheet_mesh::can_show`).
+            let Some(n) =
+                (tile.geometry.sheets.iter()).position(|m| m.layer == layer && m.can_show)
+            else {
                 continue;
             };
             sheet_hits(tile, n, [0.0; 3], d, camera, &mut hits);

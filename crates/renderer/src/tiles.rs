@@ -364,9 +364,12 @@ impl TileGeometry {
     /// [`TileShape::bounds`] and the tops of its shown sheets
     /// ([`SheetMesh::bounds`]): the tile's extent for selection,
     /// distance, the view cone, and the occluder test (`rendering.md`
-    /// section 7 item 9). A hidden sheet is not drawn and does not count.
+    /// section 7 item 9). A hidden sheet, or one that cannot show
+    /// ([`SheetMesh::can_show`]), is not drawn and does not count.
     pub fn drawn_bounds(&self) -> ([f64; 3], [f64; 3]) {
-        (self.sheets.iter()).fold(self.bounds, |b, m| crate::sheet_mesh::union(b, &m.bounds))
+        (self.sheets.iter())
+            .filter(|m| m.can_show)
+            .fold(self.bounds, |b, m| crate::sheet_mesh::union(b, &m.bounds))
     }
 
     /// Builds a tile's geometry (off the frame thread: about `5 * 67^2`
@@ -684,10 +687,20 @@ fn decode_sections<S: AsRef<[u8]>>(
     // here off the frame thread.
     if let Some((_, g)) = out.bases.first() {
         let (a, c) = (g.shape.radius_xy, g.shape.radius_z);
+        let targeted: Vec<(usize, &OverlayTile)> = (out.targets.iter())
+            .filter_map(|(o, t)| {
+                let (_, tile) = out.overlays.iter().find(|(l, _)| l == o)?;
+                Some((*t, tile.as_ref()))
+            })
+            .collect();
+        // A sheet that cannot show adds nothing (`rendering.md` section 7
+        // item 9, [`crate::sheet_mesh::can_show`]), as when built.
         out.sheet_bounds = (out.sheets.iter())
             .filter_map(|(l, t)| match t.as_ref() {
-                Sheet::Tile(t) => Some((*l, crate::sheet_mesh::top_bounds(key, a, c, t))),
-                Sheet::Empty(_) => None,
+                Sheet::Tile(t) if crate::sheet_mesh::can_show_over(g, *l, t, &targeted) => {
+                    Some((*l, crate::sheet_mesh::top_bounds(key, a, c, t)))
+                }
+                _ => None,
             })
             .collect();
     }
@@ -871,7 +884,8 @@ pub fn vertex_areas(positions: &[[f64; 3]]) -> Vec<f64> {
 /// changes nothing). The mirror terms are left out.
 pub fn shown_along_normal(g: &TileGeometry, v: usize) -> [f64; 3] {
     let mut out = g.albedo[v].map(f64::from);
-    for s in &g.sheets {
+    // A sheet that cannot show has no thickness anywhere.
+    for s in g.sheets.iter().filter(|s| s.can_show) {
         let d = s.thickness[v][0];
         for (b, o) in out.iter_mut().enumerate() {
             let t = f64::from(sheet::transmittance(s.extinction[v][b], d));
@@ -953,6 +967,22 @@ pub struct BuildRequest {
     /// The hidden layers when the request was made: the drawn geometry is
     /// composited for these.
     pub hidden: BTreeSet<usize>,
+    /// For a built tile whose sheet meshes must be built again (a sheet
+    /// or an overlay arrived, a layer was shown or hidden): its first
+    /// shown base and its decoded sheets, composited again off the frame
+    /// thread (`rendering.md` section 4) instead of decoded; `None` for a
+    /// compact tile.
+    pub held: Option<HeldParts>,
+}
+
+/// What a built tile holds for a [`BuildRequest`] that only composites
+/// it again: no section is decoded.
+#[derive(Clone, Debug)]
+pub struct HeldParts {
+    /// The first shown base, with its layer index.
+    pub base: (usize, Arc<TileGeometry>),
+    /// The decoded sheets, each with its layer index, in layer order.
+    pub sheets: Vec<(usize, Arc<Sheet>)>,
 }
 
 /// A finished [`build_tile`]: the geometry of each base with its layer
@@ -972,6 +1002,9 @@ pub struct BuiltTile {
     /// The first shown base with the shown overlays composited; `None`
     /// when every base is hidden.
     pub drawn: Option<Arc<TileGeometry>>,
+    /// For a request that only composited a built tile again
+    /// ([`BuildRequest::held`]): the base it was composited over.
+    pub recomposed: Option<Arc<TileGeometry>>,
 }
 
 /// What [`build_tile`] returns: the built tile, or why it is invalid.
@@ -982,6 +1015,24 @@ pub type BuildOutcome = Result<BuiltTile, String>;
 /// the overlays shown under the request's hidden set, so the frame thread
 /// only stores the result ([`Surfaces::complete_build`]).
 pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
+    if let Some(held) = &req.held {
+        let bases = [(held.base.0, Arc::clone(&held.base.1))];
+        let drawn = composite_shown(
+            &bases,
+            &req.overlays,
+            &req.targets,
+            &held.sheets,
+            &req.hidden,
+        );
+        return Ok(BuiltTile {
+            bases: Vec::new(),
+            hidden: req.hidden.clone(),
+            overlays: req.overlays.len(),
+            sheets: held.sheets.clone(),
+            drawn,
+            recomposed: Some(Arc::clone(&held.base.1)),
+        });
+    }
     let bases = decode_sections(
         &req.key,
         &req.sections,
@@ -1007,6 +1058,7 @@ pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
         overlays: req.overlays.len(),
         sheets,
         drawn,
+        recomposed: None,
     })
 }
 
@@ -1101,12 +1153,14 @@ impl TileDrawInfo {
     }
 
     /// Triangles drawn for the tile: its base unless a sheet hides it,
-    /// and each shown sheet not hidden by one above it
-    /// (`crate::sheet_mesh`), over the same index range.
+    /// and each shown sheet that can show and is not hidden by one above
+    /// it (`crate::sheet_mesh`), over the same index range.
     pub fn triangles(&self) -> usize {
         let g = &self.geometry;
-        let meshes =
-            usize::from(!g.base_hidden) + g.sheets.iter().filter(|m| !m.hidden_below).count();
+        let meshes = usize::from(!g.base_hidden)
+            + (g.sheets.iter())
+                .filter(|m| m.can_show && !m.hidden_below)
+                .count();
         meshes * self.indices.len() / 3
     }
 
@@ -1179,6 +1233,13 @@ pub struct Surfaces {
     builds: Vec<(SurfaceKey, f64)>,
     /// Compact tiles wanted built whose build has not come back.
     building: std::collections::HashSet<SurfaceKey>,
+    /// Built tiles to composite again off the frame thread, not yet
+    /// handed to the fetcher ([`restate`]).
+    recompose: Vec<SurfaceKey>,
+    /// Built tiles being composited again off the frame thread
+    /// ([`BuildRequest::held`]), with how many of their requests have not
+    /// come back.
+    recomposing: HashMap<SurfaceKey, usize>,
     /// Over the memory budget: children are asked for only within the
     /// split distance, not out to [`PREFETCH`] times it (`crate::budget`).
     hold_ahead: bool,
@@ -1351,7 +1412,8 @@ impl Surfaces {
         self.hidden = hidden;
         let mut frames = BTreeSet::new();
         for (key, layers) in &self.layers {
-            self.tiles.insert(*key, layers.state(&self.hidden));
+            let state = restate(*key, layers, &self.hidden, &self.tiles, &mut self.recompose);
+            self.tiles.insert(*key, state);
             frames.insert(key.frame_id);
         }
         for frame in frames {
@@ -1411,14 +1473,21 @@ impl Surfaces {
             l.waiting = l.waiting.iter().filter_map(|&i| moved(i)).collect();
             l.bases.sort_by_key(|b| b.layer);
             l.overlays.sort_by_key(|(i, _)| *i);
-            self.tiles.insert(*key, l.state(&self.hidden));
             frames.insert(key.frame_id);
+        }
+        self.builds.clear();
+        self.building.clear();
+        self.recompose.clear();
+        self.recomposing.clear();
+        for (key, l) in &self.layers {
+            // Not kept: drawn from the old layer list.
+            self.tiles.remove(key);
+            let state = restate(*key, l, &self.hidden, &self.tiles, &mut self.recompose);
+            self.tiles.insert(*key, state);
         }
         for frame in frames {
             self.update_has_surface(frame);
         }
-        self.builds.clear();
-        self.building.clear();
         self.refresh = (self.tiles.iter())
             .filter(|(_, s)| !matches!(s, State::Requested))
             .map(|(k, _)| *k)
@@ -1494,9 +1563,19 @@ impl Surfaces {
                         .filter_map(|h| Some((h.layer, Arc::clone(h.section.as_ref()?))))
                         .collect(),
                     hidden: self.hidden.clone(),
+                    held: None,
                 })
             })
             .collect();
+        for key in std::mem::take(&mut self.recompose) {
+            // A tile compacted or dropped since is built again, if wanted,
+            // as any compact tile is.
+            let l = self.layers.get(&key);
+            if let Some(req) = l.and_then(|l| l.recompose_request(key, &self.hidden)) {
+                *self.recomposing.entry(key).or_default() += 1;
+                out.push(req);
+            }
+        }
         sort_builds(&mut out);
         out
     }
@@ -1508,6 +1587,39 @@ impl Surfaces {
     /// does. A build for a tile no longer held, or already built again by
     /// a later arrival, is dropped.
     pub fn complete_build(&mut self, key: SurfaceKey, outcome: BuildOutcome) {
+        if let Ok(
+            built @ BuiltTile {
+                recomposed: Some(over),
+                ..
+            },
+        ) = &outcome
+        {
+            if let Some(n) = self.recomposing.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    self.recomposing.remove(&key);
+                }
+            }
+            let Some(l) = self.layers.get_mut(&key) else {
+                return;
+            };
+            // Kept only when the tile still holds what it was composited
+            // from; else composited again.
+            let held = l
+                .drawn_base(&self.hidden)
+                .is_some_and(|g| Arc::ptr_eq(g, over));
+            let same = held
+                && built.hidden == self.hidden
+                && l.overlays.len() == built.overlays
+                && l.decoded_sheets() == built.sheets.len();
+            let state = if same {
+                built.drawn.clone().map_or(State::Empty, State::Ready)
+            } else {
+                restate(key, l, &self.hidden, &self.tiles, &mut self.recompose)
+            };
+            self.tiles.insert(key, state);
+            return;
+        }
         self.building.remove(&key);
         let Some(l) = self.layers.get_mut(&key) else {
             return;
@@ -1531,7 +1643,7 @@ impl Surfaces {
                 let state = match (same, built.drawn) {
                     (true, Some(g)) => State::Ready(g),
                     (true, None) => State::Empty,
-                    (false, _) => l.state(&self.hidden),
+                    (false, _) => restate(key, l, &self.hidden, &self.tiles, &mut self.recompose),
                 };
                 self.tiles.insert(key, state);
             }
@@ -1742,7 +1854,7 @@ impl Surfaces {
                 if !keep && layers.can_compact() {
                     layers.compact();
                 }
-                let state = layers.state(&self.hidden);
+                let state = restate(key, &layers, &self.hidden, &self.tiles, &mut self.recompose);
                 self.layers.insert(key, layers);
                 state
             }
@@ -2122,6 +2234,8 @@ impl Surfaces {
             && self.requests.is_empty()
             && self.builds.is_empty()
             && self.building.is_empty()
+            && self.recompose.is_empty()
+            && self.recomposing.is_empty()
             && !self.tiles.values().any(|s| matches!(s, State::Requested))
             && !self.refresh.iter().any(|k| self.asked.contains(k))
     }
@@ -2434,13 +2548,7 @@ impl TileLayers {
         let Some(g) = &base.geometry else {
             // The summary holds the tops of the shown sheets, as the
             // built geometry's bounds do.
-            let mut summary = base.summary;
-            for h in self.sheets.iter().filter(|h| !hidden.contains(&h.layer)) {
-                if let Some(b) = &h.bounds {
-                    summary.bounds = crate::sheet_mesh::union(summary.bounds, b);
-                }
-            }
-            return State::Compact(summary);
+            return self.compact_state(hidden);
         };
         let bases = [(base.layer, Arc::clone(g))];
         let sheets: Vec<(usize, Arc<Sheet>)> = (self.sheets.iter())
@@ -2450,6 +2558,65 @@ impl TileLayers {
             Some(g) => State::Ready(g),
             None => State::Empty,
         }
+    }
+
+    /// The geometry of the first base not in `hidden`, while built.
+    fn drawn_base(&self, hidden: &BTreeSet<usize>) -> Option<&Arc<TileGeometry>> {
+        let base = self.bases.iter().find(|b| !hidden.contains(&b.layer))?;
+        base.geometry.as_ref()
+    }
+
+    /// How many sheets are held decoded.
+    fn decoded_sheets(&self) -> usize {
+        self.sheets.iter().filter(|h| h.sheet.is_some()).count()
+    }
+
+    /// Whether [`TileLayers::state`] would build sheet meshes: the tile is
+    /// built and a sheet not in `hidden` is not empty.
+    fn needs_meshes(&self, hidden: &BTreeSet<usize>) -> bool {
+        self.drawn_base(hidden).is_some()
+            && (self.sheets.iter())
+                .filter(|h| !hidden.contains(&h.layer))
+                .any(|h| matches!(h.sheet.as_deref(), Some(Sheet::Tile(_))))
+    }
+
+    /// A [`BuildRequest`] that composites this built tile again for
+    /// `hidden` off the frame thread; `None` when it is not built.
+    fn recompose_request(&self, key: SurfaceKey, hidden: &BTreeSet<usize>) -> Option<BuildRequest> {
+        let base = self.bases.iter().find(|b| !hidden.contains(&b.layer))?;
+        let g = base.geometry.as_ref()?;
+        Some(BuildRequest {
+            key,
+            sections: Vec::new(),
+            layers: Vec::new(),
+            // Drawn already: ahead of every compact tile.
+            priority: f64::INFINITY,
+            overlays: self.overlays.clone(),
+            targets: self.targets.clone(),
+            sheet_sections: Vec::new(),
+            hidden: hidden.clone(),
+            held: Some(HeldParts {
+                base: (base.layer, Arc::clone(g)),
+                sheets: (self.sheets.iter())
+                    .filter_map(|h| Some((h.layer, Arc::clone(h.sheet.as_ref()?))))
+                    .collect(),
+            }),
+        })
+    }
+
+    /// The summary state of the first base not in `hidden`, with the
+    /// tops of the shown sheets that can show in its bounds.
+    fn compact_state(&self, hidden: &BTreeSet<usize>) -> State {
+        let Some(base) = self.bases.iter().find(|b| !hidden.contains(&b.layer)) else {
+            return State::Empty;
+        };
+        let mut summary = base.summary;
+        for h in self.sheets.iter().filter(|h| !hidden.contains(&h.layer)) {
+            if let Some(b) = &h.bounds {
+                summary.bounds = crate::sheet_mesh::union(summary.bounds, b);
+            }
+        }
+        State::Compact(summary)
     }
 
     /// Whether any base holds its geometry.
@@ -2476,6 +2643,44 @@ impl TileLayers {
                 h.sheet = None;
             }
         }
+    }
+}
+
+/// The state of the tile `key` held as `l` for `hidden`
+/// ([`TileLayers::state`]), without building sheet meshes on the frame
+/// thread (`rendering.md` section 4): a built tile with a shown sheet is
+/// queued in `recompose` to be composited again off it
+/// ([`Surfaces::take_builds`], [`BuildRequest::held`]) and meanwhile
+/// keeps what it draws in `tiles`, or is compact (drawn by its parent, as
+/// a tile being built is) when it draws nothing yet; a level-0 tile that
+/// draws nothing yet is composited at once instead.
+fn restate(
+    key: SurfaceKey,
+    l: &TileLayers,
+    hidden: &BTreeSet<usize>,
+    tiles: &HashMap<SurfaceKey, State>,
+    recompose: &mut Vec<SurfaceKey>,
+) -> State {
+    if !l.needs_meshes(hidden) {
+        return l.state(hidden);
+    }
+    let drawn = match tiles.get(&key) {
+        Some(State::Ready(g)) => Some(Arc::clone(g)),
+        _ => None,
+    };
+    // A level-0 tile has no parent to draw in its place and is drawn
+    // without waiting (`rendering.md` section 7 items 6 and 9), so one
+    // that draws nothing yet is composited here: at most six per frame
+    // with a surface, once.
+    if drawn.is_none() && key.level == 0 {
+        return l.state(hidden);
+    }
+    if !recompose.contains(&key) {
+        recompose.push(key);
+    }
+    match drawn {
+        Some(g) => State::Ready(g),
+        None => l.compact_state(hidden),
     }
 }
 
@@ -3332,6 +3537,7 @@ pub(crate) mod tests {
             targets: Vec::new(),
             sheet_sections: vec![(1, Arc::from(sheet.as_slice()))],
             hidden: BTreeSet::new(),
+            held: None,
         };
         let built = build_tile(&req).unwrap();
         assert_eq!(built.bases[0].1.heights.len(), VERTEX_COUNT);
@@ -3405,8 +3611,10 @@ pub(crate) mod tests {
         let drawn = s.drawn_geometry(&key).unwrap();
         assert_eq!(drawn.albedo, want.albedo);
         assert_eq!(drawn.roughness, want.roughness);
-        // Without the base's overlay the targeted one changes nothing.
+        // Without the base's overlay the targeted one changes nothing
+        // (composited again off the frame thread).
         s.set_hidden_layers([4].into());
+        s.build_now();
         let drawn = s.drawn_geometry(&key).unwrap();
         assert_eq!(drawn.albedo, geometry.albedo);
         assert_eq!(drawn.roughness, geometry.roughness);
@@ -4302,6 +4510,19 @@ pub(crate) mod tests {
         meet_without_gaps(focal_px(720.0, FIELD_OF_VIEW_Y), 4, 20, 9, 2, &level);
     }
 
+    /// [`drawn_tiles_meet_without_gaps`] for a level sheet low in the
+    /// rough heights, so that many tiles are entirely above it and their
+    /// sheet meshes cannot show (`crate::sheet_mesh::can_show`): drawn
+    /// sheet meshes meet each other, and beside a skipped one they lie
+    /// under the base.
+    #[test]
+    fn a_low_sheet_skipped_in_places_meets_without_gaps() {
+        let low = |k: SurfaceKey| vec![(1, synthetic_sheet(k, &|_| -150.0, &|_| true))];
+        let beside = meet_without_gaps(focal_px(720.0, FIELD_OF_VIEW_Y), 4, 20, 9, 2, &low);
+        println!("{beside} sheet vertices beside a skipped sheet mesh");
+        assert!(beside > 0, "no drawn sheet mesh beside a skipped one");
+    }
+
     /// [`drawn_tiles_meet_without_gaps`] for a sheet with a varying top
     /// and holes.
     #[test]
@@ -4364,7 +4585,11 @@ pub(crate) mod tests {
         let level = |k: SurfaceKey| {
             vec![(
                 1,
-                synthetic_sheet(k, &|d| (40.0 + 30.0 * (9.0 * d[0]).sin()) as f32, &|_| true),
+                // High enough to show where the tiles are deep enough to
+                // be displaced (a mesh that cannot show is not agitated).
+                synthetic_sheet(k, &|d| (300.0 + 30.0 * (9.0 * d[0]).sin()) as f32, &|_| {
+                    true
+                }),
             )]
         };
         let agitate = |p: [f64; 3]| {
@@ -4491,8 +4716,8 @@ pub(crate) mod tests {
         j0: i64,
         steps: i64,
         sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
-    ) {
-        meet_without_gaps_at(focal, face, i0, j0, steps, sheets, &[0.0], None);
+    ) -> usize {
+        meet_without_gaps_at(focal, face, i0, j0, steps, sheets, &[0.0], None)
     }
 
     /// [`meet_without_gaps`] with the sheets' rhythms at each span time
@@ -4500,6 +4725,12 @@ pub(crate) mod tests {
     /// it at each vertex position (its direction taken along the top as
     /// `crate::sheet_mesh` takes it) and moved by the pattern at those
     /// times under a made-up gravity.
+    ///
+    /// A sheet mesh that cannot show is not drawn
+    /// ([`crate::sheet_mesh::can_show`]): its own boundary is not
+    /// checked, and where a drawn sheet mesh's neighbor is such a mesh, the
+    /// drawn one's boundary vertex must be absent or lie no higher than
+    /// its own base there (so no gap can show). Returns the number of such vertices.
     #[allow(clippy::too_many_arguments)]
     fn meet_without_gaps_at(
         focal: f64,
@@ -4510,8 +4741,9 @@ pub(crate) mod tests {
         sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
         times: &[f64],
         agitate: Option<&dyn Fn([f64; 3]) -> overlay::Agitation>,
-    ) {
+    ) -> usize {
         let (a, c) = (RADIUS_XY, RADIUS_Z);
+        let mut beside_skipped = 0usize;
         let n = TILE_VERTICES;
         let boundary: Vec<usize> = (0..n)
             .flat_map(|i| [i, i + n * (n - 1), n * i, n * i + n - 1])
@@ -4578,6 +4810,11 @@ pub(crate) mod tests {
                     for t in drawn.iter_mut() {
                         let mut geo = (*t.geometry).clone();
                         for m in geo.sheets.iter_mut() {
+                            // Agitation given after the build: a mesh the
+                            // build left out without it stays out.
+                            if !m.can_show {
+                                continue;
+                            }
                             let mut sm = (**m).clone();
                             sm.agitation = (sm.positions.iter())
                                 .map(|&p| {
@@ -4616,17 +4853,46 @@ pub(crate) mod tests {
                 }
                 let placed: Vec<Vec<[f64; 3]>> =
                     drawn.iter().map(|t| morphed_mesh(t, mesh, cam)).collect();
-                let edges: Vec<[Edge; 4]> = placed.iter().map(|v| tile_edges(v)).collect();
+                // A mesh that cannot show has no vertices and no edges.
+                let edges: Vec<Option<[Edge; 4]>> = (placed.iter())
+                    .map(|v| (!v.is_empty()).then(|| tile_edges(v)))
+                    .collect();
+                let shows = |t: &TileDrawInfo| mesh == 0 || t.geometry.sheets[mesh - 1].can_show;
+                let bases: Vec<Vec<[f64; 3]>> = if mesh == 0 {
+                    Vec::new()
+                } else {
+                    drawn.iter().map(|t| morphed_mesh(t, 0, cam)).collect()
+                };
                 for (ti, t) in drawn.iter().enumerate() {
                     let key = t.geometry.key;
+                    if !shows(t) {
+                        continue;
+                    }
                     for (b, &v) in boundary.iter().enumerate() {
                         let Some(ui) = neighbors[ti][b] else {
                             continue;
                         };
                         let p = placed[ti][v];
                         let (vi, vj) = ((v % n) as i64, (v / n) as i64);
+                        if !shows(&drawn[ui]) {
+                            let norm =
+                                |x: [f64; 3]| (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+                            let base = bases[ti][v];
+                            // Absent there (as along the whole edge of a
+                            // neighbor that is absent everywhere), or under
+                            // the base.
+                            let [p0, p1] = t.geometry.sheets[mesh - 1].presence[v];
+                            assert!(
+                                p0.max(p1) < 0.5 || norm(p) <= norm(base) + 0.05,
+                                "step {step}: sheet vertex ({vi}, {vj}) of {key} beside the skipped sheet of {} is {} m above its base",
+                                drawn[ui].geometry.key,
+                                norm(p) - norm(base)
+                            );
+                            beside_skipped += 1;
+                            continue;
+                        }
                         assert!(
-                            edges[ui].iter().any(|e| e.holds(p, 1e-4)),
+                            edges[ui].iter().flatten().any(|e| e.holds(p, 1e-4)),
                             "step {step}: vertex ({vi}, {vj}) of {key} (level {}) at {p:?} is not on the edge of its neighbor {} (level {})",
                             key.level,
                             drawn[ui].geometry.key,
@@ -4649,6 +4915,7 @@ pub(crate) mod tests {
                 "{displaced} tiles displaced, {undisplaced} not"
             );
         }
+        beside_skipped
     }
 
     #[test]
@@ -4921,6 +5188,104 @@ pub(crate) mod tests {
         SurfaceKey::new(FRAME, 2, 3, 1, 4).unwrap()
     }
 
+    /// A sheet mesh can show only where its highest possible top (stored
+    /// top, rhythm bound, agitation bound) is above the base
+    /// (`crate::sheet_mesh::can_show`, `rendering.md` section 7 item 9);
+    /// one that cannot has no thickness, gives the base no optical depth,
+    /// hides nothing, adds nothing to the drawn bounds, and draws no
+    /// triangles.
+    #[test]
+    fn a_sheet_shows_only_where_its_highest_top_is_above_the_base() {
+        let key = calm_key();
+        let base = TileGeometry::under_sheets(&tile(key));
+        let shape = &base.tile_shape;
+        let lowest = (shape.heights.iter())
+            .chain(&shape.parent_heights)
+            .fold(f32::INFINITY, |m, &h| m.min(h));
+        let level = |top: f32| sheet_tile(key, SheetShape::Level(top));
+        let draw = |g: &Arc<TileGeometry>| TileDrawInfo {
+            geometry: Arc::clone(g),
+            anchor: Anchor {
+                position: [0.0; 3],
+                generation: 0,
+            },
+            morph: [1.0, 2.0],
+            indices: WHOLE_INDICES,
+            rhythms: Vec::new(),
+            agitation: None,
+        };
+        let base_triangles = WHOLE_INDICES.len() / 3;
+
+        // Under the base at every vertex, own and parent: not drawn.
+        let (_, g) = drawn_with(level(lowest - 5.0), &[], &[], &[]);
+        let m = &g.sheets[0];
+        assert!(!m.can_show);
+        assert!(m.thickness.iter().all(|t| *t == [0.0; 2]));
+        assert!(g.depth_above.iter().all(|d| *d == [[0.0; 3]; 2]));
+        assert!(!g.base_hidden && !m.hidden_below);
+        assert_eq!(g.drawn_bounds(), g.bounds);
+        assert_eq!(draw(&g).triangles(), base_triangles);
+
+        // Above the lowest base vertex: drawn, and counted.
+        let (_, g) = drawn_with(level(lowest + 0.5), &[], &[], &[]);
+        assert!(g.sheets[0].can_show);
+        assert_eq!(draw(&g).triangles(), 2 * base_triangles);
+        assert_ne!(g.drawn_bounds(), g.bounds);
+
+        // Under the base by less than its rhythms can lift it: drawn. One
+        // rhythm of coefficients (3, 4) lifts it by up to 5 m.
+        let rhythmic = |top: f32| {
+            let mut t = level(top);
+            t.rhythm_rates = vec![0.0071];
+            let terms = |n: usize| sheet::RhythmTerms {
+                cos: vec![3.0; n],
+                sin: vec![4.0; n],
+            };
+            t.rhythm_terms = vec![terms(sheet::RHYTHM_COUNT)];
+            t.parent_rhythm_terms = vec![terms(sheet::PARENT_RHYTHM_COUNT)];
+            t
+        };
+        assert!((crate::rhythm::largest_offset(&rhythmic(0.0)) - 5.0).abs() < 1e-6);
+        let (_, g) = drawn_with(rhythmic(lowest - 4.0), &[], &[], &[]);
+        assert!(g.sheets[0].can_show, "the rhythm lifts it above the base");
+        // At some moment the rhythm lifts it above the lowest base vertex.
+        let lifted = (0..64).any(|n| {
+            let t = 100.0 * f64::from(n);
+            let r = &rhythmic(lowest - 4.0);
+            let phases = sheet::rhythm_phases(&r.rhythm_rates, t);
+            sheet::rhythm_grid(r, &phases).iter().any(|&o| o > 4.0)
+        });
+        assert!(lifted);
+        let (_, g) = drawn_with(rhythmic(lowest - 5.5), &[], &[], &[]);
+        assert!(!g.sheets[0].can_show, "beyond its rhythm bound");
+
+        // The same with agitation arriving later: a tile not drawn
+        // without it is drawn once an overlay agitates it, and not when
+        // that overlay is hidden.
+        let o = agitated(
+            overlay_tile(key, 255, 10, 200),
+            190,
+            60,
+            [90, -40, 7],
+            false,
+        );
+        let (_, g) = drawn_with(level(lowest - 1.0), &[], &[], &[]);
+        assert!(!g.sheets[0].can_show);
+        let (_, g) = drawn_with(level(lowest - 1.0), &[(2, o.clone())], &[(2, 1)], &[]);
+        let peak = crate::agitation::peak_height(f64::from(g.sheets[0].agitation_peak[0]));
+        assert!(peak > 1.0, "agitation bound {peak} m");
+        assert!(g.sheets[0].can_show);
+        let (_, g) = drawn_with(level(lowest - 1.0), &[(2, o)], &[(2, 1)], &[2]);
+        assert!(!g.sheets[0].can_show);
+
+        // Not present anywhere: not drawn, however high.
+        let mut absent = level(lowest + 100.0);
+        absent.presence = vec![0; VERTEX_COUNT];
+        absent.parent_presence = vec![0; overlay::PARENT_COUNT];
+        let (_, g) = drawn_with(absent, &[], &[], &[]);
+        assert!(!g.sheets[0].can_show);
+    }
+
     /// A targeted overlay changes its sheet's material and not the
     /// base's; an untargeted one changes only the base's; hiding the
     /// overlay restores the calm sheet (`rendering.md` section 7 item 13).
@@ -5093,7 +5458,8 @@ pub(crate) mod tests {
         let level = 14;
         let side = 1u32 << level;
         let key = SurfaceKey::new(FRAME, 4, level, side / 3, side / 5).unwrap();
-        let (_, g) = drawn_with(sheet_tile(key, SheetShape::Level(40.0)), &[], &[], &[]);
+        // Above the base everywhere, so drawn.
+        let (_, g) = drawn_with(sheet_tile(key, SheetShape::Level(400.0)), &[], &[], &[]);
         let mut m = (*g.sheets[0]).clone();
         let h = 0.7;
         m.agitation = vec![
@@ -5266,6 +5632,8 @@ pub(crate) mod far_albedo_tests {
             };
             s.complete_layers(key, Ok(d), false);
         }
+        // The sheet meshes are built off the frame thread.
+        s.build_now();
     }
 
     /// The dark base, the bright overlay over half of it (faces 0 to 2),
@@ -5318,8 +5686,10 @@ pub(crate) mod far_albedo_tests {
         for b in base {
             assert!((b - f64::from(DARK) / 255.0).abs() < 1e-6, "{base:?}");
         }
-        // Showing them again gives the mean back.
+        // Showing them again gives the mean back, once the sheet meshes
+        // are built off the frame thread.
         s.set_hidden_layers(BTreeSet::new());
+        s.build_now();
         assert_eq!(s.far_albedo(FRAME), Some(mean));
         // Hiding the base too leaves nothing drawn: the cell stands in.
         s.set_hidden_layers([BASE].into());

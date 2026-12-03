@@ -73,6 +73,31 @@ pub fn rhythms_of(t: &SheetTile) -> Option<Arc<SheetRhythms>> {
     }))
 }
 
+/// The most the rhythms of `t` can add to its top anywhere in the tile,
+/// own or the parent's, meters, at any time: for each rhythm the
+/// magnitude `sqrt(a^2 + b^2)` of its two coefficients (the largest value
+/// of `a cos x + b sin x`), summed over the rhythms, the largest over the
+/// stored points of the tile's rhythm grid and the parent's
+/// (`matter-format.md` 13.4). Bilinear interpolation between stored
+/// points never exceeds them, so no vertex moves farther. Zero without
+/// rhythms.
+pub fn largest_offset(t: &SheetTile) -> f64 {
+    fn largest(terms: &[sheet::RhythmTerms]) -> f64 {
+        let n = terms.first().map_or(0, |r| r.cos.len());
+        (0..n)
+            .map(|p| {
+                (terms.iter())
+                    .map(|r| {
+                        let (a, b) = (f64::from(r.cos[p]), f64::from(r.sin[p]));
+                        (a * a + b * b).sqrt()
+                    })
+                    .sum::<f64>()
+            })
+            .fold(0.0, f64::max)
+    }
+    largest(&t.rhythm_terms).max(largest(&t.parent_rhythm_terms))
+}
+
 /// A layer's span time, seconds, at universe time `universe_seconds`
 /// (seconds since the origin) for a space whose origin is
 /// `origin_utc_ms` (`matter-format.md` 13.4, `client-compute.md` 2.3):
@@ -212,7 +237,9 @@ impl Rhythms {
         let mut computed = 0;
         let mut any = false;
         for (n, t) in tiles.iter_mut().enumerate() {
-            if !t.geometry.sheets.iter().any(|m| m.rhythms.is_some()) {
+            // A mesh that cannot show is not drawn and needs no grids,
+            // even with rhythms (its rhythms cannot lift it into view).
+            if !(t.geometry.sheets.iter()).any(|m| m.can_show && m.rhythms.is_some()) {
                 continue;
             }
             let g = Arc::clone(&t.geometry);
@@ -221,7 +248,7 @@ impl Rhythms {
             let lag = lag(n);
             t.rhythms = (g.sheets.iter())
                 .map(|m| {
-                    let r = m.rhythms.as_ref()?;
+                    let r = m.rhythms.as_ref().filter(|_| m.can_show)?;
                     let at = time(key.frame_id, m.layer);
                     let entry = self.last.entry((key, m.layer)).or_insert_with(|| Kept {
                         seen: tick,

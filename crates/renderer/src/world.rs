@@ -1460,8 +1460,9 @@ impl World {
             .collect();
         // Rhythms at the time each frame is seen (`rendering.md` section 7
         // item 12); nothing at all for a view without them.
-        let rhythmic =
-            |t: &crate::tiles::TileDrawInfo| t.geometry.sheets.iter().any(|m| m.rhythms.is_some());
+        let rhythmic = |t: &crate::tiles::TileDrawInfo| {
+            (t.geometry.sheets.iter()).any(|m| m.can_show && m.rhythms.is_some())
+        };
         if tiles.iter().any(rhythmic) || self.rhythms.holds_any() {
             let origin = seen.origin_utc_ms();
             let uses_origin = &self.uses_origin;
@@ -1498,7 +1499,8 @@ impl World {
         // the frame is seen (`rendering.md` section 7 item 13); nothing for
         // a view without agitated sheets.
         let agitated = |t: &crate::tiles::TileDrawInfo| {
-            (t.geometry.sheets.iter()).any(|m| !m.agitation.is_empty() && m.displaces())
+            (t.geometry.sheets.iter())
+                .any(|m| m.can_show && !m.agitation.is_empty() && m.displaces())
         };
         if tiles.iter().any(agitated) {
             let mut bands: BTreeMap<(u64, [u64; 3]), Arc<crate::agitation::Bands>> =
@@ -1876,7 +1878,10 @@ mod tests {
         for a in base {
             assert!((a - f64::from(t::DARK) / 255.0).abs() < 1e-6, "{base:?}");
         }
+        // Showing them again: the sheet meshes are built off the frame
+        // thread.
         w.set_hidden_layers(Default::default());
+        w.surfaces.build_now();
         assert_eq!(w.far_field_cell(t::FRAME), Some(shown));
     }
 
