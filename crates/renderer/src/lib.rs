@@ -99,6 +99,7 @@ pub mod controls;
 pub mod directions;
 pub mod extract;
 pub mod farfield;
+pub mod inside;
 pub mod layers;
 pub mod light;
 #[cfg(feature = "memory-report")]

@@ -161,6 +161,10 @@ pub struct Scene {
     pub near: f32,
     /// Vertical field of view, radians.
     pub fov_y: f32,
+    /// The sheet the camera is inside and what its matter adds, `None`
+    /// outside every sheet ([`crate::inside`], `rendering.md` section 7
+    /// item 14).
+    pub inside: Option<crate::inside::InsideView>,
 }
 
 /// How surface meshes are drawn. The debug modes show the meshes the
@@ -306,6 +310,7 @@ pub fn build_scene(system: &FrameSystem, camera: &Camera, aspect: f64) -> Scene 
         view_rotation,
         near: near_plane(in_camera_axes, aspect, camera.fov_y) as f32,
         fov_y: camera.fov_y as f32,
+        inside: None,
     }
 }
 
@@ -411,6 +416,10 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
     });
     scene.sprites = draw.sprites.clone();
     scene.lights = draw.lights.clone();
+    scene.inside = crate::inside::view(&scene.tiles, &scene.lights, |frame| {
+        let c = camera_in(system, camera, frame);
+        [c.x, c.y, c.z]
+    });
     if nearest.is_finite() {
         let near = (nearest * NEAR_FRACTION).max(MIN_NEAR) as f32;
         scene.near = scene.near.min(near);

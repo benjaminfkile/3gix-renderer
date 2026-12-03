@@ -29,7 +29,9 @@
 // under shown sheets is drawn by vs_tile_below and fs_tile_below: the
 // rule below with E' for E; its emission is not reduced (the sheets above
 // multiply it by T(s_v) when they are drawn). A tile without shown sheets
-// is drawn by vs_tile and fs_surface exactly as before.
+// is drawn by vs_tile and fs_surface exactly as before. While the camera
+// is inside a sheet, its top is also drawn from beneath by fs_sheet_beneath
+// (depth only) for shaders/inside.wgsl.
 //
 // Radiance leaving a surface point toward the camera, per band:
 //
@@ -545,6 +547,17 @@ fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     let color = opacity * in.emission
         + lit(in.rel, n, in.roughness, diffuse, in.mirror, in.depth_above);
     return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
+}
+
+// A sheet's top seen from beneath while the camera is inside the sheet
+// (src/inside.rs, shaders/inside.wgsl): depth only, into a target of its
+// own, where the sheet is present. No mirror term: what is beyond the
+// top passes, dimmed by the path to the top.
+@fragment
+fn fs_sheet_beneath(in: SheetOut) {
+    if in.presence < 0.5 {
+        discard;
+    }
 }
 
 struct TileBelowIn {

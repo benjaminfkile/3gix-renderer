@@ -504,6 +504,7 @@ mod tests {
             view_rotation: view,
             near: 1.0,
             fov_y: 1.0,
+            inside: None,
         }
     }
 
