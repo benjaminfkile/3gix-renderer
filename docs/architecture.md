@@ -69,6 +69,7 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `app` | Desktop window loop and the headless run; the window is a consumer of `api`, driving each tick through it | |
 | `memory` | The memory report, `memory-report` feature only: counting allocator, decode timings, the report types | |
 | `redraw` | Whether a scene differs visibly from the last one drawn | `rendering.md` 4 |
+| `agitation` | The agitation pattern: CPU reference, uniforms, displacement bounds | `rendering.md` 7.13 |
 | `web` | The browser build: canvas loop, `fetch` and `WebSocket` hub client, the Cache API cache, the Web Worker driver, the browser fetcher, the `Renderer` class (the web binding of `docs/api.md`) | `space-model.md` 2 and 10, `client-compute.md` 4 and 6 |
 
 Shaders: `src/shaders/surface.wgsl` (lit surfaces), `src/shaders/volume.wgsl`
@@ -615,12 +616,15 @@ hiding exactly as an overlay of the base. On a fluid sheet the same
 overlays give per vertex the agitation (`SheetMesh::agitation`,
 `gx_core::overlay::composite_agitation`; the direction is its part along
 the top, normalized, or zero for none; empty for a solid sheet or where
-no overlay gives height). The top is not moved yet: the sheet's vertex
-roughness sent to the GPU is the mirror reflection's,
+no overlay gives height). The agitation pattern (below, "The agitation
+pattern") moves the top by the bands the tile's quads can carry; the
+sheet's vertex roughness sent to the GPU is the mirror reflection's,
 `SheetMesh::mirror_roughness`, which widens the GGX `alpha = r^2` by the
-pattern's root mean square slope, `alpha' = min(1, sqrt(alpha^2 +
-(q h / L)^2))` with `q = 2 pi` (`sheet_mesh::SLOPE_TO_ALPHA`, derived in
-its docs). Checked headless by `tests/sheets_agitated.rs`.
+root mean square slope of the share of the height in the bands not
+displaced, `alpha' = min(1, sqrt(alpha^2 + (q h_f / L)^2))` with `q = 2
+pi` (`sheet_mesh::SLOPE_TO_ALPHA`, derived in its docs) and `h_f` that
+share (`agitation::undisplaced_height`). Checked headless by
+`tests/sheets_agitated.rs`.
 Each shown sheet of a built tile becomes its own mesh on the tile's
 vertex grid (`sheet_mesh::with_sheets`, `rendering.md` 7.9): positions
 from its top over the base tile's reference ellipsoid by the core
@@ -794,6 +798,92 @@ wanted built for `tiles::BUILT_GRACE_SECONDS` (2 s) goes back to compact.
    surface pass into a float target, the volume pass, the sprite pass,
    the exposure (automatic, or fixed with `--exposure-stops`), the tone
    curve, then markers, lines, and the overlay.
+
+## The agitation pattern
+
+`rendering.md` section 7 item 13, `matter-format.md` section 12.3. The
+shape the renderer gives an agitated fluid sheet's top: one continuous
+function of the position `p` in frame coordinates (meters) and the
+universe time `t` (seconds) shown, so nothing changes at a tile edge, a
+level change, a face edge, or when the anchor moves. The reference is
+`src/agitation.rs` (`agitation::height`, in `f64`); `pattern` in
+`shaders/surface.wgsl` is the same function in `f32` through the
+anchor's split, and `agitation::at_anchor` is that path on the CPU,
+which `tests/agitation_pattern.rs` compares the shader against.
+
+Per vertex the agitation is the composited overlays' height `h`, length
+`L`, and unit direction `u` along the top (zero for none). The frame's
+gravity `g` is one value per frame: the magnitude of
+`gx_core::gravity::acceleration_at` with the frame's own mass at its
+origin, at the point `(a, 0, 0)` of its reference ellipsoid of radius `a`
+(`agitation::frame_gravity`).
+
+1. **Bands.** Band `j` is a lattice of cell size `2^j` meters. With
+   `l = log2 L`, `j0 = floor(l)`, `f = l - j0`, a vertex uses the bands
+   `j0 - 1`, `j0`, `j0 + 1` with weights `c = ((1 - f) / 2, (1 - f) + f
+   / 2, f)` (`agitation::band_weights`) and amplitudes `h c_k / (|c|
+   N)`, `N = 0.2699` the root mean square of one band of noise
+   (`agitation::NOISE_RMS`), so the pattern's root mean square height is
+   `h`. The uniforms carry bands `-5 ..= 14` (`J_LOW`, `BANDS`), which
+   every length a code gives uses.
+2. **Lattice axes.** Positions and directions are first turned by a
+   fixed rotation (`agitation::TURN`, `AGIT_TURN`), so no level top in
+   frame axes lies along a lattice plane.
+3. **Noise.** Gradient noise over the lattice: at cell `c` and fraction
+   `x` (each in `0 ..= 1`), the eight corners' gradients dotted with the
+   offsets from them, blended by the fade `6x^5 - 15x^4 + 10x^3`. A
+   corner's gradient is one of the twelve `(+-1, +-1, 0)` and its
+   permutations, picked by `hash % 12` from the hash of the band and the
+   corner, each axis taken modulo 4096 (`agitation::cell_hash`, the 32
+   bit `hash` of `agitation::hash`), so every band repeats every 4096
+   cells per axis.
+4. **Travel and two phases.** `s = gx_core::overlay::agitation_speed(g,
+   2^j)` and the window `W = 8 2^j / s`. Phase `k` (0 or 1) runs on
+   `t_k = t + k W / 2`: window `n_k = floor(t_k / W)`, `tau_k = t_k - n_k
+   W`. Each phase is the noise at `p / 2^j - u s tau_k / 2^j + o(n_k, j,
+   k)`, with `o` a lattice offset of three whole cells from the hash of
+   the window's index (`agitation::window_offset`), so the pattern does
+   not repeat from one window to the next. They blend with `w_a =
+   sin^2(pi tau_0 / W)`, `w_b = 1 - w_a`, divided by `sqrt(w_a^2 +
+   w_b^2)`: a phase weighs zero where it restarts, and the root mean
+   square is kept.
+5. **Precision.** Per band and phase the CPU splits the anchor's lattice
+   position in `f64` into a whole cell plus the window's offset, modulo
+   4096, and a fraction, and sends them with the travel `s tau / 2^j` and
+   `w_a` as uniforms (`agitation::Bands`, 60 `vec4` after the rhythms in
+   the `Rhythm` uniform, one entry per sheet mesh with rhythms or
+   displaced agitation). The shader adds the anchor-relative position
+   over `2^j`. The same point gives the same pattern before and after an
+   anchor move.
+6. **Displacement.** A band moves the top when its cell is at least 4
+   quads of the tile long: from `agitation::displaced_from` of the
+   level's nominal quad length (`agitation::quad_length`), own and the
+   parent's (one band coarser), so tiles of one level agree. In
+   `vs_sheet` the vertex moves along the reference ellipsoid's normal by
+   the displaced bands at its stored position; the morph target moves by
+   the mean of the moves at the parent's two vertices whose mean it is
+   (`agitation::moved` is the reference), so a vertex shared by two tiles
+   of any levels moves alike in both. The normal follows the moved top:
+   the stored normal tilted by the pattern's slope along two tangents, by
+   forward differences of step `2^j_min / 16` (`agit_normal`,
+   `agitation::normal_at_anchor`). The thickness grows by the move where
+   the sheet has matter. Finer bands only widen the roughness (above).
+   Presence, the stored top, and the camera are never moved.
+7. **Redraw.** While the displaced bands can move a drawn vertex by a
+   quarter pixel or more between two frames (`redraw::agitation_moved`,
+   bounded by `agitation::largest_move`), frames are drawn; the world
+   attaches uniforms only to tiles with a displacing mesh, so a view where
+   no band is displaced carries no pattern and rests.
+
+A mesh whose top the pattern moves is drawn by pipelines of its own
+(`vs_sheet_agitated`, `render::gpu`); every other sheet mesh is drawn by
+`vs_sheet`, which holds none of the pattern, and a frame without such
+meshes uploads no pattern uniforms, so a frame without agitation, or
+without sheets, does the work it did before. `vs_sheet_agitated`
+evaluates the morph target's moves only where the morph uses them (`k >
+0`) and the own normal only where `k < 1`. `tests/agitation_cost.rs`
+times a view full of agitated tiles against the same view calm and
+without the sheet.
 
 ## The depth transition rule
 

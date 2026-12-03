@@ -413,6 +413,50 @@ pub fn at_anchor(
     sum
 }
 
+/// The unit normal of a top of unit normal `n` moved by the pattern
+/// along it, at `rel` relative to the anchor of `bands`, where the
+/// pattern is `h0`: `n` tilted by the pattern's gradient along the top,
+/// by forward differences of step `2^j_min / 16` along two tangents, in
+/// `f32` as `agit_normal` in the shader (the path both builds take; the
+/// arguments as [`at_anchor`]).
+#[allow(clippy::too_many_arguments)]
+pub fn normal_at_anchor(
+    bands: &Bands,
+    rel: [f32; 3],
+    n: [f32; 3],
+    h: f32,
+    length: f32,
+    u: [f32; 3],
+    j_min: i32,
+    h0: f32,
+) -> [f32; 3] {
+    let unit = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        v.map(|x| x / l)
+    };
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let delta = (j_min as f32).exp2() / 16.0;
+    let side = if n[0].abs() > 0.7 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let t1 = unit(cross(n, side));
+    let t2 = cross(n, t1);
+    let slope = |t: [f32; 3]| {
+        let q: [f32; 3] = core::array::from_fn(|k| rel[k] + delta * t[k]);
+        (at_anchor(bands, q, h, length, u, j_min) - h0) / delta
+    };
+    let (g1, g2) = (slope(t1), slope(t2));
+    unit(core::array::from_fn(|k| n[k] - g1 * t1[k] - g2 * t2[k]))
+}
+
 /// A bound on the distance, meters, the displaced bands of a top with
 /// agitation heights up to `h_max` and lengths up to `l_max` can move a
 /// vertex over `dt` seconds under gravity `g`, displacing bands `j >=
