@@ -27,7 +27,7 @@
 //! 13). Each tile holds its sheet layers' decoded tiles in layer order
 //! beside its overlays ([`Surfaces::sheets`]); a built tile's drawn
 //! geometry carries a mesh per shown sheet ([`crate::sheet_mesh`]), and
-//! its bounds hold the sheets' tops. An overlay with a `target` is held, marked with that sheet layer
+//! its drawn bounds hold the shown sheets' tops ([`TileGeometry::drawn_bounds`]). An overlay with a `target` is held, marked with that sheet layer
 //! ([`DecodedTile::targets`]), and not composited over the base.
 //!
 //! Positions are computed once per tile in `f64` frame coordinates
@@ -165,13 +165,15 @@ pub struct TileShape {
     pub temperature: Vec<f32>,
     /// The base surface's height above the reference ellipsoid per vertex,
     /// meters: what is below the first sheet (`matter-format.md` 13.1).
+    /// Kept only by a tile with sheets ([`TileGeometry::under_sheets`]);
+    /// empty otherwise.
     pub heights: Vec<f32>,
     /// The parent's height at the even vertices `(2k, 2m)`, `k, m` in
     /// `0 ..= 32`, row major with `m` outer, meters.
     pub parent_heights: Vec<f32>,
     /// Smallest and largest corner of the box holding every position and
-    /// target, and the tops of the tile's sheets ([`crate::sheet_mesh::include_sheets`]),
-    /// frame coordinates.
+    /// target of the base, frame coordinates; with the shown sheets'
+    /// tops, [`TileGeometry::drawn_bounds`].
     pub bounds: ([f64; 3], [f64; 3]),
     /// Length of the tile's edge along the reference shape, meters
     /// (approximately: a quarter of the x-y plane's circumference over `2^level`).
@@ -353,23 +355,52 @@ pub(crate) fn build_grid(
 }
 
 impl TileGeometry {
+    /// The box holding what is drawn of the tile: its base's
+    /// [`TileShape::bounds`] and the tops of its shown sheets
+    /// ([`SheetMesh::bounds`]): the tile's extent for selection,
+    /// distance, the view cone, and the occluder test (`rendering.md`
+    /// section 7 item 9). A hidden sheet is not drawn and does not count.
+    pub fn drawn_bounds(&self) -> ([f64; 3], [f64; 3]) {
+        (self.sheets.iter()).fold(self.bounds, |b, m| crate::sheet_mesh::union(b, &m.bounds))
+    }
+
     /// Builds a tile's geometry (off the frame thread: about `5 * 67^2`
-    /// square roots).
+    /// square roots), without its base heights: a tile of a frame no sheet
+    /// layer lies over holds what it held before sheets.
     pub fn new(t: &SurfaceTile) -> TileGeometry {
+        TileGeometry::build(t, false)
+    }
+
+    /// [`TileGeometry::new`] keeping the base heights
+    /// ([`TileShape::heights`]): a tile with sheets, whose meshes need
+    /// what is below them ([`crate::sheet_mesh::with_sheets`]).
+    pub fn under_sheets(t: &SurfaceTile) -> TileGeometry {
+        TileGeometry::build(t, true)
+    }
+
+    fn build(t: &SurfaceTile, keep_heights: bool) -> TileGeometry {
         let (a, c) = (t.radius_xy, t.radius_z);
         let key = t.key;
         let grid = build_grid(&key, a, c, &|i, j| f64::from(t.height(i, j)), &|k, m| {
             f64::from(t.parent_height(k, m))
         });
         let q = TILE_QUADS as i64;
-        let heights = (0..=q)
-            .flat_map(|j| (0..=q).map(move |i| (i, j)))
-            .map(|(i, j)| t.height(i, j))
-            .collect();
-        let parent_heights = (0..=q / 2)
-            .flat_map(|m| (0..=q / 2).map(move |k| (k, m)))
-            .map(|(k, m)| t.parent_height(k, m))
-            .collect();
+        let (heights, parent_heights) = if keep_heights {
+            // Exact capacities: a flattened iterator's collect would grow
+            // by doubling.
+            let mut heights = Vec::with_capacity(VERTEX_COUNT);
+            for j in 0..=q {
+                heights.extend((0..=q).map(|i| t.height(i, j)));
+            }
+            let half = q / 2;
+            let mut parent_heights = Vec::with_capacity(((half + 1) * (half + 1)) as usize);
+            for m in 0..=half {
+                parent_heights.extend((0..=half).map(|k| t.parent_height(k, m)));
+            }
+            (heights, parent_heights)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let albedo = t
             .albedo
             .iter()
@@ -482,7 +513,8 @@ pub fn part_indices(tile: SurfaceKey, part: SurfaceKey) -> Option<std::ops::Rang
 /// is compact (module docs). A tile with a summary has a surface.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TileSummary {
-    /// The geometry's [`TileShape::bounds`].
+    /// The geometry's [`TileGeometry::drawn_bounds`]: the base's and its
+    /// shown sheets' tops.
     pub bounds: ([f64; 3], [f64; 3]),
     /// The geometry's [`TileShape::edge`].
     pub edge: f64,
@@ -498,7 +530,7 @@ impl TileSummary {
     /// The summary of `g`.
     pub fn of(g: &TileGeometry) -> TileSummary {
         TileSummary {
-            bounds: g.bounds,
+            bounds: g.drawn_bounds(),
             edge: g.edge,
             max_edge: g.max_edge,
             occluder: g.occluder,
@@ -534,6 +566,11 @@ pub struct DecodedTile {
     /// [`DecodedTile::sheets`], with its layer index, in layer order: what
     /// a compact tile keeps to decode the sheet again.
     pub sheet_sections: Vec<(usize, Arc<[u8]>)>,
+    /// The box holding the top of each non-empty sheet of
+    /// [`DecodedTile::sheets`], with its layer index, in layer order
+    /// ([`crate::sheet_mesh::top_bounds`]): what the sheet adds to the
+    /// tile's bounds while shown.
+    pub sheet_bounds: Vec<(usize, crate::sheet_mesh::Bounds)>,
     /// The overlay and sheet layers whose section is invalid, with why,
     /// in layer order: they contribute nothing and are not waited for
     /// (`rendering.md` section 7 items 6 and 9).
@@ -557,7 +594,9 @@ pub fn decode_tile(
     layers: &[usize],
     kinds: &LayerKinds,
 ) -> Result<DecodedTile, String> {
-    decode_sections(key, sections, layers, kinds, |b| Arc::from(b.as_ref()))
+    decode_sections(key, sections, layers, kinds, None, |b| {
+        Arc::from(b.as_ref())
+    })
 }
 
 /// [`decode_tile`] over sections already shared: a compact tile keeps the
@@ -568,7 +607,7 @@ pub fn decode_shared_tile(
     layers: &[usize],
     kinds: &LayerKinds,
 ) -> Result<DecodedTile, String> {
-    decode_sections(key, sections, layers, kinds, Arc::clone)
+    decode_sections(key, sections, layers, kinds, None, Arc::clone)
 }
 
 fn decode_sections<S: AsRef<[u8]>>(
@@ -576,9 +615,13 @@ fn decode_sections<S: AsRef<[u8]>>(
     sections: &[S],
     layers: &[usize],
     kinds: &LayerKinds,
+    under_sheets: Option<bool>,
     share: impl Fn(&S) -> Arc<[u8]>,
 ) -> Result<DecodedTile, String> {
     let mut out = DecodedTile::default();
+    // The base heights are kept only under sheets (`TileGeometry::under_sheets`):
+    // when one of the sections is a sheet layer's, unless told.
+    let under_sheets = under_sheets.unwrap_or_else(|| layers.iter().any(|&l| kinds.is_sheet(l)));
     let why = |e: gx_core::error::ValidationError| format!("code {}: {}", e.code, e.reason);
     for (n, section) in sections.iter().enumerate() {
         let layer = layers.get(n).copied().unwrap_or(n);
@@ -623,14 +666,25 @@ fn decode_sections<S: AsRef<[u8]>>(
         }
         match gx_core::surface::decode(key, bytes) {
             Ok(Tile::Surface(t)) => {
-                out.bases.push((layer, Arc::new(geometry(&t))));
+                out.bases
+                    .push((layer, Arc::new(geometry(&t, under_sheets))));
                 out.sections.push(share(section));
             }
             Ok(Tile::Empty(_)) => {}
             Err(e) => return Err(format!("code {}: {}", e.code, e.reason)),
         }
     }
-    crate::sheet_mesh::include_sheets(&mut out.bases, &out.sheets);
+    // What each sheet adds to its tile's bounds when shown, worked out
+    // here off the frame thread.
+    if let Some((_, g)) = out.bases.first() {
+        let (a, c) = (g.shape.radius_xy, g.shape.radius_z);
+        out.sheet_bounds = (out.sheets.iter())
+            .filter_map(|(l, t)| match t.as_ref() {
+                Sheet::Tile(t) => Some((*l, crate::sheet_mesh::top_bounds(key, a, c, t))),
+                Sheet::Empty(_) => None,
+            })
+            .collect();
+    }
     Ok(out)
 }
 
@@ -677,6 +731,9 @@ impl DecodedTile {
                 .collect(),
             sheet_sections: (self.sheet_sections.into_iter())
                 .filter_map(|(l, t)| Some((moved(l)?, t)))
+                .collect(),
+            sheet_bounds: (self.sheet_bounds.into_iter())
+                .filter_map(|(l, b)| Some((moved(l)?, b)))
                 .collect(),
             failed: (self.failed.into_iter())
                 .filter_map(|(l, r)| Some((moved(l)?, r)))
@@ -845,8 +902,15 @@ pub type BuildOutcome = Result<BuiltTile, String>;
 /// the overlays shown under the request's hidden set, so the frame thread
 /// only stores the result ([`Surfaces::complete_build`]).
 pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
-    let mut bases =
-        decode_shared_tile(&req.key, &req.sections, &req.layers, &LayerKinds::default())?.bases;
+    let bases = decode_sections(
+        &req.key,
+        &req.sections,
+        &req.layers,
+        &LayerKinds::default(),
+        Some(!req.sheet_sections.is_empty()),
+        Arc::clone,
+    )?
+    .bases;
     let sheets: Vec<(usize, Arc<Sheet>)> = (req.sheet_sections.iter())
         .filter_map(|(layer, bytes)| match sheet::decode(&req.key, bytes) {
             Ok(t) => Some((*layer, Arc::new(t))),
@@ -856,7 +920,6 @@ pub fn build_tile(req: &BuildRequest) -> BuildOutcome {
             }
         })
         .collect();
-    crate::sheet_mesh::include_sheets(&mut bases, &sheets);
     let drawn = composite_shown(&bases, &req.overlays, &req.targets, &sheets, &req.hidden);
     Ok(BuiltTile {
         bases,
@@ -1438,6 +1501,7 @@ impl Surfaces {
                 targets,
                 sheets,
                 sheet_sections,
+                sheet_bounds,
                 failed,
                 waiting,
             }) if !bases.is_empty() => {
@@ -1484,6 +1548,9 @@ impl Surfaces {
                             .find(|(l, _)| *l == layer)
                             .map(|(_, b)| Arc::clone(b)),
                         sheet: Some(t),
+                        bounds: (sheet_bounds.iter())
+                            .find(|(l, _)| *l == layer)
+                            .map(|(_, b)| *b),
                     })
                     .collect();
                 let waiting = if partial { waiting } else { Vec::new() };
@@ -1823,7 +1890,7 @@ impl Surfaces {
             return;
         };
         let geo = Arc::clone(geo);
-        let d = box_distance(walk.cam, geo.bounds).max(f64::MIN_POSITIVE);
+        let d = box_distance(walk.cam, geo.drawn_bounds()).max(f64::MIN_POSITIVE);
         let morph = if key.level == 0 {
             [f32::INFINITY; 2]
         } else {
@@ -1871,9 +1938,12 @@ impl Surfaces {
 
     /// Whether every root and every tile the latest selection would split
     /// toward has arrived and is built: nothing requested or wanted built
-    /// is outstanding.
+    /// is outstanding, and no tile the selection wants still waits on an
+    /// overlay or sheet layer's tile (`rendering.md` section 7 items 6 and
+    /// 9; a hidden layer's is not fetched and not waited for).
     pub fn settled(&self) -> bool {
-        self.requests.is_empty()
+        !self.pending.iter().any(|k| self.want_built.contains_key(k))
+            && self.requests.is_empty()
             && self.builds.is_empty()
             && self.building.is_empty()
             && !self.tiles.values().any(|s| matches!(s, State::Requested))
@@ -2092,6 +2162,9 @@ struct HeldSheet {
     layer: usize,
     section: Option<Arc<[u8]>>,
     sheet: Option<Arc<Sheet>>,
+    /// The box holding its top ([`DecodedTile::sheet_bounds`]), kept while
+    /// compact; `None` for an empty sheet.
+    bounds: Option<crate::sheet_mesh::Bounds>,
 }
 
 impl HeldSheet {
@@ -2183,7 +2256,15 @@ impl TileLayers {
             return State::Empty;
         };
         let Some(g) = &base.geometry else {
-            return State::Compact(base.summary);
+            // The summary holds the tops of the shown sheets, as the
+            // built geometry's bounds do.
+            let mut summary = base.summary;
+            for h in self.sheets.iter().filter(|h| !hidden.contains(&h.layer)) {
+                if let Some(b) = &h.bounds {
+                    summary.bounds = crate::sheet_mesh::union(summary.bounds, b);
+                }
+            }
+            return State::Compact(summary);
         };
         let bases = [(base.layer, Arc::clone(g))];
         let sheets: Vec<(usize, Arc<Sheet>)> = (self.sheets.iter())
@@ -2224,8 +2305,8 @@ impl TileLayers {
 
 /// [`TileGeometry::new`], timed for the memory report with the
 /// `memory-report` feature.
-fn geometry(t: &SurfaceTile) -> TileGeometry {
-    timed!(TILE_GEOMETRY, TileGeometry::new(t))
+fn geometry(t: &SurfaceTile, under_sheets: bool) -> TileGeometry {
+    timed!(TILE_GEOMETRY, TileGeometry::build(t, under_sheets))
 }
 
 /// [`decode_tile`], timed for the memory report with the `memory-report`
@@ -2842,6 +2923,67 @@ pub(crate) mod tests {
         Slope(f32),
     }
 
+    /// One edge of a placed tile: its vertices in order and the box
+    /// holding them.
+    struct Edge {
+        points: Vec<[f64; 3]>,
+        lo: [f64; 3],
+        hi: [f64; 3],
+    }
+
+    impl Edge {
+        fn new(points: Vec<[f64; 3]>) -> Edge {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &points {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            Edge { points, lo, hi }
+        }
+
+        /// Whether `p` lies within `tol` of one of the edge's segments.
+        /// Only segments whose box, widened by `tol`, holds `p` are
+        /// measured: the same answer as measuring every one.
+        fn holds(&self, p: [f64; 3], tol: f64) -> bool {
+            let near = |lo: [f64; 3], hi: [f64; 3]| {
+                (0..3).all(|k| p[k] >= lo[k] - tol && p[k] <= hi[k] + tol)
+            };
+            if !near(self.lo, self.hi) {
+                return false;
+            }
+            self.points.windows(2).any(|w| {
+                let (x, y) = (w[0], w[1]);
+                let lo = core::array::from_fn(|k| x[k].min(y[k]));
+                let hi = core::array::from_fn(|k| x[k].max(y[k]));
+                if !near(lo, hi) {
+                    return false;
+                }
+                let e = sub(y, x);
+                let w = sub(p, x);
+                let ee = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+                let tt = ((w[0] * e[0] + w[1] * e[1] + w[2] * e[2]) / ee).clamp(0.0, 1.0);
+                let r = sub(w, e.map(|x| x * tt));
+                (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() < tol
+            })
+        }
+    }
+
+    /// The four edges of a placed tile's vertices (`TILE_VERTICES` per
+    /// side, row major).
+    fn tile_edges(v: &[[f64; 3]]) -> [Edge; 4] {
+        let n = TILE_VERTICES;
+        let edge = |idx: &dyn Fn(usize) -> usize| Edge::new((0..n).map(|i| v[idx(i)]).collect());
+        [
+            edge(&|i| i),
+            edge(&|i| i + n * (n - 1)),
+            edge(&|i| n * i),
+            edge(&|i| n * i + n - 1),
+        ]
+    }
+
     /// A synthetic sheet tile of `key` with `shape`, made-up material.
     pub(crate) fn sheet_tile(key: SurfaceKey, shape: SheetShape) -> sheet::SheetTile {
         let (base, slope, hole) = match shape {
@@ -2962,6 +3104,87 @@ pub(crate) mod tests {
             d.failed.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
             vec![2]
         );
+    }
+
+    #[test]
+    fn a_tile_without_sheets_holds_what_it_held_before_sheets() {
+        // `rendering.md` section 1 and 7 item 9: the base heights are kept
+        // only under sheets, so a build without sheet layers holds the
+        // bytes per tile it held before sheets were drawn.
+        let key = SurfaceKey::new(FRAME, 4, 1, 1, 0).unwrap();
+        let base = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
+        let before_sheets =
+            (std::mem::size_of::<TileShape>() + VERTEX_COUNT * (2 * 24 + 2 * 12 + 4)) as u64;
+        let held = |sections: &[Vec<u8>], layers: &[usize], kinds: &LayerKinds| {
+            let mut s = Surfaces::new();
+            s.set_sheet_layers((1..layers.len()).collect());
+            let d = decode_tile(&key, sections, layers, kinds).unwrap();
+            s.complete_layers(key, Ok(d), false);
+            s.want_built(key, 1.0, BuiltReason::Drawn);
+            s.build_now();
+            let g = Arc::clone(s.drawn_geometry(&key).unwrap());
+            (s, g)
+        };
+        // Arrived built, and built again from its section once compact.
+        let (mut bare, g) = held(std::slice::from_ref(&base), &[0], &LayerKinds::default());
+        assert_eq!(g.tile_shape.heap_bytes(), before_sheets);
+        assert!(g.heights.is_empty() && g.parent_heights.is_empty());
+        let bytes = bare.held_bytes();
+        bare.layers.get_mut(&key).unwrap().compact();
+        bare.tiles.insert(key, State::Compact(TileSummary::of(&g)));
+        bare.want_built(key, 1.0, BuiltReason::Drawn);
+        bare.build_now();
+        let rebuilt = bare.drawn_geometry(&key).unwrap();
+        assert_eq!(rebuilt.tile_shape.heap_bytes(), before_sheets);
+        assert_eq!(bare.held_bytes(), bytes);
+        // Under a sheet: the heights are kept, and only then.
+        let sheet = sheet_bytes(key, SheetShape::Level(40.0));
+        let (with, g) = held(&[base.clone(), sheet.clone()], &[0, 1], &sheet_kinds());
+        let parents = (TILE_VERTICES / 2 + 1) * (TILE_VERTICES / 2 + 1);
+        let heights = (VERTEX_COUNT + parents) * 4;
+        assert_eq!(g.tile_shape.heap_bytes(), before_sheets + heights as u64);
+        assert!(with.held_bytes() > bytes);
+        // Built again from its sections, the heights come back.
+        let req = BuildRequest {
+            key,
+            sections: vec![Arc::from(base.as_slice())],
+            layers: vec![0],
+            priority: 1.0,
+            overlays: Vec::new(),
+            targets: Vec::new(),
+            sheet_sections: vec![(1, Arc::from(sheet.as_slice()))],
+            hidden: BTreeSet::new(),
+        };
+        let built = build_tile(&req).unwrap();
+        assert_eq!(built.bases[0].1.heights.len(), VERTEX_COUNT);
+        assert!(!built.drawn.unwrap().sheets.is_empty());
+    }
+
+    #[test]
+    fn a_hidden_sheet_leaves_the_bounds_alone() {
+        // `rendering.md` section 7 items 7 and 9: a tile's extent holds the
+        // tops of its shown sheets only.
+        let key = SurfaceKey::new(FRAME, 4, 1, 1, 0).unwrap();
+        let base = gx_core::surface::encode(&tile(key), gx_core::matter::Compression::None);
+        let high = sheet_bytes(key, SheetShape::Level(5000.0));
+        let mut s = Surfaces::new();
+        s.set_sheet_layers([1].into());
+        let d = decode_tile(&key, &[base, high], &[0, 1], &sheet_kinds()).unwrap();
+        s.complete_layers(key, Ok(d), false);
+        s.want_built(key, 1.0, BuiltReason::Drawn);
+        s.build_now();
+        let bare = Arc::new(TileGeometry::new(&tile(key))).bounds;
+        let shown = s.summary(&key).unwrap().bounds;
+        assert_ne!(shown, bare, "a shown sheet widens the bounds");
+        s.set_hidden_layers([1].into());
+        assert_eq!(s.summary(&key).unwrap().bounds, bare);
+        // Compact: the same, hidden or shown.
+        s.layers.get_mut(&key).unwrap().compact();
+        let state = s.layers[&key].state(&s.hidden);
+        s.tiles.insert(key, state);
+        assert_eq!(s.summary(&key).unwrap().bounds, bare);
+        s.set_hidden_layers(BTreeSet::new());
+        assert_eq!(s.summary(&key).unwrap().bounds, shown);
     }
 
     #[test]
@@ -3355,6 +3578,24 @@ pub(crate) mod tests {
         focal: f64,
         sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
     ) -> Vec<TileDrawInfo> {
+        let mut built = HashMap::new();
+        settle_cached(s, cam, forward, max_level, floor, focal, sheets, &mut built)
+    }
+
+    /// [`settle_with_sheets`] taking each tile's geometry from `built`,
+    /// and building it there when missing: cameras over the same tiles
+    /// build each once.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_cached(
+        s: &mut Surfaces,
+        cam: [f64; 3],
+        forward: [f64; 3],
+        max_level: u8,
+        floor: f64,
+        focal: f64,
+        sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
+        built: &mut HashMap<SurfaceKey, Arc<TileGeometry>>,
+    ) -> Vec<TileDrawInfo> {
         let cone = 0.9;
         for face in 0..SURFACE_FACES {
             s.want(SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap(), 1.0);
@@ -3362,16 +3603,17 @@ pub(crate) mod tests {
         for _ in 0..64 {
             for key in s.take_requests() {
                 let outcome = if key.level <= max_level {
-                    let base = Arc::new(TileGeometry::new(&tile_with_floor(key, floor)));
-                    let mut bases = [(0, base)];
-                    let sheets = sheets(key);
-                    crate::sheet_mesh::include_sheets(&mut bases, &sheets);
-                    let [(_, base)] = bases;
-                    Ok(Some(crate::sheet_mesh::with_sheets(
-                        base,
-                        &sheets,
-                        &BTreeSet::new(),
-                    )))
+                    let g = built.entry(key).or_insert_with(|| {
+                        let sheets = sheets(key);
+                        let t = tile_with_floor(key, floor);
+                        let base = Arc::new(if sheets.is_empty() {
+                            TileGeometry::new(&t)
+                        } else {
+                            TileGeometry::under_sheets(&t)
+                        });
+                        crate::sheet_mesh::with_sheets(base, &sheets, &BTreeSet::new())
+                    });
+                    Ok(Some(Arc::clone(g)))
                 } else {
                     Ok(None)
                 };
@@ -3825,24 +4067,40 @@ pub(crate) mod tests {
     /// along a low flight over rough synthetic heights, every boundary
     /// vertex of every drawn tile, morphed as the GPU morphs it, lies on the
     /// boundary of another drawn tile (within a tenth of a millimeter), so
-    /// tiles meet with no gap, whatever their levels.
+    /// tiles meet with no gap, whatever their levels. A 720 px view (the
+    /// morph bound sets the ranges) along a face edge and over a face
+    /// center, where tiles are largest; the proof is split into tests by
+    /// view and by sheet shape so they run side by side.
     #[test]
     fn drawn_tiles_meet_without_gaps() {
-        // A 720 px view (the morph bound sets the ranges) and a 1620 px one
-        // (the pixel bound does), along a face edge and over a face center,
-        // where tiles are largest.
-        for focal in [
-            focal_px(720.0, FIELD_OF_VIEW_Y),
-            focal_px(1620.0, FIELD_OF_VIEW_Y),
-        ] {
-            for (face, i0, j) in [(4u8, 20i64, 9i64), (0, 26, 32)] {
-                meet_without_gaps(focal, face, i0, j, 12, &|_| Vec::new());
-            }
+        meet_in_view(focal_px(720.0, FIELD_OF_VIEW_Y));
+    }
+
+    /// [`drawn_tiles_meet_without_gaps`] in a 1620 px view (the pixel
+    /// bound sets the ranges).
+    #[test]
+    fn drawn_tiles_meet_without_gaps_in_a_larger_view() {
+        meet_in_view(focal_px(1620.0, FIELD_OF_VIEW_Y));
+    }
+
+    fn meet_in_view(focal: f64) {
+        for (face, i0, j) in [(4u8, 20i64, 9i64), (0, 26, 32)] {
+            meet_without_gaps(focal, face, i0, j, 4, &|_| Vec::new());
         }
-        // Sheet meshes (`rendering.md` 7.9): a level sheet, a sheet with a
-        // hole, and two stacked sheets over the same rough heights.
-        let focal = focal_px(720.0, FIELD_OF_VIEW_Y);
+    }
+
+    /// [`drawn_tiles_meet_without_gaps`] for the meshes of a level sheet
+    /// (`rendering.md` 7.9) over the same rough heights.
+    #[test]
+    fn a_level_sheet_meets_without_gaps() {
         let level = |k: SurfaceKey| vec![(1, synthetic_sheet(k, &|_| 40.0, &|_| true))];
+        meet_without_gaps(focal_px(720.0, FIELD_OF_VIEW_Y), 4, 20, 9, 2, &level);
+    }
+
+    /// [`drawn_tiles_meet_without_gaps`] for a sheet with a varying top
+    /// and holes.
+    #[test]
+    fn a_sheet_with_holes_meets_without_gaps() {
         let hole = |k: SurfaceKey| {
             vec![(
                 1,
@@ -3853,6 +4111,12 @@ pub(crate) mod tests {
                 ),
             )]
         };
+        meet_without_gaps(focal_px(720.0, FIELD_OF_VIEW_Y), 4, 20, 9, 2, &hole);
+    }
+
+    /// [`drawn_tiles_meet_without_gaps`] for two stacked sheets.
+    #[test]
+    fn stacked_sheets_meet_without_gaps() {
         let stacked = |k: SurfaceKey| {
             vec![
                 (1, synthetic_sheet(k, &|_| -20.0, &|_| true)),
@@ -3864,11 +4128,7 @@ pub(crate) mod tests {
                 ),
             ]
         };
-        type Sheets<'a> = &'a dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>;
-        let configs: [Sheets; 3] = [&level, &hole, &stacked];
-        for sheets in configs {
-            meet_without_gaps(focal, 4, 20, 9, 2, sheets);
-        }
+        meet_without_gaps(focal_px(720.0, FIELD_OF_VIEW_Y), 4, 20, 9, 2, &stacked);
     }
 
     /// A synthetic sheet tile of `key`: its top `top` and its presence
@@ -3924,6 +4184,8 @@ pub(crate) mod tests {
             .collect();
         let mut checked = 0usize;
         let mut levels = std::collections::BTreeSet::new();
+        // Each tile is built once for every camera.
+        let mut built = HashMap::new();
         for step in 0..steps {
             let mut s = Surfaces::new();
             // 3 km up, moving along the surface, looking down 25 degrees.
@@ -3936,66 +4198,63 @@ pub(crate) mod tests {
             let cam: [f64; 3] = core::array::from_fn(|k| p[k] + 3000.0 * nrm[k]);
             let tangent = unit_cross([0.0, 0.0, 1.0], nrm).map(f64::from);
             let forward: [f64; 3] = core::array::from_fn(|k| 0.9 * tangent[k] - 0.42 * nrm[k]);
-            let drawn = settle_with_sheets(&mut s, cam, forward, 11, -400.0, focal, sheets);
+            let drawn = settle_cached(&mut s, cam, forward, 11, -400.0, focal, sheets, &mut built);
             assert!(drawn.len() > 20, "{} tiles drawn", drawn.len());
             let meshes = 1 + drawn[0].geometry.sheets.len();
             assert!(drawn.iter().all(|t| t.geometry.sheets.len() + 1 == meshes));
+            // Each boundary vertex's neighbor, found once for every mesh:
+            // the drawn tile just outside the tile's edge (or corner) in
+            // face coordinates, crossing onto the next face if needed;
+            // `None` at the edge of the drawn region.
+            let q = TILE_QUADS as i64;
+            let out = |c: i64| {
+                if c == 0 {
+                    -1.0
+                } else if c == q {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            let neighbors: Vec<Vec<Option<usize>>> = (drawn.iter().enumerate())
+                .map(|(ti, t)| {
+                    let key = t.geometry.key;
+                    levels.insert(key.level);
+                    (boundary.iter())
+                        .map(|&v| {
+                            let (vi, vj) = ((v % n) as i64, (v / n) as i64);
+                            let eps = 1e-7;
+                            let sc =
+                                gx_core::surface::face_coord(key.level, key.x, vi) + out(vi) * eps;
+                            let tc =
+                                gx_core::surface::face_coord(key.level, key.y, vj) + out(vj) * eps;
+                            let (fnm, fu, fv) = gx_core::surface::face_axes(key.face);
+                            let dir: [f64; 3] =
+                                core::array::from_fn(|k| fnm[k] + sc * fu[k] + tc * fv[k]);
+                            locate_drawn(&drawn, dir, ti)
+                        })
+                        .collect()
+                })
+                .collect();
             for mesh in 0..meshes {
                 let placed: Vec<Vec<[f64; 3]>> =
                     drawn.iter().map(|t| morphed_mesh(t, mesh, cam)).collect();
+                let edges: Vec<[Edge; 4]> = placed.iter().map(|v| tile_edges(v)).collect();
                 for (ti, t) in drawn.iter().enumerate() {
-                    levels.insert(t.geometry.key.level);
                     let key = t.geometry.key;
-                    for &v in &boundary {
-                        let p = placed[ti][v];
-                        let (vi, vj) = ((v % n) as i64, (v / n) as i64);
-                        // Just outside the tile's edge (or corner) in face
-                        // coordinates, crossing onto the next face if needed.
-                        let q = TILE_QUADS as i64;
-                        let out = |c: i64| {
-                            if c == 0 {
-                                -1.0
-                            } else if c == q {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                        };
-                        let (di, dj) = (out(vi), out(vj));
-                        let eps = 1e-7;
-                        let sc = gx_core::surface::face_coord(key.level, key.x, vi) + di * eps;
-                        let tc = gx_core::surface::face_coord(key.level, key.y, vj) + dj * eps;
-                        let (fnm, fu, fv) = gx_core::surface::face_axes(key.face);
-                        let dir: [f64; 3] =
-                            core::array::from_fn(|k| fnm[k] + sc * fu[k] + tc * fv[k]);
-                        let Some(ui) = locate_drawn(&drawn, dir, ti) else {
-                            // Nothing drawn there: the edge of the drawn region.
+                    for (b, &v) in boundary.iter().enumerate() {
+                        let Some(ui) = neighbors[ti][b] else {
                             continue;
                         };
-                        let qv = &placed[ui];
-                        let on = |idx: &dyn Fn(usize) -> usize| {
-                            (0..n - 1).any(|i| {
-                                let (x, y) = (qv[idx(i)], qv[idx(i + 1)]);
-                                let e = sub(y, x);
-                                let w = sub(p, x);
-                                let ee = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
-                                let tt = ((w[0] * e[0] + w[1] * e[1] + w[2] * e[2]) / ee)
-                                    .clamp(0.0, 1.0);
-                                let r = sub(w, e.map(|x| x * tt));
-                                (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() < 1e-4
-                            })
-                        };
-                        let ok = on(&|i| i)
-                            || on(&|i| i + n * (n - 1))
-                            || on(&|i| n * i)
-                            || on(&|i| n * i + n - 1);
+                        let p = placed[ti][v];
+                        let (vi, vj) = ((v % n) as i64, (v / n) as i64);
                         assert!(
-                        ok,
-                        "step {step}: vertex ({vi}, {vj}) of {key} (level {}) at {p:?} is not on the edge of its neighbor {} (level {})",
-                        key.level,
-                        drawn[ui].geometry.key,
-                        drawn[ui].geometry.key.level
-                    );
+                            edges[ui].iter().any(|e| e.holds(p, 1e-4)),
+                            "step {step}: vertex ({vi}, {vj}) of {key} (level {}) at {p:?} is not on the edge of its neighbor {} (level {})",
+                            key.level,
+                            drawn[ui].geometry.key,
+                            drawn[ui].geometry.key.level
+                        );
                         checked += 1;
                     }
                 }

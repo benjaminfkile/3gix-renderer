@@ -28,10 +28,14 @@
 //! [`SheetMesh::hidden_below`]). Nothing here knows what a sheet is.
 
 use crate::tiles::{build_grid, parent_corners, TileGeometry};
+use gx_core::key::SurfaceKey;
 use gx_core::sheet::{self, Sheet, SheetTile};
 use gx_core::surface::{vertex_position, TILE_QUADS, TILE_VERTICES, VERTEX_COUNT};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// A box in frame coordinates: its smallest and largest corner, meters.
+pub type Bounds = ([f64; 3], [f64; 3]);
 
 /// Even vertices per side of a tile's parent grid, `k` in `0 ..= 32`.
 const PARENT_SIDE: usize = TILE_VERTICES / 2 + 1;
@@ -67,6 +71,8 @@ pub struct SheetMesh {
     /// Whether this sheet is left out because a sheet above it hides it
     /// over the whole tile (`rendering.md` section 7 item 11).
     pub hidden_below: bool,
+    /// The box holding every position and target ([`top_bounds`]).
+    pub bounds: Bounds,
 }
 
 impl SheetMesh {
@@ -123,8 +129,13 @@ pub fn with_sheets(
     let q = TILE_QUADS as i64;
     // What is below the next sheet, at the vertices and at the parent's
     // even vertices.
+    // A tile decoded without its base heights (no sheet then) has the
+    // frame's lowest height below its sheets.
+    let floor = shape.shape.height_floor as f32;
     let mut below = shape.heights.clone();
+    below.resize(VERTEX_COUNT, floor);
     let mut parent_below = shape.parent_heights.clone();
+    parent_below.resize(PARENT_SIDE * PARENT_SIDE, floor);
     let mut meshes: Vec<SheetMesh> = Vec::with_capacity(shown.len());
     let mut hides = Vec::with_capacity(shown.len());
     for (layer, t) in shown {
@@ -186,6 +197,7 @@ pub fn with_sheets(
             roughness: t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect(),
             temperature: t.temperature.clone(),
             hidden_below: false,
+            bounds: grid.bounds,
         });
     }
     for (n, m) in meshes.iter_mut().enumerate() {
@@ -200,41 +212,44 @@ pub fn with_sheets(
     })
 }
 
-/// Widens each base's bounds to hold the tops of every non-empty sheet
-/// of `sheets`, own and the parent's (`rendering.md` section 7 item 9: a
-/// tile's extent for selection, distance, the view cone, and the
-/// occluder test includes the tops of its sheets). Hidden sheets count
-/// too, so the summary need not change with the hidden layers.
-pub fn include_sheets(bases: &mut [(usize, Arc<TileGeometry>)], sheets: &[(usize, Arc<Sheet>)]) {
-    let tops = shown(sheets, &BTreeSet::new());
-    if tops.is_empty() {
-        return;
-    }
-    for (_, g) in bases.iter_mut() {
-        let g = Arc::make_mut(g);
-        let shape = Arc::make_mut(&mut g.tile_shape);
-        let key = shape.key;
-        let (a, c) = (shape.shape.radius_xy, shape.shape.radius_z);
-        let (lo, hi) = &mut shape.bounds;
-        let mut add = |p: [f64; 3]| {
-            for n in 0..3 {
-                lo[n] = lo[n].min(p[n]);
-                hi[n] = hi[n].max(p[n]);
-            }
-        };
-        let q = TILE_QUADS as i64;
-        for (_, t) in &tops {
-            for j in 0..=q {
-                for i in 0..=q {
-                    add(vertex_position(&key, i, j, f64::from(t.top(i, j)), a, c));
-                }
-            }
-            for m in 0..=q / 2 {
-                for k in 0..=q / 2 {
-                    let h = f64::from(t.parent_top(k, m));
-                    add(vertex_position(&key, 2 * k, 2 * m, h, a, c));
-                }
-            }
+/// The box holding the top of `t`, own and the parent's, over the
+/// reference ellipsoid `(a, c)` of the tile `key`, frame coordinates: what
+/// a shown sheet adds to its tile's bounds (`rendering.md` section 7 item
+/// 9: a tile's extent for selection, distance, the view cone, and the
+/// occluder test includes the tops of its shown sheets). Equal to the
+/// bounds of the sheet's mesh ([`SheetMesh::bounds`]), so a compact tile
+/// is selected as its built geometry is.
+pub fn top_bounds(key: &SurfaceKey, a: f64, c: f64, t: &SheetTile) -> Bounds {
+    let mut b = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let q = TILE_QUADS as i64;
+    for j in 0..=q {
+        for i in 0..=q {
+            add(
+                &mut b,
+                vertex_position(key, i, j, f64::from(t.top(i, j)), a, c),
+            );
         }
     }
+    for m in 0..=q / 2 {
+        for k in 0..=q / 2 {
+            let h = f64::from(t.parent_top(k, m));
+            add(&mut b, vertex_position(key, 2 * k, 2 * m, h, a, c));
+        }
+    }
+    b
+}
+
+/// Widens `b` to hold `p`.
+fn add(b: &mut Bounds, p: [f64; 3]) {
+    for ((lo, hi), x) in b.0.iter_mut().zip(b.1.iter_mut()).zip(p) {
+        *lo = lo.min(x);
+        *hi = hi.max(x);
+    }
+}
+
+/// `b` widened to hold `o`.
+pub fn union(mut b: Bounds, o: &Bounds) -> Bounds {
+    add(&mut b, o.0);
+    add(&mut b, o.1);
+    b
 }
