@@ -106,6 +106,22 @@ const LUMINANCE_BLOCK: u32 = 16;
 /// Bytes between per-draw model transforms in the dynamic uniform buffer.
 const MODEL_STRIDE: u64 = 256;
 
+/// Bytes between two sheet meshes' rhythm uniforms ([`RhythmGpu`]).
+const RHYTHM_STRIDE: u64 = 512;
+
+/// A sheet mesh's rhythms as the vertex stage reads them (`Rhythm` in
+/// `shaders/surface.wgsl`, [`crate::rhythm`]): its own and parent offset
+/// grids, the frame's anchor, and the reference ellipsoid's radii. All
+/// zero (the first entry of the buffer) for a sheet without rhythms.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct RhythmGpu {
+    own: [f32; 84],
+    parent: [f32; 28],
+    anchor: [f32; 4],
+    radii: [f32; 4],
+}
+
 /// Frames a mesh or volume may go undrawn before its GPU buffers are
 /// dropped.
 const MESH_IDLE_FRAMES: u64 = 600;
@@ -479,6 +495,11 @@ pub struct Renderer {
     model_layout: wgpu::BindGroupLayout,
     models: wgpu::Buffer,
     model_bind: wgpu::BindGroup,
+    /// The sheet meshes' rhythms ([`RhythmGpu`]), one per drawn sheet
+    /// with rhythms after a zero entry, at dynamic offsets.
+    rhythm_layout: wgpu::BindGroupLayout,
+    rhythms: wgpu::Buffer,
+    rhythm_bind: wgpu::BindGroup,
     emission: EmissionTable,
     emission_texture: wgpu::Texture,
     emission_uploaded: usize,
@@ -831,6 +852,22 @@ impl Renderer {
                 bind_group_layouts: &[Some(&surface_layout), Some(&model_layout)],
                 immediate_size: 0,
             });
+        let rhythm_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rhythm"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX, true)],
+        });
+        let rhythms = Self::rhythm_buffer(device, 1);
+        let rhythm_bind = Self::rhythm_bind_group(device, &rhythm_layout, &rhythms);
+        let sheet_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sheets"),
+                bind_group_layouts: &[
+                    Some(&surface_layout),
+                    Some(&model_layout),
+                    Some(&rhythm_layout),
+                ],
+                immediate_size: 0,
+            });
         let surface_like =
             |label: &str, fs: &str, topology: wgpu::PrimitiveTopology, cull: Option<wgpu::Face>| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -989,7 +1026,7 @@ impl Renderer {
         let sheet_like = |label: &str, fs: &str, color: wgpu::BlendComponent, alpha| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&surface_pipeline_layout),
+                layout: Some(&sheet_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &surface_shader,
                     entry_point: Some("vs_sheet"),
@@ -1360,6 +1397,9 @@ impl Renderer {
             model_layout,
             models,
             model_bind,
+            rhythm_layout,
+            rhythms,
+            rhythm_bind,
             emission: EmissionTable::new(),
             emission_texture: emission_tex,
             emission_uploaded: 0,
@@ -1432,6 +1472,34 @@ impl Renderer {
             size: draws.max(1) * MODEL_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        })
+    }
+
+    fn rhythm_buffer(device: &wgpu::Device, entries: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rhythms"),
+            size: entries.max(1) * RHYTHM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn rhythm_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        rhythms: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rhythm"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: rhythms,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<RhythmGpu>() as u64),
+                }),
+            }],
         })
     }
 
@@ -1950,6 +2018,45 @@ impl Renderer {
         if !model_bytes.is_empty() {
             self.queue.write_buffer(&self.models, 0, &model_bytes);
         }
+        // The sheets' rhythms: a zero entry, then one per drawn sheet mesh
+        // with rhythms; `rhythm_at[tile][sheet]` is its entry.
+        let mut rhythm_entries: Vec<RhythmGpu> = vec![RhythmGpu::zeroed()];
+        let rhythm_at: Vec<Vec<u32>> = (scene.tiles.iter())
+            .map(|draw| {
+                let t = &draw.tile;
+                let shape = &t.geometry.tile_shape.shape;
+                let a = t.anchor.position;
+                (0..t.geometry.sheets.len())
+                    .map(|n| match t.rhythms.get(n).and_then(Option::as_ref) {
+                        Some(g) => {
+                            let mut e = RhythmGpu::zeroed();
+                            e.own[..g.own.len()].copy_from_slice(&g.own);
+                            e.parent[..g.parent.len()].copy_from_slice(&g.parent);
+                            e.anchor = [a[0] as f32, a[1] as f32, a[2] as f32, 0.0];
+                            e.radii = [shape.radius_xy as f32, shape.radius_z as f32, 0.0, 0.0];
+                            rhythm_entries.push(e);
+                            (rhythm_entries.len() - 1) as u32
+                        }
+                        None => 0,
+                    })
+                    .collect()
+            })
+            .collect();
+        if rhythm_entries.len() > 1 {
+            let entries = rhythm_entries.len() as u64;
+            if entries * RHYTHM_STRIDE > self.rhythms.size() {
+                self.rhythms = Self::rhythm_buffer(&self.device, entries.next_power_of_two());
+                self.rhythm_bind =
+                    Self::rhythm_bind_group(&self.device, &self.rhythm_layout, &self.rhythms);
+            }
+            let mut bytes = vec![0u8; (entries * RHYTHM_STRIDE) as usize];
+            for (n, e) in rhythm_entries.iter().enumerate() {
+                let at = n * RHYTHM_STRIDE as usize;
+                bytes[at..at + std::mem::size_of::<RhythmGpu>()]
+                    .copy_from_slice(bytemuck::bytes_of(e));
+            }
+            self.queue.write_buffer(&self.rhythms, 0, &bytes);
+        }
         let params = ExposureParams {
             stops: exposure.fixed_stops.unwrap_or(exposure.bias_stops) as f32,
             alpha: exposure.alpha(),
@@ -2113,11 +2220,18 @@ impl Renderer {
                     );
                     let range = t.indices.start.min(self.tile_index_count)
                         ..t.indices.end.min(self.tile_index_count);
-                    for (m, buffer) in t.geometry.sheets.iter().zip(&g.sheets) {
+                    let sheets = t.geometry.sheets.iter().zip(&g.sheets);
+                    for (n, (m, buffer)) in sheets.enumerate() {
                         if m.hidden_below {
                             stats.hidden_below += 1;
                             continue;
                         }
+                        let entry = u64::from(rhythm_at[i][n]);
+                        pass.set_bind_group(
+                            2,
+                            &self.rhythm_bind,
+                            &[(entry * RHYTHM_STRIDE) as u32],
+                        );
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         stats.triangles += range.len() / 3;
                         pass.set_pipeline(&self.sheet_through_pipeline);
@@ -2541,6 +2655,7 @@ mod tile_vertex_tests {
             },
             morph: [1.0e5, 2.0e5],
             indices: crate::tiles::WHOLE_INDICES,
+            rhythms: Vec::new(),
         };
         let bytes = |t: &TileDrawInfo| -> Vec<u8> {
             bytemuck::cast_slice(&tile_vertices(t, &mut EmissionTable::new())).to_vec()

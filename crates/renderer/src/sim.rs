@@ -520,6 +520,7 @@ impl Simulation {
     /// retarded times before the fine history's start are clamped to it.
     pub fn seen(&self, camera: &Camera) -> Seen<'_> {
         Seen::retarded(&self.recent, &self.system, camera)
+            .with_origin_utc_ms(self.clock.origin_ms())
     }
 
     /// [`Simulation::seen`] with each frame in `near` seen over that
@@ -530,6 +531,7 @@ impl Simulation {
         near: &std::collections::BTreeMap<u64, f64>,
     ) -> Seen<'_> {
         Seen::retarded_near(&self.recent, &self.system, camera, near)
+            .with_origin_utc_ms(self.clock.origin_ms())
     }
 
     /// Integrates every frame to the clock's time.

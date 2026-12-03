@@ -653,6 +653,36 @@ A tile without shown sheets keeps its geometry as before. Sheet counts and bytes
 `tiles::Surfaces::sheet_counts`, shown on the overlay text once a sheet
 tile has come and written to `--stats-json`.
 
+Rhythms (`rendering.md` 7.12, `matter-format.md` 13.4, module
+`rhythm`): a sheet mesh keeps its tile's rhythm rates and own and parent
+terms (`SheetMesh::rhythms`, `None` without rhythms). Each tick
+`World::draw_list` gives every drawn tile with rhythms its offset grids
+(`rhythm::Rhythms::evaluate`, into `TileDrawInfo::rhythms`): the
+layer's span time at the moment the frame is seen
+(`rhythm::span_seconds` of `Seen::shown_time`, from the Unix epoch when
+the layer's `usesOrigin` is false, from the origin when true; the origin
+comes with the view, `Seen::with_origin_utc_ms`), then
+`gx_core::sheet::rhythm_phases` once per distinct rate list and time,
+`rhythm_grid`, and `parent_rhythm_grid`. Grids whose time has not
+changed are reused, so a stopped clock does no work, and so are grids
+whose rhythms cannot have moved the top by more than
+`rhythm::LAG_PX` (1/16) pixel at the tile's nearest distance since they
+were worked out (`rhythm::speed`, the fastest a stored vertex moves);
+a view without rhythms does none of this. The GPU gets per sheet mesh a 480 byte uniform
+(group 2 of the sheet pipelines, at a dynamic offset; entry 0 all zero
+for sheets without rhythms) with both grids, the frame's anchor, and the
+reference ellipsoid's radii; `vs_sheet` interpolates the grids at the
+vertex's `(i, j)` (from its vertex index) and moves the position along
+the ellipsoid's normal there by the own offset and the morph target by
+the parent offset, so a tile still meets a coarser neighbor
+(`rhythm::displaced` is its CPU mirror, used by the seam proof
+`tiles::tests::a_sheet_with_rhythms_meets_without_gaps`). The sheet's
+own thickness, and so `s_v`, moves with the offset where the sheet has
+matter. The optical depth that lights what is below a sheet still uses
+the stored tops. A scene needs drawing when the largest change of a
+drawn tile's offsets since the last frame, seen from the tile's nearest
+distance, reaches a quarter pixel (`redraw::rhythm_moved`).
+
 An arrived tile is held built (its geometry and decoded sheets) or
 compact (its surface and sheet section bytes, its overlays, its empty
 sheets, and a `tiles::TileSummary`). The selection

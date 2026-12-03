@@ -94,6 +94,9 @@ pub struct SheetMesh {
     pub hidden_below: bool,
     /// The box holding every position and target ([`top_bounds`]).
     pub bounds: Bounds,
+    /// The sheet tile's rhythms, `None` when it has none
+    /// ([`crate::rhythm`], `rendering.md` section 7 item 12).
+    pub rhythms: Option<Arc<crate::rhythm::SheetRhythms>>,
 }
 
 impl SheetMesh {
@@ -222,6 +225,7 @@ pub fn with_sheets(
             depth_above: Vec::new(),
             hidden_below: false,
             bounds: grid.bounds,
+            rhythms: crate::rhythm::rhythms_of(t),
         });
     }
     for (n, m) in meshes.iter_mut().enumerate() {

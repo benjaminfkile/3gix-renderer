@@ -67,6 +67,8 @@ pub struct Seen<'a> {
     system: FrameSystem,
     camera: Camera,
     time: Seconds,
+    /// The space's origin, UTC milliseconds: universe time 0.
+    origin_utc_ms: i64,
     /// Root coordinates minus drawn coordinates.
     shift: Vec3,
     /// In ascending frame id.
@@ -99,6 +101,7 @@ impl Seen<'static> {
             system: system.clone(),
             camera: *camera,
             time: t,
+            origin_utc_ms: 0,
             shift: Vec3::zero(),
             frames,
             history: None,
@@ -213,6 +216,7 @@ impl<'a> Seen<'a> {
             system: drawn,
             camera: seen_camera,
             time: t,
+            origin_utc_ms: 0,
             shift,
             frames,
             history: Some(history),
@@ -235,6 +239,26 @@ impl<'a> Seen<'a> {
     /// The simulation time the frames are seen at, universe seconds.
     pub fn time(&self) -> Seconds {
         self.time
+    }
+
+    /// This view for a space whose origin is `origin_utc_ms` (0 until
+    /// set): what a layer's span time counts from ([`crate::rhythm`]).
+    pub fn with_origin_utc_ms(mut self, origin_utc_ms: i64) -> Self {
+        self.origin_utc_ms = origin_utc_ms;
+        self
+    }
+
+    /// The space's origin, UTC milliseconds ([`Seen::with_origin_utc_ms`]).
+    pub fn origin_utc_ms(&self) -> i64 {
+        self.origin_utc_ms
+    }
+
+    /// The universe time `frame_id`'s matter is seen at, seconds: its
+    /// light time, or the simulation time for a frame not in the tree.
+    pub fn shown_time(&self, frame_id: u64) -> f64 {
+        self.frame(frame_id)
+            .map_or(self.time, |f| f.light.time)
+            .value()
     }
 
     /// Every frame as seen, in ascending frame id.

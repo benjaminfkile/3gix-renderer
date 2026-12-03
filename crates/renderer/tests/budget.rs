@@ -20,6 +20,15 @@
 //!   near side, and the ring's far rim, seen through its hole, are refined
 //!   like any other surface.
 //!
+//! - **Rhythms.** Evaluating the sheets' rhythms
+//!   ([`renderer::rhythm::Rhythms::evaluate`], `rendering.md` section 7
+//!   item 12) for 4096 drawn tiles, each with a sheet of four rhythms and
+//!   the time moving every tick, over 200 ticks: at most 2 ms at the 95th
+//!   percentile when each tile may lag by `rhythm::LAG_PX` at the
+//!   distance a view selects it from (half the frame step's 4 ms), and at
+//!   most 0.1 ms for the same tiles without rhythms. Every grid worked
+//!   out every tick (no lag) is timed and printed. Release only, as the
+//!   frame step.
 //! - **Transvoxel regular cells.** Extraction of one resolution 32 cell
 //!   crossed by a plane, with its 26 same-depth neighbors, timed over 50
 //!   runs; the median and 95th percentile are printed, no limit is
@@ -823,4 +832,160 @@ fn held_bytes_stay_under_a_small_budget_while_moving() {
         "budget: memory budget {budget} bytes (settled view {settled}), highest held after a pass {most}, {passes} passes evicted, evicted in all {last:?}"
     );
     assert!(passes > 0, "nothing was evicted");
+}
+
+/// A drawn tile at `key` with one sheet mesh of `rhythms` (no vertices:
+/// [`renderer::rhythm::Rhythms::evaluate`] reads only the key, the layer,
+/// and the rhythms).
+fn rhythm_tile(
+    key: gx_core::key::SurfaceKey,
+    rhythms: Option<Arc<renderer::rhythm::SheetRhythms>>,
+) -> renderer::tiles::TileDrawInfo {
+    use renderer::tiles::{Anchor, SurfaceShape, TileDrawInfo, TileGeometry, TileShape};
+    let shape = TileShape {
+        key,
+        positions: Vec::new(),
+        targets: Vec::new(),
+        normals: Vec::new(),
+        target_normals: Vec::new(),
+        temperature: Vec::new(),
+        heights: Vec::new(),
+        parent_heights: Vec::new(),
+        bounds: ([0.0; 3], [0.0; 3]),
+        edge: 1.0,
+        max_edge: 1.0,
+        occluder: 0.0,
+        shape: SurfaceShape {
+            radius_xy: 1.0e6,
+            radius_z: 1.0e6,
+            height_floor: 0.0,
+        },
+    };
+    let mesh = renderer::sheet_mesh::SheetMesh {
+        layer: 1,
+        positions: Vec::new(),
+        targets: Vec::new(),
+        normals: Vec::new(),
+        target_normals: Vec::new(),
+        presence: Vec::new(),
+        thickness: Vec::new(),
+        albedo: Vec::new(),
+        extinction: Vec::new(),
+        roughness: Vec::new(),
+        temperature: Vec::new(),
+        mirror: 0.0,
+        depth_above: Vec::new(),
+        hidden_below: false,
+        bounds: ([0.0; 3], [0.0; 3]),
+        rhythms,
+    };
+    TileDrawInfo {
+        geometry: Arc::new(TileGeometry {
+            tile_shape: Arc::new(shape),
+            albedo: Vec::new(),
+            roughness: Vec::new(),
+            sheets: vec![Arc::new(mesh)],
+            base_hidden: false,
+            depth_above: Vec::new(),
+        }),
+        anchor: Anchor {
+            position: [0.0; 3],
+            generation: 0,
+        },
+        morph: [f32::INFINITY; 2],
+        indices: renderer::tiles::WHOLE_INDICES,
+        rhythms: Vec::new(),
+    }
+}
+
+/// The rhythms' evaluation per tick at 4096 drawn tiles (module docs).
+#[test]
+fn rhythms_at_4096_tiles() {
+    use gx_core::sheet::{self, RhythmTerms, SheetTile, PARENT_RHYTHM_COUNT, RHYTHM_COUNT};
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let level = 6u8;
+    let keys: Vec<gx_core::key::SurfaceKey> = (0..4096u32)
+        .map(|n| {
+            gx_core::key::SurfaceKey::new(7, (n % 6) as u8, level, n / 6 % 64, n / 384).unwrap()
+        })
+        .collect();
+    // Four rhythms; eight rate lists among the tiles.
+    let rhythms = |n: usize| {
+        let terms = |count: usize| RhythmTerms {
+            cos: (0..count).map(|v| 0.01 * (v % 13) as f32).collect(),
+            sin: (0..count).map(|v| -0.02 * (v % 7) as f32).collect(),
+        };
+        let t = SheetTile {
+            key: keys[n],
+            state: sheet::State::Fluid,
+            density: 900.0,
+            refractive_index: 1.1,
+            rhythm_rates: (0..4)
+                .map(|k| 0.0017 * (k + 1) as f64 + 1e-5 * (n % 8) as f64)
+                .collect(),
+            top: Vec::new(),
+            parent_top: Vec::new(),
+            presence: Vec::new(),
+            parent_presence: Vec::new(),
+            albedo: Vec::new(),
+            clarity: Vec::new(),
+            roughness: Vec::new(),
+            temperature: Vec::new(),
+            rhythm_terms: (0..4).map(|_| terms(RHYTHM_COUNT)).collect(),
+            parent_rhythm_terms: (0..4).map(|_| terms(PARENT_RHYTHM_COUNT)).collect(),
+        };
+        renderer::rhythm::rhythms_of(&t)
+    };
+    let moving: Vec<_> = (0..keys.len())
+        .map(|n| rhythm_tile(keys[n], rhythms(n)))
+        .collect();
+    let still: Vec<_> = keys.iter().map(|&k| rhythm_tile(k, None)).collect();
+    // A view's lag for tile `n` (`rhythm::LAG_PX` at its distance): as a
+    // selection draws them, quads of 8 px, a level per 1/12 of the tiles
+    // from 8 to 19 on a ball of 1000 km, seen with 1000 px focal length.
+    let selected = |n: usize| {
+        let level = 8 + (n * 12 / 4096) as i32;
+        let quad = 2.0e6 / 2f64.powi(level) / 64.0;
+        let distance = quad * 1000.0 / 8.0;
+        renderer::rhythm::LAG_PX * distance / 1000.0
+    };
+    let time = |tiles: &[renderer::tiles::TileDrawInfo], lag: &dyn Fn(usize) -> f64| {
+        let mut store = renderer::rhythm::Rhythms::new();
+        let mut ms = Vec::new();
+        let mut made = 0;
+        for tick in 0..200 {
+            let mut drawn = tiles.to_vec();
+            let t = 1.7e9 + f64::from(tick) / 60.0;
+            let start = Instant::now();
+            made += store.evaluate(&mut drawn, &|_, _| t, lag);
+            ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        (ms[100], ms[190], ms[199], made)
+    };
+    let (p50, p95, max, made) = time(&moving, &|_| 0.0);
+    println!(
+        "budget: rhythms at 4096 tiles of four rhythms, every grid every tick: p50 {p50:.3} ms, p95 {p95:.3} ms, max {max:.3} ms ({made} grids)"
+    );
+    let (v50, v95, vmax, vmade) = time(&moving, &selected);
+    println!(
+        "budget: rhythms at 4096 tiles of four rhythms as a view selects them: p50 {v50:.3} ms, p95 {v95:.3} ms, max {vmax:.3} ms ({vmade} grids)"
+    );
+    let (q50, q95, qmax, _) = time(&still, &|_| 0.0);
+    println!(
+        "budget: rhythms at 4096 tiles without rhythms: p50 {q50:.3} ms, p95 {q95:.3} ms, max {qmax:.3} ms"
+    );
+    if cfg!(debug_assertions) {
+        println!("budget: debug build, the rhythms are not timed");
+    } else {
+        assert!(
+            p95 <= 3.0,
+            "rhythms p95 {p95:.3} ms, every grid every tick, at most 3 ms"
+        );
+        assert!(
+            v95 <= 1.0,
+            "rhythms p95 {v95:.3} ms as a view selects, at most 1 ms"
+        );
+        assert!(q95 <= 0.1, "no rhythms p95 {q95:.3} ms, at most 0.1 ms");
+    }
 }

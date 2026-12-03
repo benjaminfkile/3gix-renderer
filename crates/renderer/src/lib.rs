@@ -108,6 +108,7 @@ pub mod protocol;
 pub mod read_order;
 pub mod redraw;
 pub mod render;
+pub mod rhythm;
 pub mod seen;
 pub mod selector;
 pub mod sheet_mesh;

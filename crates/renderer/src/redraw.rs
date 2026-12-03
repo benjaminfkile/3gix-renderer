@@ -15,6 +15,9 @@
 //!   and rotation `R` move its points by at most `|dt| + |dR| rho` (`rho`
 //!   its extent, `|dR|` the Frobenius norm), seen from at least
 //!   `max(near, |t| - rho)` away;
+//! - a sheet's rhythms moved any vertex of a drawn tile by [`MOVE_PX`] or
+//!   more, bounded by the largest change of the tile's offsets seen from
+//!   its nearest distance ([`rhythm_moved`]);
 //! - a light seen from a drawn item turned by [`LIGHT_TURN`] radians or
 //!   more, or any intensity, radiance, or weight changed by
 //!   [`RELATIVE_CHANGE`] or more of itself;
@@ -216,6 +219,36 @@ fn moved(a: &Pose, b: &Pose, near: f64, focal: f64) -> bool {
     shift / d * focal >= MOVE_PX
 }
 
+/// Whether a sheet's rhythms moved any vertex of tile `b` by [`MOVE_PX`]
+/// or more since `a` was drawn (`rendering.md` section 7 item 12): the
+/// largest offset change over its grids
+/// ([`crate::rhythm::largest_change`]), seen from `nearest`, the tile's
+/// nearest distance (meters), by a view of focal length `focal` pixels.
+pub fn rhythm_moved(
+    a: &crate::tiles::TileDrawInfo,
+    b: &crate::tiles::TileDrawInfo,
+    nearest: f64,
+    focal: f64,
+) -> bool {
+    if a.rhythms.len() != b.rhythms.len() {
+        return true;
+    }
+    let mut change = 0.0f64;
+    for (ga, gb) in a.rhythms.iter().zip(&b.rhythms) {
+        match (ga, gb) {
+            (Some(ga), Some(gb)) if !Arc::ptr_eq(ga, gb) => {
+                change = change.max(crate::rhythm::largest_change(ga, gb));
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => return true,
+        }
+    }
+    if change == 0.0 {
+        return false;
+    }
+    change / nearest.max(f64::MIN_POSITIVE) * focal >= MOVE_PX
+}
+
 /// Whether a light seen from an item at `t` (camera axes) turned by
 /// [`LIGHT_TURN`] or more: `la`, `lb` are the light positions, camera
 /// relative, root axes, before and after.
@@ -324,6 +357,10 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
         };
         if moved(&pa, &pb, near, focal) || lit(pa.t, pb.t, &a.lights, &b.lights) {
             return Some("tile moved");
+        }
+        let nearest = (len(pb.t) - pb.rho).max(near);
+        if rhythm_moved(&a.tile, &b.tile, nearest, focal) {
+            return Some("rhythm");
         }
     }
     for (a, b) in prev.volumes.iter().zip(&next.volumes) {

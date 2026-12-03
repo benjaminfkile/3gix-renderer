@@ -998,6 +998,11 @@ pub struct TileDrawInfo {
     /// or one quarter's range ([`quarter_indices`]) where the tile falls
     /// back for a child that cannot cover its part (module docs).
     pub indices: std::ops::Range<u32>,
+    /// The offsets of each sheet mesh's top at the time the view shows,
+    /// one entry per [`TileGeometry::sheets`], `None` for a sheet without
+    /// rhythms; empty for a tile without rhythms (`crate::rhythm`,
+    /// [`crate::rhythm::Rhythms::evaluate`] fills it each tick).
+    pub rhythms: Vec<Option<Arc<crate::rhythm::RhythmGrids>>>,
 }
 
 impl TileDrawInfo {
@@ -1916,6 +1921,7 @@ impl Surfaces {
             anchor: walk.anchor,
             morph,
             indices,
+            rhythms: Vec::new(),
         });
     }
 
@@ -2556,7 +2562,8 @@ fn below_horizon(cam: [f64; 3], (lo, hi): ([f64; 3], [f64; 3]), r: f64) -> bool 
     near > (rc * rc - r * r).sqrt() + (top * top - r * r).sqrt()
 }
 
-fn box_distance(p: [f64; 3], (lo, hi): ([f64; 3], [f64; 3])) -> f64 {
+/// The distance from `p` to the box `(lo, hi)`, 0 inside it.
+pub fn box_distance(p: [f64; 3], (lo, hi): ([f64; 3], [f64; 3])) -> f64 {
     let gap = |c: f64, l: f64, h: f64| (l - c).max(c - h).max(0.0);
     let d = [
         gap(p[0], lo[0], hi[0]),
@@ -4021,14 +4028,27 @@ pub(crate) mod tests {
     /// `n - 1`), morphed as the GPU morphs them.
     fn morphed_mesh(t: &TileDrawInfo, mesh: usize, cam: [f64; 3]) -> Vec<[f64; 3]> {
         let g = &t.geometry;
-        let (positions, targets) = match mesh {
-            0 => (&g.positions, &g.targets),
-            n => (&g.sheets[n - 1].positions, &g.sheets[n - 1].targets),
+        let (mut positions, mut targets) = match mesh {
+            0 => (g.positions.clone(), g.targets.clone()),
+            n => (
+                g.sheets[n - 1].positions.clone(),
+                g.sheets[n - 1].targets.clone(),
+            ),
         };
+        // A sheet's rhythms move its top as `vs_sheet` does.
+        if let Some(Some(r)) = mesh.checked_sub(1).and_then(|n| t.rhythms.get(n)) {
+            let m = &g.sheets[mesh - 1];
+            let shape = &g.tile_shape.shape;
+            for v in 0..positions.len() {
+                let [p, q] = crate::rhythm::displaced(m, r, v, shape.radius_xy, shape.radius_z);
+                positions[v] = p;
+                targets[v] = q;
+            }
+        }
         let [m0, m1] = t.morph.map(f64::from);
         positions
             .iter()
-            .zip(targets)
+            .zip(&targets)
             .map(|(p, q)| {
                 let d = sub(*p, cam);
                 let d = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -4122,6 +4142,39 @@ pub(crate) mod tests {
         meet_without_gaps(focal_px(720.0, FIELD_OF_VIEW_Y), 4, 20, 9, 2, &hole);
     }
 
+    /// [`drawn_tiles_meet_without_gaps`] for a sheet whose top moves on
+    /// two rhythms (`rendering.md` 7.12), own and parent grids, at
+    /// several times: every level change still closes.
+    #[test]
+    fn a_sheet_with_rhythms_meets_without_gaps() {
+        let moving = |k: SurfaceKey| {
+            vec![(
+                1,
+                rhythmic_sheet(
+                    k,
+                    &|d| (60.0 + 90.0 * (7.0 * d[2]).sin()) as f32,
+                    &|d| (5.0 * d[0]).cos() > -0.6,
+                    &[0.0137, 0.29],
+                    &|d, k| {
+                        let a = 3.0 + 2.0 * (13.0 * d[0] + k as f64).sin();
+                        let b = 1.5 * (11.0 * d[1] - 2.0 * k as f64).cos();
+                        (a as f32, b as f32)
+                    },
+                ),
+            )]
+        };
+        let times = [0.0, 37.25, 1.0e5 + 3.5, 1.79e9];
+        meet_without_gaps_at(
+            focal_px(720.0, FIELD_OF_VIEW_Y),
+            4,
+            20,
+            9,
+            2,
+            &moving,
+            &times,
+        );
+    }
+
     /// [`drawn_tiles_meet_without_gaps`] for two stacked sheets.
     #[test]
     fn stacked_sheets_meet_without_gaps() {
@@ -4147,6 +4200,46 @@ pub(crate) mod tests {
         top: &dyn Fn([f64; 3]) -> f32,
         present: &dyn Fn([f64; 3]) -> bool,
     ) -> Arc<Sheet> {
+        rhythmic_sheet(key, top, present, &[], &|_, _| (0.0, 0.0))
+    }
+
+    /// [`synthetic_sheet`] with rhythms of rates `rates`, rhythm `k`'s
+    /// cosine and sine coefficients at a direction `d` being
+    /// `terms(d, k)`: one function of position, so tiles of every level
+    /// agree as a compiler's would.
+    fn rhythmic_sheet(
+        key: SurfaceKey,
+        top: &dyn Fn([f64; 3]) -> f32,
+        present: &dyn Fn([f64; 3]) -> bool,
+        rates: &[f64],
+        terms: &dyn Fn([f64; 3], usize) -> (f32, f32),
+    ) -> Arc<Sheet> {
+        let dir = |i: i64, j: i64| gx_core::surface::vertex_direction(&key, i, j);
+        let grid = |side: i64, step: i64, k: usize| {
+            let points: Vec<[f64; 3]> = (0..side)
+                .flat_map(|q| (0..side).map(move |p| (p, q)))
+                .map(|(p, q)| dir(step * p, step * q))
+                .collect();
+            sheet::RhythmTerms {
+                cos: points.iter().map(|&d| terms(d, k).0).collect(),
+                sin: points.iter().map(|&d| terms(d, k).1).collect(),
+            }
+        };
+        let mut s = plain_sheet(key, top, present);
+        if let Sheet::Tile(t) = &mut s {
+            t.rhythm_rates = rates.to_vec();
+            t.rhythm_terms = (0..rates.len()).map(|k| grid(9, 8, k)).collect();
+            t.parent_rhythm_terms = (0..rates.len()).map(|k| grid(5, 16, k)).collect();
+        }
+        Arc::new(s)
+    }
+
+    /// The sheet of [`synthetic_sheet`], without rhythms, not yet shared.
+    fn plain_sheet(
+        key: SurfaceKey,
+        top: &dyn Fn([f64; 3]) -> f32,
+        present: &dyn Fn([f64; 3]) -> bool,
+    ) -> Sheet {
         let dir = |i: i64, j: i64| gx_core::surface::vertex_direction(&key, i, j);
         let q = TILE_QUADS as i64;
         let byte = |b: bool| if b { 255u8 } else { 0 };
@@ -4154,7 +4247,7 @@ pub(crate) mod tests {
         let parents = (-1..=q / 2 + 1).flat_map(|m| (-1..=q / 2 + 1).map(move |k| (k, m)));
         let inner = (0..=q).flat_map(|j| (0..=q).map(move |i| (i, j)));
         let inner_parents = (0..=q / 2).flat_map(|m| (0..=q / 2).map(move |k| (k, m)));
-        Arc::new(Sheet::Tile(Box::new(sheet::SheetTile {
+        Sheet::Tile(Box::new(sheet::SheetTile {
             key,
             state: sheet::State::Fluid,
             density: 777.0,
@@ -4172,7 +4265,7 @@ pub(crate) mod tests {
             temperature: vec![SURFACE_KELVIN; VERTEX_COUNT],
             rhythm_terms: Vec::new(),
             parent_rhythm_terms: Vec::new(),
-        })))
+        }))
     }
 
     /// The seam check of [`drawn_tiles_meet_without_gaps`] over `steps`
@@ -4184,6 +4277,20 @@ pub(crate) mod tests {
         j0: i64,
         steps: i64,
         sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
+    ) {
+        meet_without_gaps_at(focal, face, i0, j0, steps, sheets, &[0.0]);
+    }
+
+    /// [`meet_without_gaps`] with the sheets' rhythms at each span time
+    /// of `times`, seconds.
+    fn meet_without_gaps_at(
+        focal: f64,
+        face: u8,
+        i0: i64,
+        j0: i64,
+        steps: i64,
+        sheets: &dyn Fn(SurfaceKey) -> Vec<(usize, Arc<Sheet>)>,
+        times: &[f64],
     ) {
         let (a, c) = (RADIUS_XY, RADIUS_Z);
         let n = TILE_VERTICES;
@@ -4244,7 +4351,9 @@ pub(crate) mod tests {
                         .collect()
                 })
                 .collect();
-            for mesh in 0..meshes {
+            for (&time, mesh) in times.iter().flat_map(|t| (0..meshes).map(move |m| (t, m))) {
+                let mut drawn = drawn.clone();
+                crate::rhythm::Rhythms::new().evaluate(&mut drawn, &|_, _| time, &|_| 0.0);
                 let placed: Vec<Vec<[f64; 3]>> =
                     drawn.iter().map(|t| morphed_mesh(t, mesh, cam)).collect();
                 let edges: Vec<[Edge; 4]> = placed.iter().map(|v| tile_edges(v)).collect();
@@ -4269,7 +4378,7 @@ pub(crate) mod tests {
             }
         }
         assert!(
-            checked > 3_000 * steps as usize,
+            checked > 3_000 * steps as usize * times.len(),
             "{checked} boundary vertices checked"
         );
         assert!(levels.len() >= 5, "levels {levels:?}");

@@ -214,6 +214,11 @@ pub struct World {
     layer_view: crate::layers::LayerView,
     /// Each layer's `overlay` and `exclusive` flags, in layer order.
     layer_flags: Vec<(bool, bool)>,
+    /// Each layer's `usesOrigin`, in layer order: where its span time
+    /// counts from ([`crate::rhythm::span_seconds`]).
+    uses_origin: Vec<bool>,
+    /// The drawn sheets' rhythm grids, kept from tick to tick.
+    rhythms: crate::rhythm::Rhythms,
     /// When the current selection was applied, while its cells are not
     /// all extracted for it yet; `None` once it is shown.
     building_since: Option<f64>,
@@ -272,6 +277,8 @@ impl World {
             shown_switches: 0,
             layer_view: crate::layers::LayerView::default(),
             layer_flags: Vec::new(),
+            uses_origin: Vec::new(),
+            rhythms: crate::rhythm::Rhythms::new(),
             building_since: None,
             cache: CellCache::new(),
             pool: ExtractPool::new(threads),
@@ -796,6 +803,7 @@ impl World {
         self.layer_flags = (build.layers.iter())
             .map(|l| (l.overlay, l.exclusive))
             .collect();
+        self.uses_origin = build.layers.iter().map(|l| l.uses_origin).collect();
         self.set_hidden_layers(view.hidden.clone());
         self.surfaces.set_required_layers(build.required_layers());
         self.surfaces.set_sheet_layers(build.sheet_layers());
@@ -830,6 +838,7 @@ impl World {
         self.layer_flags = (build.layers.iter())
             .map(|l| (l.overlay, l.exclusive))
             .collect();
+        self.uses_origin = build.layers.iter().map(|l| l.uses_origin).collect();
         let cells: Vec<(CellKey, Arc<crate::stream::ReadyCell>)> = (self.cache.ready_cells())
             .map(|(k, c)| (*k, Arc::clone(c)))
             .collect();
@@ -1425,13 +1434,49 @@ impl World {
         for m in &meshes {
             lit(m.key.frame_id);
         }
-        let tiles: Vec<crate::tiles::TileDrawInfo> = self
+        let mut tiles: Vec<crate::tiles::TileDrawInfo> = self
             .surfaces
             .drawn()
             .iter()
             .filter(|t| tile_weight(t.geometry.key.frame_id) > 0.0)
             .cloned()
             .collect();
+        // Rhythms at the time each frame is seen (`rendering.md` section 7
+        // item 12); nothing at all for a view without them.
+        let rhythmic =
+            |t: &crate::tiles::TileDrawInfo| t.geometry.sheets.iter().any(|m| m.rhythms.is_some());
+        if tiles.iter().any(rhythmic) || self.rhythms.holds_any() {
+            let origin = seen.origin_utc_ms();
+            let uses_origin = &self.uses_origin;
+            // A top may lag what it is by up to `rhythm::LAG_PX` at its
+            // tile's nearest distance before it is worked out again.
+            let focal = crate::farfield::focal_px(view_height, camera.fov_y);
+            let mut cameras = BTreeMap::new();
+            let mut cam_in = |frame: u64| {
+                *cameras.entry(frame).or_insert_with(|| {
+                    let c = crate::stream::camera_in_frame(system, camera, frame);
+                    [c.x, c.y, c.z]
+                })
+            };
+            let lags: Vec<f64> = (tiles.iter())
+                .map(|t| {
+                    let g = &t.geometry;
+                    if !rhythmic(t) {
+                        return 0.0;
+                    }
+                    let d = crate::tiles::box_distance(cam_in(g.key.frame_id), g.drawn_bounds());
+                    crate::rhythm::LAG_PX * d / focal
+                })
+                .collect();
+            self.rhythms.evaluate(
+                &mut tiles,
+                &|frame, layer| {
+                    let o = uses_origin.get(layer).copied().unwrap_or(false);
+                    crate::rhythm::span_seconds(o, origin, seen.shown_time(frame))
+                },
+                &|n| lags[n],
+            );
+        }
         for t in &tiles {
             lit(t.geometry.key.frame_id);
         }

@@ -1006,6 +1006,7 @@ mod queries {
             },
             morph,
             indices: renderer::tiles::WHOLE_INDICES,
+            rhythms: Vec::new(),
         }
     }
 

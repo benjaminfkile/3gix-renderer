@@ -102,6 +102,55 @@ struct Model {
 @group(0) @binding(1) var emission_table: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> model: Model;
 
+// A sheet mesh's rhythms at the time the view shows (src/rhythm.rs,
+// rendering.md section 7 item 12): the offsets of its top, meters, at the
+// tile's vertices (8p, 8q) (own, 81 values) and (16p, 16q) (parent, 25),
+// row major, four to a vec4. All zero for a sheet without rhythms.
+struct Rhythm {
+    own: array<vec4<f32>, 21>,
+    parent: array<vec4<f32>, 7>,
+    // xyz: the frame's anchor, frame coordinates, meters; w unused.
+    anchor: vec4<f32>,
+    // x, y: the reference ellipsoid's radii a and c, meters; zw unused.
+    radii: vec4<f32>,
+};
+
+@group(2) @binding(0) var<uniform> rhythm: Rhythm;
+
+fn own_offset(n: u32) -> f32 {
+    return rhythm.own[n / 4u][n % 4u];
+}
+
+fn parent_offset(n: u32) -> f32 {
+    return rhythm.parent[n / 4u][n % 4u];
+}
+
+// Bilinear between the stored offsets around vertex (i, j), as
+// src/rhythm.rs (bilinear) and the core library's rhythm_at.
+fn rhythm_at(i: u32, j: u32, side: u32, step: u32, parent: bool) -> f32 {
+    let p = min(i / step, side - 2u);
+    let q = min(j / step, side - 2u);
+    let fx = f32(i - p * step) / f32(step);
+    let fy = f32(j - q * step) / f32(step);
+    let n = p + side * q;
+    var g = vec4<f32>(own_offset(n), own_offset(n + 1u), own_offset(n + side), own_offset(n + side + 1u));
+    if parent {
+        g = vec4<f32>(parent_offset(n), parent_offset(n + 1u), parent_offset(n + side), parent_offset(n + side + 1u));
+    }
+    let row0 = (1.0 - fx) * g.x + fx * g.y;
+    let row1 = (1.0 - fx) * g.z + fx * g.w;
+    return (1.0 - fy) * row0 + fy * row1;
+}
+
+// The reference ellipsoid's unit normal through the point p, relative to
+// the anchor: the direction a rhythm moves a top along.
+fn rhythm_up(p: vec3<f32>) -> vec3<f32> {
+    let q = p + rhythm.anchor.xyz;
+    let a = rhythm.radii.x;
+    let c = rhythm.radii.y;
+    return normalize(vec3<f32>(q.x / a / a, q.y / a / a, q.z / c / c));
+}
+
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -230,17 +279,27 @@ struct SheetOut {
 // A sheet vertex (src/sheet_mesh.rs): moved and shaded exactly as a tile
 // vertex of the same tile, with its presence moved the same way.
 @vertex
-fn vs_sheet(in: SheetIn) -> SheetOut {
+fn vs_sheet(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOut {
+    // The rhythms' offsets at this vertex, own and the parent's, along the
+    // normal (src/rhythm.rs, displaced).
+    let i = vertex % 65u;
+    let j = vertex / 65u;
+    let own = rhythm_at(i, j, 9u, 8u, false);
+    let parent = rhythm_at(i, j, 5u, 16u, true);
     var tile: TileIn;
     tile.position = in.position;
     tile.target_position = in.target_position;
+    if rhythm.radii.x > 0.0 {
+        tile.position = in.position + own * rhythm_up(in.position);
+        tile.target_position = in.target_position + parent * rhythm_up(in.target_position);
+    }
     tile.normal = in.normal;
     tile.target_normal = in.target_normal;
     tile.albedo = in.albedo;
     tile.roughness = in.roughness;
     tile.emission_index = in.emission_index;
     let rot = mat3x3<f32>(model.c0.xyz, model.c1.xyz, model.c2.xyz);
-    let d = length(rot * in.position + model.offset.xyz);
+    let d = length(rot * tile.position + model.offset.xyz);
     let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
     let v = tile_vertex(tile);
     var out: SheetOut;
@@ -252,7 +311,16 @@ fn vs_sheet(in: SheetIn) -> SheetOut {
     out.emission = v.emission;
     out.weight = v.weight;
     out.presence = mix(in.presence.x, in.presence.y, k);
-    out.thickness = mix(in.thickness.x, in.thickness.y, k);
+    // The moving top's thickness: the stored one plus the offset where
+    // the sheet has matter (src/rhythm.rs).
+    var thickness = in.thickness;
+    if thickness.x > 0.0 {
+        thickness.x = max(thickness.x + own, 0.0);
+    }
+    if thickness.y > 0.0 {
+        thickness.y = max(thickness.y + parent, 0.0);
+    }
+    out.thickness = mix(thickness.x, thickness.y, k);
     out.extinction = in.extinction;
     out.depth_above = mix(in.depth_above, in.parent_depth_above, k);
     out.mirror = in.mirror;
