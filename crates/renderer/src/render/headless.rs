@@ -175,6 +175,11 @@ impl Headless {
         self.renderer.stats()
     }
 
+    /// How long the latest frames took on the GPU and to record.
+    pub fn frame_times(&self) -> crate::render::gpu::FrameTimes {
+        self.renderer.frame_times()
+    }
+
     /// Whether the device blends into the float radiance target: always,
     /// it is half float.
     pub fn float_blending(&self) -> bool {

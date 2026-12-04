@@ -415,7 +415,7 @@ impl WebApp {
             t,
         );
         let overlay = api
-            .overlay_text(self.overlay(&seen, &scene, fps))
+            .overlay_text(self.overlay(&seen, &scene, fps, gfx.renderer.frame_times()))
             .unwrap_or_default();
         // The frame cap of `setMaxFps`: a frame due sooner after the last
         // one drawn is skipped.
@@ -465,7 +465,13 @@ impl WebApp {
         self.redraw.drawn(scene, overlay, exposure, t, need);
     }
 
-    fn overlay(&self, seen: &Seen, scene: &Scene, fps: Option<f64>) -> String {
+    fn overlay(
+        &self,
+        seen: &Seen,
+        scene: &Scene,
+        fps: Option<f64>,
+        frame_times: crate::render::gpu::FrameTimes,
+    ) -> String {
         let counts = self.world.counts();
         let clock = self.sim.clock();
         let mut text = OverlayInfo {
@@ -483,6 +489,7 @@ impl WebApp {
             frame_count: self.sim.system().tree().frames().len(),
             fps,
             exposure_fixed: self.controls.exposure_fixed,
+            frame_times,
             matter: MatterStats {
                 cells_selected: counts.cache.selected,
                 cells_ready: counts.cache.ready,

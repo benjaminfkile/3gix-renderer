@@ -65,7 +65,14 @@ names the one in use). The window draws a frame only when what it shows changes 
 (`src/redraw.rs`, `rendering.md` section 4): at most one per display refresh
 while you fly or matter streams in, about one a second (the overlay clock)
 when nothing moves; `--max-fps <u32>` caps it lower. The overlay's `fps` is
-frames drawn in the last second.
+frames drawn in the last second. `matter step` beside it is the frame
+thread's matter work per frame (CPU). The line under it splits the drawing
+itself: `gpu` is how long the GPU takes per frame, from timestamps at the
+start and end of the frame (`src/render/gpu_timer.rs`; `gpu not timed` on a
+device without timestamp queries), and `draw cpu` is how long the CPU takes
+to upload and record the frame. All three are the 95th percentile of the
+latest frames. A low fps with a large `gpu` and small CPU times means the
+GPU is the limit; the other way round, the CPU.
 
 Headless runs also take `--view <home|0-9>` (the `Home` view, the default,
 or the view a number key jumps to), `--view-distance-scale <f64>` (a factor

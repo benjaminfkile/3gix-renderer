@@ -254,6 +254,7 @@ pub fn overlay_info(
         fps,
         exposure_fixed,
         matter,
+        frame_times: Default::default(),
     }
 }
 
@@ -1090,6 +1091,7 @@ impl App {
             return;
         };
         let size = gfx.renderer.size();
+        let frame_times = gfx.renderer.frame_times();
         let t = self.started.elapsed().as_secs_f64();
         self.sim.prepare_light(&self.camera);
         let near = self.world.matter_distances(self.sim.system(), &self.camera);
@@ -1118,6 +1120,7 @@ impl App {
         );
         let stats = matter_stats(&self.world, Some(&self.fetcher), &scene);
         let mut overlay = OverlayInfo {
+            frame_times,
             ..overlay_info(
                 &self.sim,
                 &seen,

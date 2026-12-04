@@ -56,6 +56,7 @@ fn home_view_renders_markers_and_overlay_deterministically() {
         fps: None,
         exposure_fixed: None,
         matter: Default::default(),
+        frame_times: Default::default(),
     }
     .text();
 
@@ -136,4 +137,30 @@ fn single_root_and_frame_views_render() {
             "view of index {index}"
         );
     }
+}
+
+#[test]
+fn frames_are_timed_on_the_gpu_and_the_cpu() {
+    let system = tree_system();
+    let camera = Camera::home(&system);
+    let scene = build_scene(&system, &camera, f64::from(WIDTH) / f64::from(HEIGHT));
+    let mut headless =
+        Headless::new(WIDTH, HEIGHT, None).expect("a wgpu adapter, software is fine");
+    // Each render waits for the exposure readback, so the timestamps of
+    // the frames before it have been read by the next.
+    for _ in 0..6 {
+        headless.render(&scene, None).unwrap();
+    }
+    let t = headless.frame_times();
+    let record = t.record_p95_ms.expect("recording is timed on every device");
+    assert!(record > 0.0 && record < 10_000.0, "{record}");
+    if t.gpu_timed {
+        let gpu = t
+            .gpu_p95_ms
+            .expect("a timed device reads its timestamps back");
+        assert!(gpu > 0.0 && gpu < 10_000.0, "{gpu}");
+    } else {
+        assert_eq!(t.gpu_p95_ms, None);
+    }
+    eprintln!("adapter {}: {t:?}", headless.adapter_name());
 }

@@ -181,10 +181,11 @@ const MESH_IDLE_FRAMES: u64 = 600;
 const GPU_CACHE_BYTES: u64 = 512 << 20;
 
 /// The device features the renderer uses when the adapter has them:
-/// No optional features: the half float radiance target blends on every
-/// device.
-pub fn wanted_features(_adapter: &wgpu::Adapter) -> wgpu::Features {
-    wgpu::Features::empty()
+/// timestamp queries, for the overlay's GPU time ([`super::gpu_timer`]).
+/// Nothing drawn needs an optional feature: the half float radiance target
+/// blends on every device.
+pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & wgpu::Features::TIMESTAMP_QUERY
 }
 
 /// Which idle copies to drop: `idle` holds (last drawn, bytes, is a tile,
@@ -636,6 +637,23 @@ pub struct Renderer {
     /// is in flight or none was started.
     readback_result: std::sync::Arc<std::sync::Mutex<Option<f32>>>,
     readback_in_flight: bool,
+    /// Per-frame GPU time ([`super::gpu_timer`]).
+    gpu_timer: super::gpu_timer::GpuTimer,
+    /// Per-frame CPU time of [`Renderer::render`], milliseconds.
+    record_times: crate::clock::StepTimes,
+}
+
+/// How long the latest frames took to draw, for the overlay.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct FrameTimes {
+    /// 95th percentile of the GPU time per frame, milliseconds, or `None`
+    /// before the first read.
+    pub gpu_p95_ms: Option<f64>,
+    /// Whether the device can time the GPU at all (timestamp queries).
+    pub gpu_timed: bool,
+    /// 95th percentile of the CPU time [`Renderer::render`] takes to
+    /// upload and record a frame, milliseconds, or `None` before the first.
+    pub record_p95_ms: Option<f64>,
 }
 
 /// A vertex buffer that grows to fit what is written to it.
@@ -1639,6 +1657,8 @@ impl Renderer {
             }),
             readback_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             readback_in_flight: false,
+            gpu_timer: super::gpu_timer::GpuTimer::new(device, queue),
+            record_times: crate::clock::StepTimes::new(),
         }
     }
 
@@ -1819,6 +1839,17 @@ impl Renderer {
     /// What the last frame drew.
     pub fn stats(&self) -> FrameStats {
         self.stats
+    }
+
+    /// How long the latest frames took on the GPU and to record.
+    pub fn frame_times(&self) -> FrameTimes {
+        FrameTimes {
+            gpu_p95_ms: self.gpu_timer.p95_ms(),
+            gpu_timed: self.gpu_timer.supported(),
+            record_p95_ms: self
+                .record_times
+                .recent_percentile(crate::clock::OVERLAY_STEPS, 95.0),
+        }
     }
 
     /// The float radiance target of the last frame, W m^-2 sr^-1 per band
@@ -2301,6 +2332,7 @@ impl Renderer {
         overlay: Option<&str>,
         exposure: Exposure,
     ) {
+        let started = crate::clock::now_seconds();
         self.frame += 1;
         self.take_readback();
         let pre = self.pre;
@@ -2564,6 +2596,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        self.gpu_timer.begin_frame();
         let mut stats = FrameStats {
             lights: light_count,
             ..FrameStats::default()
@@ -2588,7 +2621,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timer.start(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2836,7 +2869,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timer.finish(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2861,8 +2894,12 @@ impl Renderer {
                 self.brush.draw(&mut pass);
             }
         }
+        self.gpu_timer.end(&mut encoder);
         self.queue.submit([encoder.finish()]);
+        self.gpu_timer.submitted();
         self.stats = stats;
+        self.record_times
+            .record((crate::clock::now_seconds() - started) * 1e3);
         if start_readback {
             self.readback_in_flight = true;
             let result = std::sync::Arc::clone(&self.readback_result);
@@ -2947,6 +2984,7 @@ impl Renderer {
     /// the exposure it read as the next pre-exposure.
     fn take_readback(&mut self) {
         let _ = self.device.poll(wgpu::PollType::Poll);
+        self.gpu_timer.collect();
         let done = self.readback_result.lock().expect("readback").take();
         if let Some(e) = done {
             self.readback_in_flight = false;

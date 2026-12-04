@@ -203,6 +203,9 @@ pub struct OverlayInfo {
     pub exposure_fixed: Option<f64>,
     /// The matter pipeline.
     pub matter: MatterStats,
+    /// GPU and recording time of the latest frames; nothing is shown
+    /// before the first frame was recorded.
+    pub frame_times: crate::render::gpu::FrameTimes,
 }
 
 impl OverlayInfo {
@@ -241,11 +244,19 @@ impl OverlayInfo {
                 (None, Some(step)) => format!("fps -  matter step p95 {step:.2} ms"),
                 (None, None) => "fps -".to_string(),
             },
-            match self.exposure_fixed {
-                Some(stops) => format!("exposure fixed {}", format_stops(stops)),
-                None => "exposure auto".to_string(),
-            },
         ];
+        let t = &self.frame_times;
+        if let Some(record) = t.record_p95_ms {
+            lines.push(match (t.gpu_timed, t.gpu_p95_ms) {
+                (true, Some(gpu)) => format!("gpu p95 {gpu:.2} ms  draw cpu p95 {record:.2} ms"),
+                (true, None) => format!("gpu -  draw cpu p95 {record:.2} ms"),
+                (false, _) => format!("gpu not timed  draw cpu p95 {record:.2} ms"),
+            });
+        }
+        lines.extend([match self.exposure_fixed {
+            Some(stops) => format!("exposure fixed {}", format_stops(stops)),
+            None => "exposure auto".to_string(),
+        }]);
         let m = &self.matter;
         lines.push(format!(
             "cells selected {}  ready {}  pending {}",
@@ -405,6 +416,7 @@ mod tests {
             frame_count: 6,
             fps: Some(59.94),
             exposure_fixed: None,
+            frame_times: Default::default(),
             matter: MatterStats {
                 cells_selected: 12,
                 cells_ready: 9,
@@ -493,6 +505,14 @@ mod tests {
         let mut stepped = info();
         stepped.matter.frame_step_p95_ms = Some(1.234);
         assert_eq!(stepped.lines()[5], "fps 59.9  matter step p95 1.23 ms");
+        let mut timed = info();
+        timed.frame_times.record_p95_ms = Some(0.5);
+        assert_eq!(timed.lines()[6], "gpu not timed  draw cpu p95 0.50 ms");
+        timed.frame_times.gpu_timed = true;
+        assert_eq!(timed.lines()[6], "gpu -  draw cpu p95 0.50 ms");
+        timed.frame_times.gpu_p95_ms = Some(7.126);
+        assert_eq!(timed.lines()[6], "gpu p95 7.13 ms  draw cpu p95 0.50 ms");
+        assert_eq!(timed.lines()[7], "exposure auto");
         assert_eq!(l[6], "exposure auto");
         assert_eq!(l[7], "cells selected 12  ready 9  pending 3");
         assert_eq!(l[8], "meshes 4  triangles 5120  lights 1");
