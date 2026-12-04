@@ -732,6 +732,8 @@ impl WorkerPool {
                 std::thread::Builder::new()
                     .name(format!("gx-worker-{i}"))
                     .spawn(move || {
+                        // Computing yields to the frame thread.
+                        crate::background::lower_this_thread();
                         while let Some(work) = queue.take(i) {
                             match work {
                                 Work::Compute(task) => run_task(&shared, *task),

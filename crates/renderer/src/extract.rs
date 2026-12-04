@@ -705,13 +705,18 @@ impl ExtractPool {
                 let tx = result_tx.clone();
                 std::thread::Builder::new()
                     .name(format!("gx-extract-{i}"))
-                    .spawn(move || loop {
-                        let job = rx.lock().expect("job queue lock").recv();
-                        let Ok(inputs) = job else {
-                            break;
-                        };
-                        if tx.send(run(&inputs)).is_err() {
-                            break;
+                    .spawn(move || {
+                        // Extraction yields to the frame thread.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        gx_worker::lower_this_thread();
+                        loop {
+                            let job = rx.lock().expect("job queue lock").recv();
+                            let Ok(inputs) = job else {
+                                break;
+                            };
+                            if tx.send(run(&inputs)).is_err() {
+                                break;
+                            }
                         }
                     })
                     .expect("spawning an extraction worker")

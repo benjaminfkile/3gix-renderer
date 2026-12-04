@@ -2971,6 +2971,7 @@ mod native {
                 // A cached copy of a listed address whose hash differs is
                 // deleted (`client-compute.md` section 2.7).
                 self.handle.spawn_blocking(move || {
+                    gx_worker::lower_this_thread();
                     for (address, later) in &corrections.sections {
                         let name = to_hex(address);
                         let Some(bytes) = cache.get(BlobKind::Section, &name) else {
@@ -3182,6 +3183,7 @@ mod native {
                 let generation = self.layer_maps.len();
                 self.decoding += 1;
                 self.handle.spawn_blocking(move || {
+                    gx_worker::lower_this_thread();
                     let outcome = crate::tiles::build_tile(&req);
                     let _ = tx.send(Internal::Event(
                         generation,
@@ -3504,6 +3506,7 @@ mod native {
                         let generation = self.layer_maps.len();
                         self.decoding += 1;
                         self.handle.spawn_blocking(move || {
+                            gx_worker::lower_this_thread();
                             let outcome =
                                 cell_from_arrived(&key, &done.sections, &done.layers, extent);
                             let _ = tx.send(Internal::Event(
@@ -3524,6 +3527,7 @@ mod native {
                         let kinds = self.build.layer_kinds();
                         self.decoding += 1;
                         self.handle.spawn_blocking(move || {
+                            gx_worker::lower_this_thread();
                             let sections: Vec<Arc<[u8]>> =
                                 done.sections.iter().map(|a| a.bytes.clone()).collect();
                             let outcome = crate::tiles::decode_tile_timed(
@@ -3849,6 +3853,7 @@ mod native {
         let bytes: Arc<[u8]> = Arc::from(bytes);
         let raw = bytes.clone();
         tokio::task::spawn_blocking(move || {
+            gx_worker::lower_this_thread();
             gx_worker::job::check_section(&key, &raw).map_err(|e| e.message)
         })
         .await
@@ -3873,10 +3878,13 @@ mod native {
         let name = to_hex(&address);
         if let Some(c) = &cache {
             let (c2, n2) = (c.clone(), name.clone());
-            let cached = tokio::task::spawn_blocking(move || c2.get(BlobKind::Section, &n2))
-                .await
-                .ok()
-                .flatten();
+            let cached = tokio::task::spawn_blocking(move || {
+                gx_worker::lower_this_thread();
+                c2.get(BlobKind::Section, &n2)
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(bytes) = cached {
                 let stale = correction
                     .as_ref()
@@ -3914,6 +3922,7 @@ mod native {
                 if let Some(c) = cache {
                     let (n2, b2) = (name.clone(), a.bytes.clone());
                     let _ = tokio::task::spawn_blocking(move || {
+                        gx_worker::lower_this_thread();
                         if let Err(e) = c.put(BlobKind::Section, &n2, &b2) {
                             tracing::warn!(name = n2, "could not cache the section: {e}");
                         }
@@ -3941,6 +3950,7 @@ mod native {
         };
         let raw = bytes.clone();
         tokio::task::spawn_blocking(move || {
+            gx_worker::lower_this_thread();
             timed!(CELL_DECODE, gx_core::matter::decode(&cell, &raw))
                 .map(|s| Arrived {
                     bytes: raw.clone(),
@@ -3994,10 +4004,13 @@ mod native {
         let name = to_hex(&address);
         if let Some(c) = &cache {
             let (c2, n2) = (c.clone(), name.clone());
-            let cached = tokio::task::spawn_blocking(move || c2.get(BlobKind::Section, &n2))
-                .await
-                .ok()
-                .flatten();
+            let cached = tokio::task::spawn_blocking(move || {
+                gx_worker::lower_this_thread();
+                c2.get(BlobKind::Section, &n2)
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(bytes) = cached {
                 if sha256(&bytes) != expected {
                     // Another version: computed here, or replaced by the
@@ -4025,6 +4038,7 @@ mod native {
                     if let Some(c) = cache {
                         let (n2, b2) = (name.clone(), a.bytes.clone());
                         let _ = tokio::task::spawn_blocking(move || {
+                            gx_worker::lower_this_thread();
                             if let Err(e) = c.put(BlobKind::Section, &n2, &b2) {
                                 tracing::warn!(name = n2, "could not cache the section: {e}");
                             }

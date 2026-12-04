@@ -654,6 +654,14 @@ pub struct FrameTimes {
     /// 95th percentile of the CPU time [`Renderer::render`] takes to
     /// upload and record a frame, milliseconds, or `None` before the first.
     pub record_p95_ms: Option<f64>,
+    /// 95th percentile of a whole tick on the frame thread (input, the
+    /// simulation, the matter step, the scene), milliseconds, or `None`
+    /// where not measured.
+    pub tick_p95_ms: Option<f64>,
+    /// 95th percentile of a drawn frame's wait for the display (taking the
+    /// surface texture and presenting it), milliseconds, or `None` where
+    /// not measured.
+    pub display_wait_p95_ms: Option<f64>,
 }
 
 /// A vertex buffer that grows to fit what is written to it.
@@ -1849,6 +1857,8 @@ impl Renderer {
             record_p95_ms: self
                 .record_times
                 .recent_percentile(crate::clock::OVERLAY_STEPS, 95.0),
+            tick_p95_ms: None,
+            display_wait_p95_ms: None,
         }
     }
 

@@ -841,6 +841,8 @@ pub fn run_windowed(
         occluded: false,
         occluded_try: None,
         fps: Fps::default(),
+        tick_times: crate::clock::StepTimes::new(),
+        wait_times: crate::clock::StepTimes::new(),
         cursor: (0.0, 0.0),
         error: None,
     };
@@ -994,6 +996,11 @@ struct App {
     /// When a draw was last asked for while occluded.
     occluded_try: Option<Instant>,
     fps: Fps,
+    /// The whole of each tick on the frame thread, milliseconds.
+    tick_times: crate::clock::StepTimes,
+    /// Each drawn frame's wait for the display (taking the surface
+    /// texture and presenting it), milliseconds.
+    wait_times: crate::clock::StepTimes,
     /// The cursor's last position, physical pixels.
     cursor: (f64, f64),
     error: Option<anyhow::Error>,
@@ -1091,7 +1098,13 @@ impl App {
             return;
         };
         let size = gfx.renderer.size();
-        let frame_times = gfx.renderer.frame_times();
+        let recent =
+            |t: &crate::clock::StepTimes| t.recent_percentile(crate::clock::OVERLAY_STEPS, 95.0);
+        let frame_times = crate::render::gpu::FrameTimes {
+            tick_p95_ms: recent(&self.tick_times),
+            display_wait_p95_ms: recent(&self.wait_times),
+            ..gfx.renderer.frame_times()
+        };
         let t = self.started.elapsed().as_secs_f64();
         self.sim.prepare_light(&self.camera);
         let near = self.world.matter_distances(self.sim.system(), &self.camera);
@@ -1230,6 +1243,7 @@ impl App {
         self.next_frame = self.frame_interval.map(|i| now + i);
         self.fps.frame(now);
         let exposure = self.controls.exposure(Some(adapt));
+        let wait_started = Instant::now();
         let texture = match gfx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -1251,9 +1265,13 @@ impl App {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let text = (!overlay.is_empty()).then_some(overlay.as_str());
+        let mut waited = wait_started.elapsed();
         gfx.renderer.render(&view, &scene, text, exposure);
         gfx.window.pre_present_notify();
+        let present_started = Instant::now();
         gfx.queue.present(texture);
+        waited += present_started.elapsed();
+        self.wait_times.record(waited.as_secs_f64() * 1e3);
         let t = self.started.elapsed().as_secs_f64();
         self.redraw.drawn(scene, overlay, exposure, t, need);
     }
@@ -1345,7 +1363,10 @@ impl ApplicationHandler for App {
         // Tick when due; draw only what a tick decided to draw
         // (`crate::redraw`). Between ticks the loop sleeps.
         if Instant::now() >= self.next_tick {
+            let started = Instant::now();
             self.tick();
+            self.tick_times
+                .record(started.elapsed().as_secs_f64() * 1e3);
         }
         if self.api.destroyed() {
             // `destroy`: the loop stops; the window, its surface, and the

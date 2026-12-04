@@ -41,6 +41,8 @@ pub mod stats;
 pub mod upload;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod background;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cache;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
@@ -57,6 +59,8 @@ pub use upload::{
     BROWSER_QUEUE_BYTES, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, MIN_RETRY_AFTER_MS, NATIVE_QUEUE_BYTES,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use background::lower_this_thread;
 #[cfg(not(target_arch = "wasm32"))]
 pub use cache::DiskCache;
 #[cfg(not(target_arch = "wasm32"))]

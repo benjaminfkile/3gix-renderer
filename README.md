@@ -72,7 +72,15 @@ start and end of the frame (`src/render/gpu_timer.rs`; `gpu not timed` on a
 device without timestamp queries), and `draw cpu` is how long the CPU takes
 to upload and record the frame. All three are the 95th percentile of the
 latest frames. A low fps with a large `gpu` and small CPU times means the
-GPU is the limit; the other way round, the CPU.
+GPU is the limit; the other way round, the CPU. The native window adds a
+line: `tick cpu` is a whole tick of the frame thread (input, the
+simulation, the matter step, building the scene) and `display wait` is how
+long a frame waits for the display (taking the surface texture and
+presenting it).
+
+Background threads (module workers, extraction, decoding, tile builds) run
+below the default priority (`crates/worker/src/background.rs`), so the
+frame thread never waits behind them (`rendering.md` section 4).
 
 Headless runs also take `--view <home|0-9>` (the `Home` view, the default,
 or the view a number key jumps to), `--view-distance-scale <f64>` (a factor

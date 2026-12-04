@@ -253,6 +253,11 @@ impl OverlayInfo {
                 (false, _) => format!("gpu not timed  draw cpu p95 {record:.2} ms"),
             });
         }
+        if let (Some(tick), Some(wait)) = (t.tick_p95_ms, t.display_wait_p95_ms) {
+            lines.push(format!(
+                "tick cpu p95 {tick:.2} ms  display wait p95 {wait:.2} ms"
+            ));
+        }
         lines.extend([match self.exposure_fixed {
             Some(stops) => format!("exposure fixed {}", format_stops(stops)),
             None => "exposure auto".to_string(),
@@ -513,6 +518,12 @@ mod tests {
         timed.frame_times.gpu_p95_ms = Some(7.126);
         assert_eq!(timed.lines()[6], "gpu p95 7.13 ms  draw cpu p95 0.50 ms");
         assert_eq!(timed.lines()[7], "exposure auto");
+        timed.frame_times.tick_p95_ms = Some(3.0);
+        timed.frame_times.display_wait_p95_ms = Some(12.5);
+        assert_eq!(
+            timed.lines()[7],
+            "tick cpu p95 3.00 ms  display wait p95 12.50 ms"
+        );
         assert_eq!(l[6], "exposure auto");
         assert_eq!(l[7], "cells selected 12  ready 9  pending 3");
         assert_eq!(l[8], "meshes 4  triangles 5120  lights 1");
