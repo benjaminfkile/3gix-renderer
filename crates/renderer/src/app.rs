@@ -815,6 +815,8 @@ fn start_report(
         "layers": build.layers.len(),
         "max_fps": config.max_fps,
         "cache": config.cache_dir.is_some(),
+        "memory_available_bytes": crate::flight_report::process::system_memory().map(|m| m.1),
+        "memory_total_bytes": crate::flight_report::process::system_memory().map(|m| m.0),
     });
     match crate::flight_report::FlightReport::start(dir, utc_ms, header, fetcher.worker_stats()) {
         Ok(report) => {
@@ -866,9 +868,15 @@ pub fn run_windowed(
                 config.options.hide_layers.as_deref(),
             );
             fetcher.set_hidden_layers(w.hidden_layers().clone());
-            if let Some(bytes) = config.memory_budget {
-                w.set_memory_budget(bytes);
-            }
+            // The window's budget follows the memory free at launch
+            // (`crate::budget::launch_budget`) unless one was given.
+            let available = crate::flight_report::process::system_memory().map(|m| m.1);
+            w.set_memory_budget(
+                config
+                    .memory_budget
+                    .unwrap_or_else(|| crate::budget::launch_budget(available)),
+            );
+            tracing::info!(bytes = w.memory_budget(), available, "memory budget");
             w
         },
         fetcher,
@@ -1133,7 +1141,9 @@ impl App {
             || input.up
             || input.down
             || input.look != (0.0, 0.0)
-            || input.wheel != 0.0;
+            || input.wheel != 0.0
+            || input.axes != (0.0, 0.0, 0.0)
+            || input.turn != (0.0, 0.0, 0.0);
         self.spawner.frame(
             self.sim.system(),
             &self.world,
@@ -1218,6 +1228,8 @@ impl App {
                     triangle_sizes,
                     detail_factor: self.world.detail_factor(),
                     build: self.fetcher.build().build_id.clone(),
+                    #[cfg(feature = "memory-report")]
+                    memory_report: serde_json::to_value(self.world.memory_report()).ok(),
                     held_bytes: self.world.held_bytes(),
                     budget_bytes: self.world.memory_budget(),
                     tiles_held: self.world.surfaces().cached(),

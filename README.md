@@ -104,8 +104,9 @@ without reading numbers off the overlay. Each line is a JSON object:
   tiles' triangles by how large they come out on the screen and by tile
   level (`src/triangle_sizes.rs`); cells and tiles;
   what was streamed, read from the cache, and computed; compute jobs
-  waiting; the upload queue; the camera; and the process's memory and CPU
-  use. When a layer's totals moved, also what each layer's computed
+  waiting; the upload queue; the camera; the process's memory, CPU use,
+  and page faults; and, on Windows, the system's memory and how much of
+  it is available. When a layer's totals moved, also what each layer's computed
   sections cost so far: how many, how many empty, their bytes, and the
   seconds spent preparing, getting source tiles, and inside the module.
 - `summary`, when the window closes: the whole flight's spreads, the
@@ -121,7 +122,8 @@ the direction is `forward`, `back`, `left`, `right`, `up`, `down`, or
 turns the camera up that many degrees per second (negative: down), which a
 flight ahead over a round surface needs to stay near it. For example
 `5:hold,15:up@8000,60:forward@100000^-0.88`. `--memory-budget <bytes>`
-replaces the platform's memory budget for a run, to reach it sooner.
+replaces the window's memory budget for a run (a quarter of the memory
+available at launch, between 512 MiB and 2 GiB, `docs/architecture.md`).
 
 The report costs the frame thread one copy of numbers it already has, once
 a second. Sorting, the system calls, and the file are a background

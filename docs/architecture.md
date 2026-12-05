@@ -225,7 +225,8 @@ The budget is chosen once at start by the platform layer
 
 | Platform | Budget | Why |
 |---|---|---|
-| native | 2 GiB | memory to spare, and freed memory goes back to the system |
+| native, headless | 2 GiB | memory to spare, and the same on every machine a benchmark runs on |
+| native, the window | a quarter of the physical memory available at launch, at least 512 MiB and at most 2 GiB (`budget::launch_budget`); `--memory-budget` replaces it | most of the budget is tiles kept in case the view returns, and a machine with little memory free begins paging when the process grows by gigabytes |
 | browser | 512 MiB | WebAssembly memory never shrinks: the highest point while loading is what the page keeps |
 | browser, `matchMedia("(pointer: coarse)")` matches and `navigator.deviceMemory` is 8 or more | 384 MiB | large phones and tablets keep a tab this size, with room to move |
 | browser, `matchMedia("(pointer: coarse)")` matches and `navigator.deviceMemory` is under 8 or not reported (Safari), or `navigator.deviceMemory` is at most 4 | 192 MiB | other phones and small tablets end tabs that hold much more |

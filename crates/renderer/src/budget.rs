@@ -9,10 +9,38 @@
 //! moves the held bytes may rise to the budget ([`Detail`]). The browser's
 //! budget follows the device's memory ([`browser_budget`]).
 
-/// The native default: 2 GiB. A desktop has memory to spare and freed
-/// memory goes back to the system, so the budget only keeps the caches
-/// from growing without end on a long flight.
+/// The native default, and the most the native window takes
+/// ([`launch_budget`]): 2 GiB. With memory to spare the budget only keeps
+/// the caches from growing without end on a long flight.
 pub const NATIVE_BUDGET_BYTES: u64 = 2 << 30;
+
+/// The least the native window's budget is ([`launch_budget`]): 512 MiB,
+/// several times what one view draws.
+pub const NATIVE_LEAST_BUDGET_BYTES: u64 = 512 << 20;
+
+/// The part of the memory available at launch that the native window's
+/// budget takes ([`launch_budget`]).
+pub const LAUNCH_FRACTION: f64 = 0.25;
+
+/// The native window's budget for a machine with `available` bytes of
+/// physical memory free as it launches (`None`: the system did not say):
+/// [`LAUNCH_FRACTION`] of it, at least [`NATIVE_LEAST_BUDGET_BYTES`] and
+/// at most [`NATIVE_BUDGET_BYTES`], which is also the answer for `None`.
+///
+/// Most of what the budget holds is tiles kept in case the view comes
+/// back to them, and the process takes about 1.5 GB besides (the
+/// workers, the GPU copies). Measured 2026-12-05: on a 16 GB machine
+/// with 5 GB free the fixed 2 GiB took the process to 3.5 GB, the system
+/// began paging, and a flight dropped to a few frames a second for tens
+/// of seconds; the same scripted flight at 2 GiB, 1 GiB, and 512 MiB drew
+/// the same frames at the same rate.
+pub fn launch_budget(available: Option<u64>) -> u64 {
+    match available {
+        Some(bytes) => ((bytes as f64 * LAUNCH_FRACTION) as u64)
+            .clamp(NATIVE_LEAST_BUDGET_BYTES, NATIVE_BUDGET_BYTES),
+        None => NATIVE_BUDGET_BYTES,
+    }
+}
 
 /// The browser default: 512 MiB. WebAssembly memory never shrinks, so the
 /// highest point while loading is what the page keeps for its whole life;
@@ -24,6 +52,14 @@ pub const BROWSER_BUDGET_BYTES: u64 = 512 << 20;
 /// and small tablets end a tab that holds much more, and their views are
 /// small enough that the drawn tiles and cells fit well inside.
 pub const SMALL_DEVICE_BUDGET_BYTES: u64 = 192 << 20;
+
+/// A pass that finds the held bytes over the eviction limit
+/// ([`Detail::limit`]) lets go down to this fraction of it, least
+/// recently used first. Measured 2026-12-05 with a 1 GiB budget on a
+/// flight that brings tiles in all the time: letting go only down to the
+/// limit made every pass an eviction pass, and the frame thread's matter
+/// step went from 4 ms to 9 ms at the 99th percentile.
+pub const EVICT_TO_FRACTION: f64 = 0.97;
 
 /// Asking ahead resumes once the held bytes fall below this fraction of
 /// the eviction limit ([`Detail::limit`], `docs/architecture.md`,
@@ -296,6 +332,11 @@ mod tests {
         assert_eq!(NATIVE_BUDGET_BYTES, 2 * 1024 * 1024 * 1024);
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(platform_budget(), NATIVE_BUDGET_BYTES);
+        // A quarter of what is free at launch, within the two bounds.
+        assert_eq!(launch_budget(None), NATIVE_BUDGET_BYTES);
+        assert_eq!(launch_budget(Some(64 << 30)), NATIVE_BUDGET_BYTES);
+        assert_eq!(launch_budget(Some(5 << 30)), (5 << 30) / 4);
+        assert_eq!(launch_budget(Some(1 << 30)), NATIVE_LEAST_BUDGET_BYTES);
         let mib = 1024 * 1024;
         assert_eq!(browser_budget(false, None), 512 * mib);
         assert_eq!(browser_budget(false, Some(8.0)), 512 * mib);

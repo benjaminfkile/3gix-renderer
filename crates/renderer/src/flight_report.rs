@@ -94,6 +94,10 @@ pub struct Sample {
     pub camera_speed: f64,
     /// The drawn size, pixels.
     pub size: (u32, u32),
+    /// The memory report (`crate::memory`), in a build with the
+    /// `memory-report` feature: what the allocator holds and what each
+    /// kind of thing the renderer keeps takes.
+    pub memory_report: Option<Value>,
     /// The build drawn now: the active one once its description has
     /// arrived, which may be after the header was written.
     pub build: String,
@@ -530,8 +534,16 @@ impl Writer {
                 "memory_bytes": usage.memory_bytes,
                 "cpu_seconds": usage.cpu_seconds.map(round),
                 "cpu_cores": cores.map(round),
+                "page_faults": usage.page_faults,
+            },
+            "system": {
+                "memory_bytes": usage.system_memory.map(|m| m.0),
+                "memory_available_bytes": usage.system_memory.map(|m| m.1),
             },
         });
+        if let (Some(o), Some(m)) = (extra.as_object_mut(), &s.memory_report) {
+            o.insert("memory_report".to_string(), m.clone());
+        }
         // The build, when it is first known and when it changes.
         if s.build != self.last_build {
             if let Some(o) = extra.as_object_mut() {
@@ -625,11 +637,23 @@ pub mod process {
         pub memory_bytes: Option<u64>,
         /// CPU seconds used since it started, every thread together.
         pub cpu_seconds: Option<f64>,
+        /// Page faults since it started: every fault on Windows, the
+        /// faults that read from disk elsewhere.
+        pub page_faults: Option<u64>,
+        /// Bytes of physical memory the system has, and has available
+        /// now.
+        pub system_memory: Option<(u64, u64)>,
     }
 
     /// Asks the system.
     pub fn usage() -> Usage {
         imp::usage()
+    }
+
+    /// Bytes of physical memory the system has, and has available now,
+    /// or `None` where the system gave no answer.
+    pub fn system_memory() -> Option<(u64, u64)> {
+        imp::system_memory()
     }
 
     #[cfg(windows)]
@@ -663,6 +687,22 @@ pub mod process {
                 kernel: *mut u64,
                 user: *mut u64,
             ) -> i32;
+            fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+        }
+
+        /// `MEMORYSTATUSEX`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryStatus {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
         }
 
         pub fn usage() -> Usage {
@@ -684,7 +724,20 @@ pub mod process {
                 memory_bytes: memory.then_some(counters.working_set_size as u64),
                 // 100 nanosecond units.
                 cpu_seconds: times.then(|| (kernel + user) as f64 / 1e7),
+                page_faults: memory.then_some(u64::from(counters.page_fault_count)),
+                system_memory: system_memory(),
             }
+        }
+
+        pub fn system_memory() -> Option<(u64, u64)> {
+            let mut status = MemoryStatus {
+                length: std::mem::size_of::<MemoryStatus>() as u32,
+                ..MemoryStatus::default()
+            };
+            // SAFETY: the pointer is to a live `MEMORYSTATUSEX` with its
+            // length set, which the call fills.
+            let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+            ok.then_some((status.total_phys, status.avail_phys))
         }
     }
 
@@ -699,7 +752,7 @@ pub mod process {
         /// CPU seconds from `getrusage`: user and system time, each a
         /// seconds field and a microseconds field whose low 32 bits hold
         /// the value on every 64-bit Unix.
-        fn cpu_seconds() -> Option<f64> {
+        fn cpu_seconds_and_faults() -> Option<(f64, u64)> {
             let mut r = [0i64; 18];
             // SAFETY: `struct rusage` is 144 bytes of 8-byte fields on
             // 64-bit Unix systems, which the array covers; `who` 0 is this
@@ -708,7 +761,12 @@ pub mod process {
                 return None;
             }
             let micros = |x: i64| f64::from(x as i32) / 1e6;
-            Some(r[0] as f64 + micros(r[1]) + r[2] as f64 + micros(r[3]))
+            // After the two times: the largest resident size, three
+            // unused sizes, the minor faults, then the major faults.
+            Some((
+                r[0] as f64 + micros(r[1]) + r[2] as f64 + micros(r[3]),
+                r[9].max(0) as u64,
+            ))
         }
 
         #[cfg(target_vendor = "apple")]
@@ -749,10 +807,84 @@ pub mod process {
         }
 
         pub fn usage() -> Usage {
+            let times = cpu_seconds_and_faults();
             Usage {
                 memory_bytes: memory_bytes(),
-                cpu_seconds: cpu_seconds(),
+                cpu_seconds: times.map(|t| t.0),
+                page_faults: times.map(|t| t.1),
+                system_memory: system_memory(),
             }
+        }
+
+        /// From `/proc/meminfo`: `MemTotal` and `MemAvailable`, kilobytes.
+        #[cfg(not(target_vendor = "apple"))]
+        pub fn system_memory() -> Option<(u64, u64)> {
+            let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let field = |name: &str| -> Option<u64> {
+                let line = text.lines().find(|l| l.starts_with(name))?;
+                let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+                Some(kb * 1024)
+            };
+            Some((field("MemTotal:")?, field("MemAvailable:")?))
+        }
+
+        /// The physical memory from `hw.memsize`, and as available the
+        /// pages the kernel counts free, inactive, or purgeable, which it
+        /// gives to whoever asks.
+        #[cfg(target_vendor = "apple")]
+        pub fn system_memory() -> Option<(u64, u64)> {
+            extern "C" {
+                fn sysctlbyname(
+                    name: *const u8,
+                    old: *mut u64,
+                    old_len: *mut usize,
+                    new: *const u8,
+                    new_len: usize,
+                ) -> i32;
+                fn mach_host_self() -> u32;
+                fn host_statistics64(
+                    host: u32,
+                    flavor: i32,
+                    info: *mut u32,
+                    count: *mut u32,
+                ) -> i32;
+            }
+            let read = |name: &[u8]| -> Option<u64> {
+                let mut value = 0u64;
+                let mut len = std::mem::size_of::<u64>();
+                // SAFETY: the name ends in a zero byte, and the value and
+                // its length are live and 8 bytes, the most either name
+                // gives.
+                let ok = unsafe {
+                    sysctlbyname(name.as_ptr(), &mut value, &mut len, std::ptr::null(), 0)
+                } == 0;
+                ok.then_some(value)
+            };
+            let total = read(b"hw.memsize\0")?;
+            let page = read(b"hw.pagesize\0")?;
+            // `vm_statistics64` as 32-bit words: its first four fields are
+            // the free, active, inactive, and wired page counts, and the
+            // purgeable count is the word after the nine 64-bit counters that
+            // follow them.
+            const HOST_VM_INFO64: i32 = 4;
+            let mut words = [0u32; 64];
+            let mut count = 38u32;
+            // SAFETY: the buffer is longer than the `count` words asked
+            // for, and the call writes at most that many.
+            let ok = unsafe {
+                host_statistics64(
+                    mach_host_self(),
+                    HOST_VM_INFO64,
+                    words.as_mut_ptr(),
+                    &mut count,
+                )
+            } == 0;
+            if !ok {
+                return None;
+            }
+            let (free, inactive, purgeable) = (words[0], words[2], words[22]);
+            let pages = u64::from(free) + u64::from(inactive) + u64::from(purgeable);
+            Some((total, (pages * page).min(total)))
         }
     }
 
@@ -760,6 +892,10 @@ pub mod process {
     mod imp {
         pub fn usage() -> super::Usage {
             super::Usage::default()
+        }
+
+        pub fn system_memory() -> Option<(u64, u64)> {
+            None
         }
     }
 }
@@ -788,6 +924,8 @@ mod tests {
         let u = process::usage();
         assert!(u.memory_bytes.is_some_and(|b| b > 1 << 20));
         assert!(u.cpu_seconds.is_some_and(|s| s >= 0.0));
+        let (total, available) = process::system_memory().expect("the system's memory");
+        assert!(total > 1 << 30 && available > 0 && available <= total);
     }
 
     #[test]
@@ -839,7 +977,9 @@ mod tests {
         assert_eq!(lines[2]["tick_ms"]["n"], 2);
         assert_eq!(lines[3]["tick_ms"]["n"], 2);
         assert_eq!(lines[3]["tick_ms"]["max"], 7.0);
-        assert_eq!(lines[2]["fps"], 2.0);
+        // Two frames over a second measured from just after the start.
+        let fps = lines[2]["fps"].as_f64().expect("the frame rate");
+        assert!((fps - 2.0).abs() < 0.05, "{fps} fps");
         assert_eq!(lines[2]["flying"], 0.5);
         assert_eq!(lines[2]["stalls"], 1);
         // The layers are written when they change, and in the summary.

@@ -119,7 +119,8 @@ FLAGS:
     --flight-report <dir>          the window: write what the flight did, second by second,
                                    to a new file in this directory (see the README)
     --memory-budget <bytes>        the window: hold at most this much matter in memory instead
-                                   of the platform's default (2 GiB natively); for testing
+                                   of a quarter of the memory available at launch (512 MiB to
+                                   2 GiB)
     --flight-script <steps>        the window: fly these steps instead of waiting for the keys,
                                    then close: <seconds>:<direction>[@<speed>], comma separated
                                    (see the README)

@@ -657,7 +657,12 @@ impl World {
         let mut ev = crate::budget::Evicted::default();
         let limit = self.detail.limit(self.budget);
         if held > limit {
-            let mut over = held - limit;
+            // Down to a little under the limit, so a flight that keeps
+            // bringing tiles in is over it again after many passes, not
+            // the next one: a pass over the limit lists and sorts every
+            // tile held.
+            let floor = (limit as f64 * crate::budget::EVICT_TO_FRACTION) as u64;
+            let mut over = held - floor;
             ev.compacted = self.surfaces.compact_over(&mut over);
             if over > 0 {
                 let mut items: Vec<crate::budget::Candidate<Held>> = Vec::new();
