@@ -164,6 +164,10 @@ pub struct SheetMesh {
     pub can_show: bool,
     /// The box holding every position and target ([`top_bounds`]).
     pub bounds: Bounds,
+    /// [`SheetMesh::bounds`] of each block of the grid alone
+    /// ([`crate::tiles::block_bounds`]); empty for a mesh that cannot
+    /// show.
+    pub block_bounds: Vec<Bounds>,
     /// The sheet tile's rhythms, `None` when it has none
     /// ([`crate::rhythm`], `rendering.md` section 7 item 12).
     pub rhythms: Option<Arc<crate::rhythm::SheetRhythms>>,
@@ -484,6 +488,7 @@ pub fn with_sheets(
                 hidden_below: false,
                 can_show: false,
                 bounds: ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                block_bounds: Vec::new(),
                 rhythms,
                 state: t.state,
             });
@@ -543,6 +548,7 @@ pub fn with_sheets(
         let peak = agitation
             .iter()
             .fold([0.0f32; 2], |m, g| [m[0].max(g.height), m[1].max(g.length)]);
+        let block_bounds = crate::tiles::block_bounds(&grid.positions, &grid.targets).to_vec();
         meshes.push(SheetMesh {
             layer,
             positions: grid.positions,
@@ -562,6 +568,7 @@ pub fn with_sheets(
             depth_above: Vec::new(),
             hidden_below: false,
             can_show: true,
+            block_bounds,
             bounds: grid.bounds,
             rhythms,
             state: t.state,

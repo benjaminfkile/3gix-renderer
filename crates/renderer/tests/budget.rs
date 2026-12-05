@@ -844,6 +844,7 @@ fn rhythm_tile(
     use renderer::tiles::{Anchor, SurfaceShape, TileDrawInfo, TileGeometry, TileShape};
     let shape = TileShape {
         key,
+        block_bounds: [([0.0; 3], [0.0; 3]); 16],
         positions: Vec::new(),
         targets: Vec::new(),
         normals: Vec::new(),
@@ -862,6 +863,7 @@ fn rhythm_tile(
         },
     };
     let mesh = renderer::sheet_mesh::SheetMesh {
+        block_bounds: Vec::new(),
         layer: 1,
         positions: Vec::new(),
         targets: Vec::new(),

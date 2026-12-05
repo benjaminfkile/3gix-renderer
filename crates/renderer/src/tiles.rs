@@ -138,6 +138,15 @@ pub const PREFETCH: f64 = 1.6;
 /// `f32`.
 pub const ANCHOR_REACH: f64 = 50_000.0;
 
+/// The distance to the nearest drawn tile up to which [`ANCHOR_REACH`]
+/// holds as it is, meters. Farther from everything drawn, the same
+/// rounding is that much smaller on the screen, so the reach grows in
+/// proportion: [`ANCHOR_REACH`] times the nearest distance over this.
+/// Moving the anchor makes every drawn tile's GPU copy again in one
+/// frame (measured 2026-12-05: 30 to 150 ms once or twice a second in a
+/// fast flight tens of kilometers up, where millimeters cannot show).
+pub const ANCHOR_NEAR: f64 = 100.0;
+
 /// Grid the anchor snaps to, meters.
 pub const ANCHOR_GRID: f64 = 4096.0;
 
@@ -198,6 +207,9 @@ pub struct TileShape {
     /// target of the base, frame coordinates; with the shown sheets'
     /// tops, [`TileGeometry::drawn_bounds`].
     pub bounds: ([f64; 3], [f64; 3]),
+    /// [`TileShape::bounds`] of each block of the grid alone
+    /// ([`block_bounds`]): the blocks outside the picture are not drawn.
+    pub block_bounds: [([f64; 3], [f64; 3]); BLOCKS_PER_SIDE * BLOCKS_PER_SIDE],
     /// Length of the tile's edge along the reference shape, meters
     /// (approximately: a quarter of the x-y plane's circumference over `2^level`).
     pub edge: f64,
@@ -433,8 +445,10 @@ impl TileGeometry {
             .map(|b| b.map(|v| f32::from(v) / 255.0))
             .collect();
         let roughness = t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect();
+        let block_bounds = block_bounds(&grid.positions, &grid.targets);
         let tile_shape = Arc::new(TileShape {
             key,
+            block_bounds,
             positions: grid.positions,
             targets: grid.targets,
             normals: grid.normals,
@@ -496,6 +510,41 @@ fn unzip(z: u32) -> (u32, u32) {
 fn zip(i: u32, j: u32) -> u32 {
     (0..16).fold(0, |z, b| {
         z | ((i >> b) & 1) << (2 * b) | ((j >> b) & 1) << (2 * b + 1)
+    })
+}
+
+/// The blocks along a tile's side that are drawn or left out one by one
+/// where the tile reaches out of the picture ([`block_bounds`]).
+pub const BLOCKS_PER_SIDE: usize = 4;
+
+/// The box holding every position and target of each block of a tile's
+/// grid, [`BLOCKS_PER_SIDE`] a side, in the order of the index list
+/// ([`TileGeometry::indices`]): block `b`'s quads are the `b`-th
+/// sixteenth of the list, a quarter of quarter `b / 4`
+/// ([`quarter_indices`]). The vertices on the lines between blocks are in
+/// both.
+pub fn block_bounds(
+    positions: &[[f64; 3]],
+    targets: &[[f64; 3]],
+) -> [([f64; 3], [f64; 3]); BLOCKS_PER_SIDE * BLOCKS_PER_SIDE] {
+    let side = TILE_QUADS / BLOCKS_PER_SIDE;
+    core::array::from_fn(|b| {
+        let (q, part) = (b / 4, b % 4);
+        let i0 = ((q & 1) * 2 + (part & 1)) * side;
+        let j0 = ((q >> 1) * 2 + (part >> 1)) * side;
+        let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for j in j0..=j0 + side {
+            for i in i0..=i0 + side {
+                let v = j * TILE_VERTICES + i;
+                for p in [positions[v], targets[v]] {
+                    for (k, x) in p.into_iter().enumerate() {
+                        bounds.0[k] = bounds.0[k].min(x);
+                        bounds.1[k] = bounds.1[k].max(x);
+                    }
+                }
+            }
+        }
+        bounds
     })
 }
 
@@ -1216,6 +1265,9 @@ pub struct Surfaces {
     /// absent until its six roots have arrived.
     has_surface: BTreeMap<u64, bool>,
     anchors: BTreeMap<u64, Anchor>,
+    /// The distance from the camera to the nearest tile the latest
+    /// selection drew, per frame ([`ANCHOR_NEAR`]).
+    nearest: BTreeMap<u64, f64>,
     requests: Vec<SurfaceKey>,
     /// The latest selection's wanted set (`client-compute.md` section
     /// 2.8): every tile it asked for that has not arrived, with its
@@ -1995,7 +2047,29 @@ impl Surfaces {
                 half_x * VIEW_MARGIN,
                 half_y * VIEW_MARGIN,
             );
-            self.select_in_view(frame, cam, forward, focal, (cone, sides), &mut drawn);
+            let picture = view_sides(
+                forward,
+                [up.x, up.y, up.z],
+                half_x * PICTURE_MARGIN,
+                half_y * PICTURE_MARGIN,
+            );
+            let first = drawn.len();
+            self.select_in_view(
+                frame,
+                cam,
+                forward,
+                focal,
+                (cone, sides, picture),
+                &mut drawn,
+            );
+            let nearest = (drawn[first..].iter())
+                .map(|t| box_distance(cam, t.geometry.drawn_bounds()))
+                .fold(f64::INFINITY, f64::min);
+            if nearest.is_finite() {
+                self.nearest.insert(frame, nearest);
+            } else {
+                self.nearest.remove(&frame);
+            }
         }
         self.drawn = drawn;
         for k in &self.used {
@@ -2018,7 +2092,14 @@ impl Surfaces {
         cone: f64,
         drawn: &mut Vec<TileDrawInfo>,
     ) {
-        self.select_in_view(frame, cam, forward, focal, (cone, [[0.0; 3]; 4]), drawn);
+        self.select_in_view(
+            frame,
+            cam,
+            forward,
+            focal,
+            (cone, [[0.0; 3]; 4], [[0.0; 3]; 4]),
+            drawn,
+        );
     }
 
     /// [`Surfaces::select_in_frame`] for a view with sides: `view` is the
@@ -2029,7 +2110,7 @@ impl Surfaces {
         cam: [f64; 3],
         forward: [f64; 3],
         focal: f64,
-        (cone, sides): (f64, [[f64; 3]; 4]),
+        (cone, sides, picture): (f64, [[f64; 3]; 4], [[f64; 3]; 4]),
         drawn: &mut Vec<TileDrawInfo>,
     ) {
         let anchor = self.anchor(frame, cam);
@@ -2057,6 +2138,7 @@ impl Surfaces {
             focal,
             cone,
             sides,
+            picture,
             occluder,
             anchor,
         };
@@ -2274,14 +2356,66 @@ impl Surfaces {
             self.want_built(p, geo.edge * walk.focal / d, BuiltReason::Fallback);
             up = p.parent();
         }
-        drawn.push(TileDrawInfo {
-            geometry: geo,
+        // Outside the picture: wanted built as above, so it is ready for a
+        // turn, and not drawn. The tile under the camera is always drawn
+        // (`surfaceHeight` answers from it).
+        let whole = geo.drawn_bounds();
+        let entry = |indices: std::ops::Range<u32>| TileDrawInfo {
+            geometry: Arc::clone(&geo),
             anchor: walk.anchor,
             morph,
             indices,
             rhythms: Vec::new(),
             agitation: None,
-        });
+        };
+        let block = WHOLE_INDICES.end / (BLOCKS_PER_SIDE * BLOCKS_PER_SIDE) as u32;
+        let aligned = indices.start.is_multiple_of(block) && indices.len() as u32 >= block;
+        if walk.picture == [[0.0; 3]; 4] {
+            // A view without a picture's sides: nothing is left out.
+            drawn.push(entry(indices));
+            return;
+        }
+        if under(walk.cam, whole) || !aligned {
+            // Not taken apart: under the camera, or a part smaller than a
+            // block.
+            if under(walk.cam, whole) || in_sides(walk.cam, &walk.picture, whole) {
+                drawn.push(entry(indices));
+            }
+            return;
+        }
+        // Block by block: a whole tile or a whole quarter in the picture
+        // stays one entry; otherwise each of its blocks in the picture is
+        // drawn alone.
+        // A block is tested like a tile (`Self::visible`), with its own
+        // smaller box: in the picture and not below the horizon. A large
+        // tile's box reaches over the horizon long after most of the tile
+        // is under it.
+        let inside = |b: u32| {
+            // The base's block and its shown sheets' tops over it.
+            let bounds = (geo.sheets.iter())
+                .filter(|m| m.can_show)
+                .filter_map(|m| m.block_bounds.get(b as usize))
+                .fold(geo.block_bounds[b as usize], crate::sheet_mesh::union);
+            in_sides(walk.cam, &walk.picture, bounds)
+                && !below_shape(walk.cam, bounds, walk.occluder)
+        };
+        let blocks = (indices.start / block)..(indices.end / block);
+        if blocks.clone().all(inside) {
+            drawn.push(entry(indices));
+            return;
+        }
+        let mut b = blocks.start;
+        while b < blocks.end {
+            if b % 4 == 0 && b + 4 <= blocks.end && (b..b + 4).all(inside) {
+                drawn.push(entry(b * block..(b + 4) * block));
+                b += 4;
+                continue;
+            }
+            if inside(b) {
+                drawn.push(entry(b * block..(b + 1) * block));
+            }
+            b += 1;
+        }
     }
 
     /// The tiles of the latest selection.
@@ -2330,7 +2464,8 @@ impl Surfaces {
     }
 
     /// The frame's anchor, moved (snapped to [`ANCHOR_GRID`]) when the
-    /// camera is more than [`ANCHOR_REACH`] from it.
+    /// camera is more than [`ANCHOR_REACH`] from it, or proportionally
+    /// more while nothing drawn is near ([`ANCHOR_NEAR`]).
     fn anchor(&mut self, frame: u64, cam: [f64; 3]) -> Anchor {
         let snap = |v: f64| (v / ANCHOR_GRID).round() * ANCHOR_GRID;
         let next = |generation| Anchor {
@@ -2338,7 +2473,9 @@ impl Surfaces {
             generation,
         };
         let a = *self.anchors.entry(frame).or_insert_with(|| next(0));
-        let far = (0..3).any(|n| (cam[n] - a.position[n]).abs() > ANCHOR_REACH);
+        let nearest = self.nearest.get(&frame).copied().unwrap_or(0.0);
+        let reach = ANCHOR_REACH * (nearest / ANCHOR_NEAR).max(1.0);
+        let far = (0..3).any(|n| (cam[n] - a.position[n]).abs() > reach);
         if far {
             let moved = next(a.generation + 1);
             self.anchors.insert(frame, moved);
@@ -2547,6 +2684,9 @@ struct Walk {
     cone: f64,
     /// The view's four sides ([`view_sides`]).
     sides: [[f64; 3]; 4],
+    /// The picture's four sides, widened by [`PICTURE_MARGIN`]: what is
+    /// outside them is selected, kept ready, and not drawn.
+    picture: [[f64; 3]; 4],
     /// The radii along the frame's axes of the shape the surface never
     /// dips into ([`occluder_radii`]); zeros hide nothing.
     occluder: [f64; 3],
@@ -3127,6 +3267,15 @@ pub fn box_distance(p: [f64; 3], (lo, hi): ([f64; 3], [f64; 3])) -> f64 {
 /// ([`Surfaces::select`]): tiles just outside the view are held ready for
 /// a turn.
 pub const VIEW_MARGIN: f64 = 1.2;
+
+/// How much wider than the picture, each way, the sides are that decide
+/// what is drawn. Tiles between these and the view's sides
+/// ([`VIEW_MARGIN`]) are selected and kept built, so they are ready for
+/// a turn, but drawing them shows nothing (measured 2026-12-05: about a
+/// third of the triangles of a view from just above a surface). The
+/// margin covers what a tile's box does not: a sheet's top moved by its
+/// rhythms and its agitation, and `f32` rounding on the GPU.
+pub const PICTURE_MARGIN: f64 = 1.05;
 
 /// The four sides of a view from the camera looking along `forward` with
 /// `up` up (unit, frame axes) and half angles `half_x` and `half_y`,
@@ -5448,6 +5597,73 @@ pub(crate) mod tests {
         }
         assert!(checked > 4 * half as usize, "{checked} points checked");
         view_covered(&drawn, cam, forward, RADIUS_Z - 1_000.0);
+    }
+
+    /// With a picture's sides, the blocks of the selected tiles that are
+    /// outside the picture or below the horizon are not drawn, and every
+    /// other block is drawn exactly once, as without the sides.
+    #[test]
+    fn blocks_outside_the_picture_are_not_drawn() {
+        let (cam, forward) = low_camera(3000.0);
+        let mut s = Surfaces::new();
+        settle(&mut s, cam, forward, 11);
+        let focal = focal_px(720.0, FIELD_OF_VIEW_Y);
+        let mut all = Vec::new();
+        s.select_in_frame(FRAME, cam, forward, focal, 0.9, &mut all);
+        // A picture narrower than the cone the tiles were selected in.
+        let n = (0..3).map(|k| cam[k] * cam[k]).sum::<f64>().sqrt();
+        let up = cam.map(|x| x / n);
+        let picture = view_sides(forward, up, 0.5, 0.3);
+        let mut cut = Vec::new();
+        s.select_in_view(
+            FRAME,
+            cam,
+            forward,
+            focal,
+            (0.9, [[0.0; 3]; 4], picture),
+            &mut cut,
+        );
+        let occluder = (0..SURFACE_FACES)
+            .filter_map(|face| s.ready(&SurfaceKey::new(FRAME, face, 0, 0, 0).unwrap()))
+            .map(|g| occluder_radii(g.shape))
+            .reduce(|m, r| core::array::from_fn(|k| m[k].min(r[k])))
+            .unwrap();
+        let block = WHOLE_INDICES.end / (BLOCKS_PER_SIDE * BLOCKS_PER_SIDE) as u32;
+        // Every block drawn, with how often.
+        let blocks = |d: &[TileDrawInfo]| {
+            let mut out: BTreeMap<(SurfaceKey, u32), usize> = BTreeMap::new();
+            for t in d {
+                assert!(t.indices.start % block == 0 && t.indices.end % block == 0);
+                for b in t.indices.start / block..t.indices.end / block {
+                    *out.entry((t.geometry.key, b)).or_default() += 1;
+                }
+            }
+            out
+        };
+        let (all_blocks, cut_blocks) = (blocks(&all), blocks(&cut));
+        let by_key = by_key(&all);
+        let (mut kept, mut left_out) = (0, 0);
+        for (&(key, b), &times) in &all_blocks {
+            assert_eq!(times, 1, "block {b} of {key} drawn {times} times");
+            let g = &by_key[&key].geometry;
+            let bounds = g.block_bounds[b as usize];
+            let shows = under(cam, g.drawn_bounds())
+                || (in_sides(cam, &picture, bounds) && !below_shape(cam, bounds, occluder));
+            assert_eq!(
+                cut_blocks.get(&(key, b)).copied().unwrap_or(0),
+                usize::from(shows),
+                "block {b} of {key}"
+            );
+            kept += usize::from(shows);
+            left_out += usize::from(!shows);
+        }
+        assert!(cut_blocks.keys().all(|k| all_blocks.contains_key(k)));
+        assert!(
+            kept > 100 && left_out > 100,
+            "{kept} drawn, {left_out} left out"
+        );
+        let triangles = |d: &[TileDrawInfo]| d.iter().map(TileDrawInfo::triangles).sum::<usize>();
+        assert!(triangles(&cut) < triangles(&all));
     }
 
     #[test]
