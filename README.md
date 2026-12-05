@@ -78,6 +78,10 @@ simulation, the matter step, building the scene) and `display wait` is how
 long a frame waits for the display (taking the surface texture and
 presenting it).
 
+Native builds allocate with mimalloc (`src/lib.rs`, `ProgramAllocator`):
+with the system's allocator on Windows the frame thread's small
+allocations waited behind the background threads' large ones.
+
 Background threads (module workers, extraction, decoding, tile builds) run
 below the default priority (`crates/worker/src/background.rs`), so the
 frame thread never waits behind them (`rendering.md` section 4). What the
@@ -116,11 +120,13 @@ without reading numbers off the overlay. Each line is a JSON object:
 `--flight-script <steps>` flies the window by a list of steps instead of
 the keys and closes it when the last one ends, so a flight can be repeated
 exactly with nobody at the controls (`src/flight_script.rs`). Steps are
-separated by commas, each `<seconds>:<direction>[@<speed>][^<pitch>]`:
+separated by commas, each
+`<seconds>:<direction>[@<speed>][^<pitch>][~<yaw>]`:
 the direction is `forward`, `back`, `left`, `right`, `up`, `down`, or
 `hold`; the speed, meters per second, is set as the step starts; the pitch
 turns the camera up that many degrees per second (negative: down), which a
-flight ahead over a round surface needs to stay near it. For example
+flight ahead over a round surface needs to stay near it; the yaw turns it
+left that many degrees per second (`10:hold~36` looks all the way around). For example
 `5:hold,15:up@8000,60:forward@100000^-0.88`. `--memory-budget <bytes>`
 replaces the window's memory budget for a run (a quarter of the memory
 available at launch, between 512 MiB and 2 GiB, `docs/architecture.md`).

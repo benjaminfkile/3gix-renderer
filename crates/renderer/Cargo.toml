@@ -62,6 +62,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 png = "0.18"
 gx-module-host = { git = "https://github.com/benjaminfkile/3gix-core", branch = "grunt" }
+# The allocator of native builds (`src/lib.rs`, `PROGRAM_ALLOCATOR`).
+mimalloc = "0.1"
 # The mock hub assembles its registry-only module from text.
 wat = "1"
 

@@ -86,6 +86,41 @@ macro_rules! timed {
 
 // The API drives the built-in controls' state, so it is built where they
 // are: native, and the browser build (`web` feature).
+/// The allocator every native build of the program uses.
+///
+/// The frame thread makes a few hundred small allocations a tick while
+/// the module workers, the extraction pool, and the tile builders
+/// allocate and free megabytes a second on twenty threads. With the
+/// system's allocator on Windows they all take one heap's lock: measured
+/// 2026-12-05 on a 20 thread machine with 13 threads building and
+/// dropping tile-sized buffers, a tick's worth of allocations (0.24 ms
+/// alone) took 6 ms at the median, 54 ms at the 95th percentile, and up
+/// to 100 ms; with this allocator, which keeps a heap per thread, 0.32 ms
+/// and never more than 0.7 ms, and the background threads built 2.8
+/// times as much. Flights showed the same from the inside: every phase of
+/// the frame thread slow at once while tiles were built and let go.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ProgramAllocator = mimalloc::MiMalloc;
+
+/// [`ProgramAllocator`], ready to forward to.
+#[cfg(not(target_arch = "wasm32"))]
+pub const PROGRAM_ALLOCATOR: ProgramAllocator = mimalloc::MiMalloc;
+
+/// The browser keeps the system's allocator: one thread, nothing to wait
+/// for.
+#[cfg(target_arch = "wasm32")]
+pub type ProgramAllocator = std::alloc::System;
+
+/// [`ProgramAllocator`], ready to forward to.
+#[cfg(target_arch = "wasm32")]
+pub const PROGRAM_ALLOCATOR: ProgramAllocator = std::alloc::System;
+
+// With the memory report, the counting allocator is the global one and
+// forwards to this (`src/memory.rs`).
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "memory-report")))]
+#[global_allocator]
+static ALLOCATOR: ProgramAllocator = PROGRAM_ALLOCATOR;
+
 pub mod agitation;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]
 pub mod api;

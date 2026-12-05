@@ -4,7 +4,7 @@
 //! `--flight-report` it is how a change's effect on a flight is measured.
 //!
 //! The script is steps separated by commas, each
-//! `<seconds>:<direction>[@<speed>][^<pitch>]`:
+//! `<seconds>:<direction>[@<speed>][^<pitch>][~<yaw>]`:
 //!
 //! - `<seconds>`: how long the step lasts.
 //! - `<direction>`: `forward`, `back`, `left`, `right`, `up`, `down`
@@ -15,6 +15,8 @@
 //!   through the step (negative: down). A flight ahead leaves a round
 //!   surface behind unless it pitches down by its speed over its
 //!   distance from the center, in radians per second.
+//! - `<yaw>`: the camera turns left this many degrees per second through
+//!   the step (negative: right); `10:hold~36` looks all the way around.
 //!
 //! `5:hold,20:up@5000,60:forward@100000` waits five seconds, climbs for
 //! twenty at 5 km/s, then flies ahead for a minute at 100 km/s. The run
@@ -34,6 +36,8 @@ pub struct Step {
     pub speed: Option<f64>,
     /// Pitch up, radians per second.
     pub pitch: f64,
+    /// Yaw left, radians per second.
+    pub yaw: f64,
 }
 
 /// Parses a script (module docs).
@@ -43,8 +47,18 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let bad = || format!("{s:?} is not <seconds>:<direction>[@<speed>][^<pitch>]");
+            let bad = || format!("{s:?} is not <seconds>:<direction>[@<speed>][^<pitch>][~<yaw>]");
             let (seconds, rest) = s.split_once(':').ok_or_else(bad)?;
+            let (rest, yaw) = match rest.split_once('~') {
+                Some((r, y)) => {
+                    let y: f64 = y.trim().parse().map_err(|_| bad())?;
+                    if !y.is_finite() {
+                        return Err(format!("{s:?}: the yaw must be finite"));
+                    }
+                    (r, y.to_radians())
+                }
+                None => (rest, 0.0),
+            };
             let (rest, pitch) = match rest.split_once('^') {
                 Some((r, p)) => {
                     let p: f64 = p.trim().parse().map_err(|_| bad())?;
@@ -90,6 +104,7 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                 axes,
                 speed,
                 pitch,
+                yaw,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -147,7 +162,7 @@ impl Consumer for Script {
                 // The look is a turn per tick, so it is set every tick.
                 api.set_flight_input(Some(FlightInput {
                     r#move: step.axes,
-                    look: [0.0, step.pitch * dt, 0.0],
+                    look: [step.yaw * dt, step.pitch * dt, 0.0],
                     ..FlightInput::default()
                 }));
             }
@@ -164,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_script_parses_into_its_steps() {
-        let steps = parse("5:hold, 20:up@5000,60:forward@1e5^-0.9").unwrap();
+        let steps = parse("5:hold~36, 20:up@5000,60:forward@1e5^-0.9").unwrap();
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].axes, [0.0; 3]);
         assert_eq!(steps[0].speed, None);
@@ -173,6 +188,8 @@ mod tests {
         assert_eq!(steps[2].seconds, 60.0);
         assert_eq!(steps[2].speed, Some(1e5));
         assert_eq!(steps[1].pitch, 0.0);
+        assert!((steps[0].yaw - 36f64.to_radians()).abs() < 1e-12);
+        assert_eq!(steps[2].yaw, 0.0);
         assert!((steps[2].pitch + 0.9f64.to_radians()).abs() < 1e-12);
         for bad in [
             "",
