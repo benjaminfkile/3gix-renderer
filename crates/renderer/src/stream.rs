@@ -3652,6 +3652,17 @@ mod native {
             }
         }
 
+        /// Compute jobs waiting for a worker thread now.
+        pub fn compute_waiting(&self) -> usize {
+            self.pool.waiting()
+        }
+
+        /// The worker's counters, shared: what a flight report reads off
+        /// the frame thread.
+        pub fn worker_stats(&self) -> Arc<WorkerStats> {
+            self.pool.stats_handle()
+        }
+
         /// The totals over every finished cell request this session.
         pub fn tally(&self) -> FetchTally {
             self.tally

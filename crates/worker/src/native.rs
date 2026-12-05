@@ -399,6 +399,7 @@ impl ModuleRunner {
         blobs: &dyn Blobs,
         cache: Option<&DiskCache>,
     ) -> Result<Computed, WorkerError> {
+        let started = std::time::Instant::now();
         let module = self.module(&job.module, || {
             get_blob(BlobKind::Module, &job.module, blobs, cache, &self.flights)
         })?;
@@ -415,6 +416,7 @@ impl ModuleRunner {
             _ => None,
         };
         let refs = resolve_tiles(manifest.as_deref(), &ids)?;
+        let prepared = std::time::Instant::now();
         let mut tiles = Vec::with_capacity(refs.len());
         for r in &refs {
             let remembered = self.sources.lock().expect("source memory").get(&r.sha256);
@@ -433,6 +435,7 @@ impl ModuleRunner {
             };
             tiles.push((r.id, bytes.as_ref().clone()));
         }
+        let sourced = std::time::Instant::now();
         let passed_refs: Vec<&[u8]> = passed.iter().map(|b| b.as_ref()).collect();
         self.stats.module_run();
         let bytes = if v2 {
@@ -442,6 +445,19 @@ impl ModuleRunner {
         }
         .map_err(host_error)?;
         let section = check_section(&job.request.key, &bytes)?;
+        self.stats.layer_computed(
+            &job.layer,
+            [
+                (prepared - started).as_secs_f64(),
+                (sourced - prepared).as_secs_f64(),
+                sourced.elapsed().as_secs_f64(),
+            ],
+            bytes.len() as u64,
+            // Every format but the registry's keeps its flags at byte 6,
+            // EMPTY in bit 0 (`matter-format.md` sections 3 and 10 to 13).
+            !matches!(job.request.key, ChunkKey::Registry)
+                && bytes.get(6).is_some_and(|f| f & 1 == 1),
+        );
         Ok(Computed {
             bytes: Arc::from(bytes),
             section: section.map(Arc::new),

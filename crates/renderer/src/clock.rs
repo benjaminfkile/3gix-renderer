@@ -43,6 +43,90 @@ pub struct StepTimes {
     max: f64,
 }
 
+/// The parts of one step of the frame thread's matter work
+/// ([`crate::app::matter_step`], [`crate::world::World::step`]), in the
+/// order they run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Taking what the fetcher brought in: surface tiles and their builds.
+    Arrivals,
+    /// Taking the cells that arrived.
+    Cells,
+    /// Selecting cells for the view.
+    SelectCells,
+    /// Selecting surface tiles for the view.
+    SelectSurfaces,
+    /// Letting go of what is no longer needed.
+    Evict,
+    /// Taking finished meshes.
+    Meshes,
+    /// Building the list of what to draw.
+    DrawList,
+    /// Looking at marked cells until the step's time is up.
+    Pump,
+    /// Handing the wanted cells, tiles, and builds to the fetcher.
+    Requests,
+}
+
+/// Every [`Phase`] with its name, in order.
+pub const PHASES: [(Phase, &str); 9] = [
+    (Phase::Arrivals, "arrivals"),
+    (Phase::Cells, "cells"),
+    (Phase::SelectCells, "select_cells"),
+    (Phase::SelectSurfaces, "select_surfaces"),
+    (Phase::Evict, "evict"),
+    (Phase::Meshes, "meshes"),
+    (Phase::DrawList, "draw_list"),
+    (Phase::Pump, "pump"),
+    (Phase::Requests, "requests"),
+];
+
+/// Time spent in each [`Phase`] since the last [`PhaseTimes::take`]:
+/// the total and the longest single one, milliseconds.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PhaseTimes {
+    /// Total per phase, in [`PHASES`] order.
+    pub total_ms: [f64; PHASES.len()],
+    /// Longest single run per phase, in [`PHASES`] order.
+    pub longest_ms: [f64; PHASES.len()],
+}
+
+impl PhaseTimes {
+    /// Adds one run of `phase` that took `ms` milliseconds.
+    pub fn add(&mut self, phase: Phase, ms: f64) {
+        let i = phase as usize;
+        self.total_ms[i] += ms;
+        self.longest_ms[i] = self.longest_ms[i].max(ms);
+    }
+
+    /// The times so far, leaving zeros.
+    pub fn take(&mut self) -> PhaseTimes {
+        std::mem::take(self)
+    }
+}
+
+/// A stopwatch for consecutive phases: each [`Laps::lap`] books the time
+/// since the last one (or since it was made).
+pub struct Laps {
+    last: f64,
+}
+
+impl Laps {
+    /// Starts now.
+    pub fn start() -> Laps {
+        Laps {
+            last: now_seconds(),
+        }
+    }
+
+    /// Books the time since the last lap to `phase` in `times`.
+    pub fn lap(&mut self, times: &mut PhaseTimes, phase: Phase) {
+        let now = now_seconds();
+        times.add(phase, (now - self.last) * 1e3);
+        self.last = now;
+    }
+}
+
 /// Steps the overlay's frame step percentile covers: the latest few
 /// seconds of a window at display rate.
 pub const OVERLAY_STEPS: usize = 300;
@@ -85,6 +169,24 @@ impl StepTimes {
         (self.count > 0).then_some(self.max)
     }
 
+    /// The steps recorded after the first `count`, oldest first (the
+    /// latest [`STEP_SAMPLES`] of them at most): what a caller that last
+    /// read at [`StepTimes::count`] `count` has not seen yet.
+    pub fn since(&self, count: u64) -> Vec<f64> {
+        let len = self.samples.len();
+        let n = usize::try_from(self.count.saturating_sub(count))
+            .unwrap_or(len)
+            .min(len);
+        if len < STEP_SAMPLES {
+            self.samples[len - n..].to_vec()
+        } else {
+            (0..n)
+                .rev()
+                .map(|i| self.samples[(self.next + len - 1 - i) % len])
+                .collect()
+        }
+    }
+
     /// The `p`-th percentile of the latest `n` steps, milliseconds.
     pub fn recent_percentile(&self, n: usize, p: f64) -> Option<f64> {
         let len = self.samples.len();
@@ -117,6 +219,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phases_add_up_and_reset() {
+        let mut t = PhaseTimes::default();
+        t.add(Phase::Pump, 2.0);
+        t.add(Phase::Pump, 3.0);
+        t.add(Phase::Arrivals, 1.0);
+        let taken = t.take();
+        assert_eq!(taken.total_ms[Phase::Pump as usize], 5.0);
+        assert_eq!(taken.longest_ms[Phase::Pump as usize], 3.0);
+        assert_eq!(taken.total_ms[Phase::Arrivals as usize], 1.0);
+        assert_eq!(t, PhaseTimes::default());
+        assert_eq!(PHASES[Phase::Requests as usize].1, "requests");
+    }
+
+    #[test]
     fn percentiles_by_nearest_rank() {
         let mut t = StepTimes::new();
         assert_eq!(t.percentile(95.0), None);
@@ -129,5 +245,8 @@ mod tests {
         assert_eq!(t.max(), Some(100.0));
         assert_eq!(t.recent_percentile(10, 50.0), Some(95.0));
         assert_eq!(t.count(), 100);
+        assert_eq!(t.since(97), vec![98.0, 99.0, 100.0]);
+        assert_eq!(t.since(100), Vec::<f64>::new());
+        assert_eq!(t.since(0).len(), 100);
     }
 }

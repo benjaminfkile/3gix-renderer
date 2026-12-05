@@ -110,7 +110,12 @@ pub fn matter_step(
             }
         }
     }
+    world.phases_mut().add(
+        crate::clock::Phase::Arrivals,
+        (now_seconds() - started) * 1e3,
+    );
     let (requests, draw) = world.step(seen, view_px, now, cells, started);
+    let mut laps = crate::clock::Laps::start();
     if let Some(cells) = requests {
         let tree = seen.system().tree();
         fetcher.set_wanted_cells(
@@ -125,6 +130,7 @@ pub fn matter_step(
     }
     fetcher.build_surfaces(world.take_surface_builds());
     fetcher.flush();
+    laps.lap(world.phases_mut(), crate::clock::Phase::Requests);
     world.record_step((now_seconds() - started) * 1e3);
     draw
 }
@@ -783,6 +789,45 @@ pub fn run_headless(config: &Config, system: FrameSystem, mut fetcher: Fetcher) 
     Ok(())
 }
 
+/// Starts the flight report of a windowed run in `dir`
+/// (`crate::flight_report`), with what is known before the window opens as
+/// its header. A report that cannot be started is logged and left out: the
+/// flight goes on without one.
+fn start_report(
+    dir: &std::path::Path,
+    config: &Config,
+    fetcher: &Fetcher,
+) -> Option<crate::flight_report::FlightReport> {
+    let utc_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let build = fetcher.client().build();
+    let header = serde_json::json!({
+        "started_utc": crate::render::overlay::format_utc(utc_ms),
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "cores": std::thread::available_parallelism().map_or(0, |n| n.get()),
+        "compute_threads": fetcher.max_compute_budget(),
+        "extraction_threads": default_threads(),
+        "space": config.space_id,
+        "build": build.build_id,
+        "layers": build.layers.len(),
+        "max_fps": config.max_fps,
+        "cache": config.cache_dir.is_some(),
+    });
+    match crate::flight_report::FlightReport::start(dir, utc_ms, header, fetcher.worker_stats()) {
+        Ok(report) => {
+            tracing::info!(path = %report.path().display(), "writing the flight report");
+            Some(report)
+        }
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), "no flight report: {e}");
+            None
+        }
+    }
+}
+
 /// The desktop run: a window, the frame loop, and the controls, with
 /// `consumer` on the API each tick. Cells come through `fetcher`.
 pub fn run_windowed(
@@ -799,6 +844,10 @@ pub fn run_windowed(
     let now_ms = fetcher.now_utc_ms();
     let origin_ms = origin_ms_or_now(fetcher.origin_utc_ms(), now_ms);
     let launch = crate::options::launch(system, &config.options, origin_ms, now_ms);
+    let report = config
+        .flight_report
+        .as_deref()
+        .and_then(|dir| start_report(dir, config, &fetcher));
     let mut app = App {
         api: Api::new(launch.sim.system().tree(), &launch.camera)
             .with_build(fetcher.client().build())
@@ -843,6 +892,7 @@ pub fn run_windowed(
         fps: Fps::default(),
         tick_times: crate::clock::StepTimes::new(),
         wait_times: crate::clock::StepTimes::new(),
+        report,
         cursor: (0.0, 0.0),
         error: None,
     };
@@ -892,6 +942,8 @@ struct Gfx {
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    /// The adapter in use ([`describe_adapter`]), for a flight report.
+    adapter: String,
 }
 
 impl Gfx {
@@ -913,7 +965,8 @@ impl Gfx {
             .context("creating the window surface")?;
         let adapter = pollster::block_on(pick_adapter(&instance, Some(&surface), adapter))
             .context("choosing the graphics adapter for the window")?;
-        tracing::info!(adapter = describe_adapter(&adapter), "rendering with");
+        let described = describe_adapter(&adapter);
+        tracing::info!(adapter = described, "rendering with");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("window"),
             required_features: wanted_features(&adapter),
@@ -941,6 +994,7 @@ impl Gfx {
             queue,
             surface_config,
             renderer,
+            adapter: described,
         })
     }
 
@@ -1001,6 +1055,8 @@ struct App {
     /// Each drawn frame's wait for the display (taking the surface
     /// texture and presenting it), milliseconds.
     wait_times: crate::clock::StepTimes,
+    /// The flight report being written (`--flight-report`), if any.
+    report: Option<crate::flight_report::FlightReport>,
     /// The cursor's last position, physical pixels.
     cursor: (f64, f64),
     error: Option<anyhow::Error>,
@@ -1132,6 +1188,38 @@ impl App {
             t,
         );
         let stats = matter_stats(&self.world, Some(&self.fetcher), &scene);
+        if let Some(report) = self.report.as_mut() {
+            report.tick(flying);
+            if report.due(now) {
+                let phases = self.world.take_phases();
+                let (gpu, draw_cpu) = gfx.renderer.frame_time_samples();
+                let timers = crate::flight_report::Timers {
+                    tick: &self.tick_times,
+                    matter: self.world.step_times(),
+                    draw_cpu,
+                    gpu,
+                    display_wait: &self.wait_times,
+                };
+                let counts = self.world.counts();
+                let p = self.camera.position;
+                let sample = crate::flight_report::Sample {
+                    phases,
+                    matter: stats,
+                    meshes_held: counts.meshes,
+                    extracting: counts.extracting,
+                    compute_waiting: self.fetcher.compute_waiting(),
+                    compute_budget: self.fetcher.compute_budget(),
+                    unsettled: self.world.unsettled(),
+                    occluded: self.occluded,
+                    camera_frame: self.camera.frame_id,
+                    camera_position: [p.x, p.y, p.z],
+                    camera_speed: self.camera.cruise,
+                    size,
+                    ..Default::default()
+                };
+                report.sample(now, &timers, sample);
+            }
+        }
         let mut overlay = OverlayInfo {
             frame_times,
             ..overlay_info(
@@ -1242,6 +1330,9 @@ impl App {
         self.last_draw = Some(now);
         self.next_frame = self.frame_interval.map(|i| now + i);
         self.fps.frame(now);
+        if let Some(report) = self.report.as_mut() {
+            report.drawn(now);
+        }
         let exposure = self.controls.exposure(Some(adapt));
         let wait_started = Instant::now();
         let texture = match gfx.surface.get_current_texture() {
@@ -1285,6 +1376,15 @@ impl ApplicationHandler for App {
         match Gfx::new(event_loop, self.size, self.adapter.as_deref()) {
             Ok(gfx) => {
                 gfx.window.request_redraw();
+                if let Some(report) = &self.report {
+                    let size = gfx.renderer.size();
+                    report.note(serde_json::json!({
+                        "adapter": gfx.adapter,
+                        "present_mode": format!("{:?}", gfx.surface_config.present_mode),
+                        "size": [size.0, size.1],
+                        "gpu_timed": gfx.renderer.frame_times().gpu_timed,
+                    }));
+                }
                 self.gfx = Some(gfx);
             }
             Err(e) => {

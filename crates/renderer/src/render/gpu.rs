@@ -1849,6 +1849,12 @@ impl Renderer {
         self.stats
     }
 
+    /// Every timed frame's GPU time and every frame's recording time so
+    /// far, milliseconds, for a flight report.
+    pub fn frame_time_samples(&self) -> (&crate::clock::StepTimes, &crate::clock::StepTimes) {
+        (self.gpu_timer.times(), &self.record_times)
+    }
+
     /// How long the latest frames took on the GPU and to record.
     pub fn frame_times(&self) -> FrameTimes {
         FrameTimes {

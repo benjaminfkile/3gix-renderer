@@ -6,8 +6,30 @@
 //! check tasks received, checks queued, run, skipped, reported, matched,
 //! disputed, and failed).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// What one layer's computed sections cost so far ([`WorkerStats::layer_times`]):
+/// running totals a flight report reads (`README.md` of the renderer).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct LayerTime {
+    /// Sections computed.
+    pub sections: u64,
+    /// Seconds getting ready to run: the module (loaded once), the list of
+    /// source tiles it asks for, and the manifest.
+    pub prepare_seconds: f64,
+    /// Seconds getting the source tiles (memory, the cache, or storage).
+    pub sources_seconds: f64,
+    /// Seconds inside the module's compile call and validating its answer.
+    pub run_seconds: f64,
+    /// The longest single section, all three parts, seconds.
+    pub longest_seconds: f64,
+    /// Bytes of the sections computed.
+    pub bytes: u64,
+    /// Sections that came out as the header alone (no matter, no tile).
+    pub empty: u64,
+}
 
 /// Counters shared by the worker's threads and whoever reports them.
 #[derive(Debug, Default)]
@@ -36,6 +58,8 @@ pub struct WorkerStats {
     checks_disputed: AtomicU64,
     checks_failed: AtomicU64,
     inputs_conflicts: AtomicU64,
+    /// Per layer id, what its sections cost ([`LayerTime`]).
+    layers: Mutex<BTreeMap<String, LayerTime>>,
 }
 
 /// A copy of the counters at one moment.
@@ -127,6 +151,29 @@ impl WorkerStats {
     /// Records one module call.
     pub fn module_run(&self) {
         self.module_runs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one computed section of `layer`: the seconds of its three
+    /// parts ([`LayerTime`]), its bytes, and whether it is empty.
+    pub fn layer_computed(&self, layer: &str, parts: [f64; 3], bytes: u64, empty: bool) {
+        let mut layers = self.layers.lock().unwrap_or_else(|p| p.into_inner());
+        let t = match layers.get_mut(layer) {
+            Some(t) => t,
+            None => layers.entry(layer.to_string()).or_default(),
+        };
+        t.sections += 1;
+        t.prepare_seconds += parts[0];
+        t.sources_seconds += parts[1];
+        t.run_seconds += parts[2];
+        t.longest_seconds = t.longest_seconds.max(parts[0] + parts[1] + parts[2]);
+        t.bytes += bytes;
+        t.empty += u64::from(empty);
+    }
+
+    /// What each layer's sections cost so far, by layer id.
+    pub fn layer_times(&self) -> Vec<(String, LayerTime)> {
+        let layers = self.layers.lock().unwrap_or_else(|p| p.into_inner());
+        layers.iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
     /// Records one finished job.

@@ -53,7 +53,7 @@ pub use check::{CheckJob, CheckLane, CheckOutcome, CHECK_LANE_CAPACITY};
 pub use job::{BlobKind, ComputeJob, Computed, FailureKind, TileRef, WorkerError};
 pub use queue::{ComputeQueue, Lane};
 pub use resolve::{InputDirection, InputResolver, Platform};
-pub use stats::{WorkerSnapshot, WorkerStats};
+pub use stats::{LayerTime, WorkerSnapshot, WorkerStats};
 pub use upload::{
     backoff_ms, EntryMeta, LinkHold, MemoryStore, QueueStore, UploadOutcome, UploadQueue,
     BROWSER_QUEUE_BYTES, LINK_BATCH, MAX_UPLOADS_IN_FLIGHT, MIN_RETRY_AFTER_MS, NATIVE_QUEUE_BYTES,

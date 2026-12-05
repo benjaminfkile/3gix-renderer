@@ -82,6 +82,34 @@ Background threads (module workers, extraction, decoding, tile builds) run
 below the default priority (`crates/worker/src/background.rs`), so the
 frame thread never waits behind them (`rendering.md` section 4).
 
+### Flight report
+
+`--flight-report <dir>` makes a windowed run write what it did, second by
+second, to a new file `flight-YYYYMMDD-HHMMSS.jsonl` in that directory
+(`src/flight_report.rs`). It is for finding where a flight's time went
+without reading numbers off the overlay. Each line is a JSON object:
+
+- `header`: the machine (system, cores, threads), the build, the version.
+- `note`: the graphics adapter, the present mode, the size.
+- `second`, one a second: frames drawn; the spread (count, median, 95th
+  percentile, longest) of the tick, the matter step, `draw cpu`, `gpu`,
+  `display wait`, and the gap between frames; where the matter steps' time
+  went by phase (taking arrivals, selecting cells and tiles, building the
+  draw list, handing out requests); triangles and meshes; cells and tiles;
+  what was streamed, read from the cache, and computed; compute jobs
+  waiting; the upload queue; the camera; and the process's memory and CPU
+  use. When a layer's totals moved, also what each layer's computed
+  sections cost so far: how many, how many empty, their bytes, and the
+  seconds spent preparing, getting source tiles, and inside the module.
+- `summary`, when the window closes: the whole flight's spreads, the
+  seconds flown under 30 frames a second, stalls, the most triangles and
+  memory, and the layers' totals.
+
+The report costs the frame thread one copy of numbers it already has, once
+a second. Sorting, the system calls, and the file are a background
+thread's, at lowered priority, and each line is flushed, so a run that is
+killed leaves everything up to its last second.
+
 Headless runs also take `--view <home|0-9>` (the `Home` view, the default,
 or the view a number key jumps to), `--view-distance-scale <f64>` (a factor
 on that view's distance from its frame origin), `--wait-ready-seconds <f64>`

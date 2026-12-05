@@ -33,7 +33,7 @@
 //! change no mark reached is still picked up.
 
 use crate::camera::Camera;
-use crate::clock::{now_seconds, StepTimes};
+use crate::clock::{now_seconds, Laps, Phase, PhaseTimes, StepTimes};
 use crate::extract::{CellInputs, ExtractPool, Extraction, SurfaceMesh};
 use crate::farfield::{
     depth_zero_key, far_frames_with_surfaces, frame_sprite, FarFieldCell, Sprite,
@@ -249,6 +249,7 @@ pub struct World {
     arrived_since_selection: bool,
     rounds: u64,
     steps: StepTimes,
+    phases: PhaseTimes,
     extraction_times: StepTimes,
     last_evict: f64,
     /// The memory budget, bytes (`crate::budget`).
@@ -304,6 +305,7 @@ impl World {
             arrived_since_selection: false,
             rounds: 0,
             steps: StepTimes::new(),
+            phases: PhaseTimes::default(),
             extraction_times: StepTimes::new(),
             last_evict: f64::NEG_INFINITY,
             budget: crate::budget::platform_budget(),
@@ -346,6 +348,18 @@ impl World {
     /// Frame-thread matter work per step so far ([`World::record_step`]).
     pub fn step_times(&self) -> &StepTimes {
         &self.steps
+    }
+
+    /// Where the steps' time went since the last call, by phase
+    /// ([`crate::clock::Phase`]); for a flight report.
+    pub fn take_phases(&mut self) -> PhaseTimes {
+        self.phases.take()
+    }
+
+    /// The running phase times, for the caller of [`World::step`] to book
+    /// its own parts of a step in.
+    pub fn phases_mut(&mut self) -> &mut PhaseTimes {
+        &mut self.phases
     }
 
     /// Records one step's frame-thread matter work, milliseconds: the
@@ -941,21 +955,29 @@ impl World {
         results: impl IntoIterator<Item = (CellKey, FetchOutcome)>,
         started: f64,
     ) -> (Option<Vec<(CellKey, f64)>>, DrawList) {
+        let mut laps = Laps::start();
         for (key, outcome) in results {
             self.complete(key, outcome, now);
         }
+        laps.lap(&mut self.phases, Phase::Cells);
         self.select(seen.system(), seen.camera(), view_px, now, false);
+        laps.lap(&mut self.phases, Phase::SelectCells);
         self.select_surfaces(seen.system(), seen.camera(), view_px, now);
         let requests = self.take_wanted(now);
+        laps.lap(&mut self.phases, Phase::SelectSurfaces);
         if now - self.last_evict >= EVICT_INTERVAL_SECONDS {
             self.last_evict = now;
             self.evict(now);
         }
+        laps.lap(&mut self.phases, Phase::Evict);
         for (key, done, seconds) in self.pool.try_results() {
             self.accept(key, done, seconds);
         }
+        laps.lap(&mut self.phases, Phase::Meshes);
         let draw = self.draw_list(seen, view_px, now);
+        laps.lap(&mut self.phases, Phase::DrawList);
         self.pump_until(Some(started + STEP_SLICE_SECONDS));
+        laps.lap(&mut self.phases, Phase::Pump);
         (requests, draw)
     }
 

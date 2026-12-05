@@ -116,6 +116,8 @@ FLAGS:
                                    written, keep running uploads, check tasks, and background
                                    requests this many seconds before writing --stats-json and
                                    exiting (default 0)
+    --flight-report <dir>          the window: write what the flight did, second by second,
+                                   to a new file in this directory (see the README)
     --no-overlay                   headless: leave the overlay text, frame markers, and lines
                                    out of the image, drawing matter only
     --exposure-stops <f64>         fixed exposure, stops relative to the automatic exposure of a
@@ -281,6 +283,9 @@ pub struct Config {
     pub cache_max_bytes: u64,
     /// Threads that run modules; `None` for the default.
     pub workers: Option<usize>,
+    /// The window: the directory flight reports are written to
+    /// (`crate::flight_report`), or `None` for no report.
+    pub flight_report: Option<PathBuf>,
     /// The view and time options (`crate::options`).
     pub options: ViewOptions,
     /// Render offscreen with no window.
@@ -432,6 +437,8 @@ pub struct Flags {
     pub no_cache: bool,
     /// `--workers`.
     pub workers: Option<u32>,
+    /// `--flight-report`.
+    pub flight_report: Option<PathBuf>,
     /// `--print-benchmark-start`.
     pub print_benchmark_start: bool,
     /// `--help`.
@@ -524,6 +531,7 @@ where
             }
             "--no-cache" => flags.no_cache = true,
             "--workers" => flags.workers = Some(parse_u32(&name, &value(&name)?)?),
+            "--flight-report" => flags.flight_report = Some(PathBuf::from(value(&name)?)),
             "--print-benchmark-start" => flags.print_benchmark_start = true,
             "--help" | "-h" => flags.help = true,
             other => return Err(err(format!("unknown argument {other:?}, see --help"))),
@@ -649,6 +657,7 @@ impl Config {
             cache_dir,
             cache_max_bytes: flags.cache_max_bytes.unwrap_or(DEFAULT_CACHE_MAX_BYTES),
             workers: flags.workers.map(|w| w as usize),
+            flight_report: flags.flight_report.clone(),
         })
     }
 }
@@ -758,6 +767,8 @@ mod tests {
             "--cache-max-bytes=1000",
             "--workers",
             "3",
+            "--flight-report",
+            "/tmp/f",
             "--edge-url",
             "https://edge.invalid/",
         ])
@@ -765,6 +776,7 @@ mod tests {
         let c = Config::resolve(&base_env(), &flags).unwrap();
         assert_eq!(c.cache_dir, Some(PathBuf::from("/tmp/c")));
         assert_eq!(c.cache_max_bytes, 1000);
+        assert_eq!(c.flight_report, Some(PathBuf::from("/tmp/f")));
         assert_eq!(c.workers, Some(3));
         assert_eq!(c.edge_url.as_deref(), Some("https://edge.invalid"));
         let c = Config::resolve(&base_env(), &parse_flags(["--no-cache"]).unwrap()).unwrap();
