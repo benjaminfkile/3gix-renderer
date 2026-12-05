@@ -94,6 +94,18 @@ pub struct Sample {
     pub camera_speed: f64,
     /// The drawn size, pixels.
     pub size: (u32, u32),
+    /// The build drawn now: the active one once its description has
+    /// arrived, which may be after the header was written.
+    pub build: String,
+    /// Bytes held against the memory budget, and the budget
+    /// (`crate::budget`).
+    pub held_bytes: u64,
+    /// The memory budget, bytes.
+    pub budget_bytes: u64,
+    /// Surface tiles held, built or compact.
+    pub tiles_held: usize,
+    /// What went to keep to the budget so far.
+    pub evicted: crate::budget::Evicted,
     /// The factor on the tiles' split distances: 1 unless the view's
     /// full detail did not fit the memory budget (`crate::budget`).
     pub detail_factor: f64,
@@ -406,6 +418,15 @@ pub fn second_line(s: &Sample) -> Value {
             "extracting": s.extracting,
             "unsettled": s.unsettled,
             "detail_factor": round(s.detail_factor),
+            "held_bytes": s.held_bytes,
+            "budget_bytes": s.budget_bytes,
+            "tiles_held": s.tiles_held,
+            "evicted": {
+                "tiles_compacted": s.evicted.compacted,
+                "tiles": s.evicted.tiles,
+                "cells": s.evicted.cells,
+                "meshes": s.evicted.meshes,
+            },
             "sheet_tiles": m.sheets.arrived,
             "sheet_tiles_failed": m.sheets.failed,
             "sheet_bytes": m.sheets.bytes,
@@ -456,6 +477,7 @@ struct Writer {
     most_memory: u64,
     last_cpu: Option<f64>,
     last_layers: Vec<(String, LayerTime)>,
+    last_build: String,
     tick: StepTimes,
     matter: StepTimes,
     draw_cpu: StepTimes,
@@ -482,6 +504,7 @@ impl Writer {
             most_memory: 0,
             last_cpu: None,
             last_layers: Vec::new(),
+            last_build: String::new(),
             tick: StepTimes::new(),
             matter: StepTimes::new(),
             draw_cpu: StepTimes::new(),
@@ -509,6 +532,13 @@ impl Writer {
                 "cpu_cores": cores.map(round),
             },
         });
+        // The build, when it is first known and when it changes.
+        if s.build != self.last_build {
+            if let Some(o) = extra.as_object_mut() {
+                o.insert("build".to_string(), json!(s.build));
+            }
+            self.last_build = s.build.clone();
+        }
         // The layers' running totals, only when they moved.
         let now = self.worker.layer_times();
         if now != self.last_layers {

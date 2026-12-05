@@ -66,10 +66,19 @@ pub enum Phase {
     Pump,
     /// Handing the wanted cells, tiles, and builds to the fetcher.
     Requests,
+    /// Keeping to the memory budget after the tiles were selected: a
+    /// part of [`Phase::SelectSurfaces`], counted in it too.
+    Budget,
+    /// Walking the tiles' trees for the view: a part of
+    /// [`Phase::SelectSurfaces`], counted in it too.
+    Walk,
+    /// Returning tiles no longer wanted built to compact: a part of
+    /// [`Phase::SelectSurfaces`], counted in it too.
+    Compact,
 }
 
 /// Every [`Phase`] with its name, in order.
-pub const PHASES: [(Phase, &str); 9] = [
+pub const PHASES: [(Phase, &str); 12] = [
     (Phase::Arrivals, "arrivals"),
     (Phase::Cells, "cells"),
     (Phase::SelectCells, "select_cells"),
@@ -79,6 +88,9 @@ pub const PHASES: [(Phase, &str); 9] = [
     (Phase::DrawList, "draw_list"),
     (Phase::Pump, "pump"),
     (Phase::Requests, "requests"),
+    (Phase::Budget, "budget"),
+    (Phase::Walk, "walk"),
+    (Phase::Compact, "compact"),
 ];
 
 /// Time spent in each [`Phase`] since the last [`PhaseTimes::take`]:
@@ -102,6 +114,14 @@ impl PhaseTimes {
     /// The times so far, leaving zeros.
     pub fn take(&mut self) -> PhaseTimes {
         std::mem::take(self)
+    }
+
+    /// Adds every phase of `other`.
+    pub fn absorb(&mut self, other: PhaseTimes) {
+        for i in 0..PHASES.len() {
+            self.total_ms[i] += other.total_ms[i];
+            self.longest_ms[i] = self.longest_ms[i].max(other.longest_ms[i]);
+        }
     }
 }
 

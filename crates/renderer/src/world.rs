@@ -562,7 +562,11 @@ impl World {
         self.detail.observe(moved, now);
         self.surfaces.set_keep_built(self.detail.moving());
         self.surfaces.select(system, camera, view_px, &frames, now);
+        let selecting = self.surfaces.take_phases();
+        self.phases.absorb(selecting);
+        let mut laps = Laps::start();
         self.enforce_budget(false);
+        laps.lap(&mut self.phases, Phase::Budget);
         let settled = self.surfaces.settled();
         if self.detail.after_pass(self.held, self.budget, settled, now) {
             self.surfaces.set_detail_step(self.detail.step());

@@ -866,6 +866,9 @@ pub fn run_windowed(
                 config.options.hide_layers.as_deref(),
             );
             fetcher.set_hidden_layers(w.hidden_layers().clone());
+            if let Some(bytes) = config.memory_budget {
+                w.set_memory_budget(bytes);
+            }
             w
         },
         fetcher,
@@ -1214,6 +1217,11 @@ impl App {
                 let sample = crate::flight_report::Sample {
                     triangle_sizes,
                     detail_factor: self.world.detail_factor(),
+                    build: self.fetcher.build().build_id.clone(),
+                    held_bytes: self.world.held_bytes(),
+                    budget_bytes: self.world.memory_budget(),
+                    tiles_held: self.world.surfaces().cached(),
+                    evicted: self.world.total_evicted(),
                     phases,
                     matter: stats,
                     meshes_held: counts.meshes,

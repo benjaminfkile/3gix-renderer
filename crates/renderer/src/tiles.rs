@@ -1005,6 +1005,13 @@ enum State {
     Gone,
 }
 
+/// The most built tiles one selection returns to compact
+/// ([`Surfaces::compact_unwanted`]). A camera that stops after a long
+/// flight has thousands of them due at once; a pass that took them all
+/// held the frame thread for seconds (measured 2026-12-05). At a pass per
+/// frame they are all compact within a few seconds instead.
+pub const COMPACT_PER_PASS: usize = 64;
+
 /// How long, seconds, a built tile that is neither drawn nor wanted built
 /// stays built before it goes back to compact (module docs, the
 /// selection's clock). Without it a camera resting near a split distance
@@ -1268,6 +1275,8 @@ pub struct Surfaces {
     /// The distance from the camera to the nearest tile the latest
     /// selection drew, per frame ([`ANCHOR_NEAR`]).
     nearest: BTreeMap<u64, f64>,
+    /// Where the selections' time went ([`Surfaces::take_phases`]).
+    phases: crate::clock::PhaseTimes,
     requests: Vec<SurfaceKey>,
     /// The latest selection's wanted set (`client-compute.md` section
     /// 2.8): every tile it asked for that has not arrived, with its
@@ -1770,6 +1779,7 @@ impl Surfaces {
             return;
         }
         let now = self.now;
+        let mut left = COMPACT_PER_PASS;
         for (key, l) in &mut self.layers {
             if key.level == 0 || !l.built() || !l.can_compact() {
                 continue;
@@ -1778,7 +1788,14 @@ impl Surfaces {
                 l.compact();
                 let state = l.state(&self.hidden);
                 self.held.recount(l, Some(&state));
-                self.tiles.insert(*key, state);
+                if let Some(State::Ready(g)) = self.tiles.insert(*key, state) {
+                    crate::discard::later(g);
+                }
+                left -= 1;
+                if left == 0 {
+                    // The rest go in the passes that follow.
+                    break;
+                }
             }
         }
     }
@@ -2002,6 +2019,7 @@ impl Surfaces {
         now: f64,
     ) {
         self.now = now;
+        let mut laps = crate::clock::Laps::start();
         let focal = focal_px(f64::from(view_px.1.max(1)), camera.fov_y);
         let aspect = f64::from(view_px.0.max(1)) / f64::from(view_px.1.max(1));
         let half_y = 0.5 * camera.fov_y;
@@ -2077,7 +2095,15 @@ impl Surfaces {
                 l.used_at = now;
             }
         }
+        laps.lap(&mut self.phases, crate::clock::Phase::Walk);
         self.compact_unwanted();
+        laps.lap(&mut self.phases, crate::clock::Phase::Compact);
+    }
+
+    /// Where the selections' time went since the last call
+    /// ([`crate::clock::Phase::Walk`], [`crate::clock::Phase::Compact`]).
+    pub fn take_phases(&mut self) -> crate::clock::PhaseTimes {
+        self.phases.take()
     }
 
     /// The selection of one frame with a surface (module docs): `cam` and
@@ -2611,7 +2637,9 @@ impl Surfaces {
             let state = l.state(&self.hidden);
             let after = l.bytes(&state);
             self.held.recount(l, Some(&state));
-            self.tiles.insert(c.key, state);
+            if let Some(State::Ready(g)) = self.tiles.insert(c.key, state) {
+                crate::discard::later(g);
+            }
             *over = over.saturating_sub(before.saturating_sub(after));
             done += 1;
         }
@@ -2650,8 +2678,12 @@ impl Surfaces {
     /// Drops `keys` from the cache (eviction over the budget).
     pub fn drop_tiles(&mut self, keys: &[SurfaceKey]) {
         for k in keys {
-            self.tiles.remove(k);
-            self.forget_layers(*k);
+            if let Some(state) = self.tiles.remove(k) {
+                crate::discard::later(state);
+            }
+            if let Some(layers) = self.forget_layers(*k) {
+                crate::discard::later(layers);
+            }
             self.pending.remove(k);
             self.building.remove(k);
         }
@@ -2926,12 +2958,17 @@ impl TileLayers {
     /// Drops every base's geometry and every non-empty sheet's decoded
     /// tile; their sections stay.
     fn compact(&mut self) {
+        // What is let go is freed off the frame thread (`crate::discard`).
         for b in &mut self.bases {
-            b.geometry = None;
+            if let Some(g) = b.geometry.take() {
+                crate::discard::later(g);
+            }
         }
         for h in &mut self.sheets {
             if h.section.is_some() {
-                h.sheet = None;
+                if let Some(sheet) = h.sheet.take() {
+                    crate::discard::later(sheet);
+                }
             }
         }
     }
@@ -4638,7 +4675,11 @@ pub(crate) mod tests {
         let away = forward.map(|v| -v);
         compact_round(&mut s, cam, away, 11, 1.0);
         assert!(deep.iter().all(|k| built_keys(&s).contains(k)));
-        compact_round(&mut s, cam, away, 11, 1.0 + BUILT_GRACE_SECONDS);
+        // A pass returns at most [`COMPACT_PER_PASS`] tiles to compact.
+        for pass in 0..=built_keys(&s).len() / COMPACT_PER_PASS {
+            let now = 1.0 + BUILT_GRACE_SECONDS + pass as f64 / 60.0;
+            compact_round(&mut s, cam, away, 11, now);
+        }
         for k in &deep {
             assert!(matches!(s.tiles.get(k), Some(State::Compact(_))), "{k}");
         }

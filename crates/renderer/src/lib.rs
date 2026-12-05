@@ -97,6 +97,7 @@ pub mod config;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]
 pub mod controls;
 pub mod directions;
+pub mod discard;
 pub mod extract;
 pub mod farfield;
 pub mod inside;
@@ -129,6 +130,8 @@ pub mod app;
 pub mod benchmark;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod flight_report;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod flight_script;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hub;
 #[cfg(not(target_arch = "wasm32"))]

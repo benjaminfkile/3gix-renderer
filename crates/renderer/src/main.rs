@@ -56,7 +56,14 @@ mod native {
         } else {
             CreateTarget::Window
         };
-        create(target, &config, config.options.clone(), Box::new(()))?;
+        let consumer: Box<dyn renderer::api::Consumer> = match &config.flight_script {
+            Some(text) => Box::new(renderer::flight_script::Script::new(
+                renderer::flight_script::parse(text)
+                    .map_err(|e| anyhow::anyhow!("--flight-script: {e}"))?,
+            )),
+            None => Box::new(()),
+        };
+        create(target, &config, config.options.clone(), consumer)?;
         Ok(())
     }
 }

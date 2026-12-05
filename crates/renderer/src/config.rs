@@ -118,6 +118,11 @@ FLAGS:
                                    exiting (default 0)
     --flight-report <dir>          the window: write what the flight did, second by second,
                                    to a new file in this directory (see the README)
+    --memory-budget <bytes>        the window: hold at most this much matter in memory instead
+                                   of the platform's default (2 GiB natively); for testing
+    --flight-script <steps>        the window: fly these steps instead of waiting for the keys,
+                                   then close: <seconds>:<direction>[@<speed>], comma separated
+                                   (see the README)
     --no-overlay                   headless: leave the overlay text, frame markers, and lines
                                    out of the image, drawing matter only
     --exposure-stops <f64>         fixed exposure, stops relative to the automatic exposure of a
@@ -286,6 +291,12 @@ pub struct Config {
     /// The window: the directory flight reports are written to
     /// (`crate::flight_report`), or `None` for no report.
     pub flight_report: Option<PathBuf>,
+    /// The window: the memory budget, bytes (`crate::budget`), or `None`
+    /// for the platform's.
+    pub memory_budget: Option<u64>,
+    /// The window: the steps of a scripted flight (`--flight-script`,
+    /// `crate::flight_script`), or `None` to fly by the keys.
+    pub flight_script: Option<String>,
     /// The view and time options (`crate::options`).
     pub options: ViewOptions,
     /// Render offscreen with no window.
@@ -439,6 +450,10 @@ pub struct Flags {
     pub workers: Option<u32>,
     /// `--flight-report`.
     pub flight_report: Option<PathBuf>,
+    /// `--flight-script`.
+    pub flight_script: Option<String>,
+    /// `--memory-budget`.
+    pub memory_budget: Option<u64>,
     /// `--print-benchmark-start`.
     pub print_benchmark_start: bool,
     /// `--help`.
@@ -532,6 +547,17 @@ where
             "--no-cache" => flags.no_cache = true,
             "--workers" => flags.workers = Some(parse_u32(&name, &value(&name)?)?),
             "--flight-report" => flags.flight_report = Some(PathBuf::from(value(&name)?)),
+            "--flight-script" => flags.flight_script = Some(value(&name)?),
+            "--memory-budget" => {
+                let v = value(&name)?;
+                flags.memory_budget = Some(
+                    v.trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|b| *b > 0)
+                        .ok_or_else(|| err(format!("{name}: {v:?} is not a positive integer")))?,
+                )
+            }
             "--print-benchmark-start" => flags.print_benchmark_start = true,
             "--help" | "-h" => flags.help = true,
             other => return Err(err(format!("unknown argument {other:?}, see --help"))),
@@ -658,6 +684,8 @@ impl Config {
             cache_max_bytes: flags.cache_max_bytes.unwrap_or(DEFAULT_CACHE_MAX_BYTES),
             workers: flags.workers.map(|w| w as usize),
             flight_report: flags.flight_report.clone(),
+            flight_script: flags.flight_script.clone(),
+            memory_budget: flags.memory_budget,
         })
     }
 }

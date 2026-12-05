@@ -80,7 +80,10 @@ presenting it).
 
 Background threads (module workers, extraction, decoding, tile builds) run
 below the default priority (`crates/worker/src/background.rs`), so the
-frame thread never waits behind them (`rendering.md` section 4).
+frame thread never waits behind them (`rendering.md` section 4). What the
+tile store lets go of (a built tile going back to compact, a tile
+evicted) is freed on such a thread too (`src/discard.rs`), and at most 64
+built tiles go back to compact per frame.
 
 ### Flight report
 
@@ -89,7 +92,9 @@ second, to a new file `flight-YYYYMMDD-HHMMSS.jsonl` in that directory
 (`src/flight_report.rs`). It is for finding where a flight's time went
 without reading numbers off the overlay. Each line is a JSON object:
 
-- `header`: the machine (system, cores, threads), the build, the version.
+- `header`: the machine (system, cores, threads), the build known at
+  launch, the version. The first `second` line names the build drawn, and
+  so does the line where it changes.
 - `note`: the graphics adapter, the present mode, the size.
 - `second`, one a second: frames drawn; the spread (count, median, 95th
   percentile, longest) of the tick, the matter step, `draw cpu`, `gpu`,
@@ -106,6 +111,17 @@ without reading numbers off the overlay. Each line is a JSON object:
 - `summary`, when the window closes: the whole flight's spreads, the
   seconds flown under 30 frames a second, stalls, the most triangles and
   memory, and the layers' totals.
+
+`--flight-script <steps>` flies the window by a list of steps instead of
+the keys and closes it when the last one ends, so a flight can be repeated
+exactly with nobody at the controls (`src/flight_script.rs`). Steps are
+separated by commas, each `<seconds>:<direction>[@<speed>][^<pitch>]`:
+the direction is `forward`, `back`, `left`, `right`, `up`, `down`, or
+`hold`; the speed, meters per second, is set as the step starts; the pitch
+turns the camera up that many degrees per second (negative: down), which a
+flight ahead over a round surface needs to stay near it. For example
+`5:hold,15:up@8000,60:forward@100000^-0.88`. `--memory-budget <bytes>`
+replaces the platform's memory budget for a run, to reach it sooner.
 
 The report costs the frame thread one copy of numbers it already has, once
 a second. Sorting, the system calls, and the file are a background
