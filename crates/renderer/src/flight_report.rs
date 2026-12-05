@@ -94,6 +94,11 @@ pub struct Sample {
     pub camera_speed: f64,
     /// The drawn size, pixels.
     pub size: (u32, u32),
+    /// The factor on the tiles' split distances: 1 unless the view's
+    /// full detail did not fit the memory budget (`crate::budget`).
+    pub detail_factor: f64,
+    /// How large the drawn tiles' triangles are on the screen.
+    pub triangle_sizes: crate::triangle_sizes::TriangleSizes,
 }
 
 enum Message {
@@ -318,6 +323,29 @@ fn phases(p: &PhaseTimes) -> Value {
     Value::Object(out)
 }
 
+/// The drawn tiles' triangles by size on the screen
+/// (`crate::triangle_sizes`): `outside` the picture, `facing_away`, then
+/// `under_<bound>` square pixels per class and `larger`; the pixels they
+/// cover together; and per tile level `[tiles, triangles]`.
+fn triangle_sizes(t: &crate::triangle_sizes::TriangleSizes) -> Value {
+    let mut out = Map::new();
+    out.insert("outside".to_string(), json!(t.outside));
+    out.insert("facing_away".to_string(), json!(t.facing_away));
+    for (bound, count) in crate::triangle_sizes::AREA_BOUNDS_PX.iter().zip(t.by_area) {
+        out.insert(format!("under_{bound}_px"), json!(count));
+    }
+    out.insert(
+        "larger".to_string(),
+        json!(t.by_area[crate::triangle_sizes::AREA_BOUNDS_PX.len()]),
+    );
+    out.insert("covered_px".to_string(), json!(t.covered_px.round()));
+    let levels: Map<String, Value> = (t.by_level.iter())
+        .map(|(level, (tiles, triangles))| (level.to_string(), json!([tiles, triangles])))
+        .collect();
+    out.insert("levels".to_string(), Value::Object(levels));
+    Value::Object(out)
+}
+
 /// What each layer's sections cost so far, by layer id.
 fn layers(times: &[(String, LayerTime)]) -> Value {
     let mut out = Map::new();
@@ -360,6 +388,7 @@ pub fn second_line(s: &Sample) -> Value {
         "gpu_ms": spread(&s.gpu_ms),
         "display_wait_ms": spread(&s.display_wait_ms),
         "phases_ms": phases(&s.phases),
+        "tile_triangles": triangle_sizes(&s.triangle_sizes),
         "scene": {
             "triangles": m.triangles_drawn,
             "meshes": m.meshes_drawn,
@@ -376,6 +405,7 @@ pub fn second_line(s: &Sample) -> Value {
             "meshes_held": s.meshes_held,
             "extracting": s.extracting,
             "unsettled": s.unsettled,
+            "detail_factor": round(s.detail_factor),
             "sheet_tiles": m.sheets.arrived,
             "sheet_tiles_failed": m.sheets.failed,
             "sheet_bytes": m.sheets.bytes,

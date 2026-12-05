@@ -119,6 +119,7 @@ pub mod spawn;
 pub mod stream;
 pub mod tiles;
 pub mod transvoxel;
+pub mod triangle_sizes;
 pub mod volume;
 pub mod world;
 

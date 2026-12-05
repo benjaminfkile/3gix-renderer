@@ -1202,7 +1202,18 @@ impl App {
                 };
                 let counts = self.world.counts();
                 let p = self.camera.position;
+                let mut triangle_sizes = crate::triangle_sizes::TriangleSizes::default();
+                let mut eyes = std::collections::BTreeMap::new();
+                for d in &scene.tiles {
+                    let frame = d.tile.geometry.key.frame_id;
+                    let eye = eyes.entry(frame).or_insert_with(|| {
+                        crate::triangle_sizes::Eye::of(self.sim.system(), &self.camera, size, frame)
+                    });
+                    triangle_sizes.add(&d.tile, eye);
+                }
                 let sample = crate::flight_report::Sample {
+                    triangle_sizes,
+                    detail_factor: self.world.detail_factor(),
                     phases,
                     matter: stats,
                     meshes_held: counts.meshes,

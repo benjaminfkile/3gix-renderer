@@ -4,10 +4,14 @@
 //! A frame has a surface when any of its six level-0 tiles is not empty.
 //! For such a frame the tiles are selected by distance from a quadtree per
 //! cube face, the way continuous level of detail selects a height field: a tile
-//! of level `l` is split into its four children while the camera is
-//! within [`range`]`(l)` of it, so every drawn tile's quads are about
-//! [`PIXELS_PER_QUAD`] pixels or smaller, or finer where the seamless
-//! morph needs a longer range ([`range`]). Each vertex moves continuously
+//! of level `l` is split while the camera is within [`range`]`(l)` of it,
+//! so every drawn tile's quads are about [`PIXELS_PER_QUAD`] pixels or
+//! smaller, or finer where the seamless morph needs a longer range
+//! ([`range`]). It is split by quarter: a child is drawn only while the
+//! camera is within that same range of the child's own box, and the tile
+//! draws its own quarter ([`quarter_indices`]) for each child beyond it,
+//! a quarter of the triangles for a surface that is too far to show the
+//! difference. Each vertex moves continuously
 //! from its own position to its parent level's position (the morph) as
 //! its distance from the camera goes from [`MORPH_START`] of its parent's
 //! range to the whole range, so a tile meets a coarser neighbor with that
@@ -97,19 +101,33 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Largest projected quad edge, pixels, at the distance a tile is split
-/// (unless the morph needs the split farther out, [`range`]).
-pub const PIXELS_PER_QUAD: f64 = 8.0;
+/// (unless the morph needs the split farther out, [`range`]). Measured
+/// (2026-12-05, `crate::triangle_sizes`): at 8 pixels a view from just above
+/// the surface drew five triangles per pixel of the picture, three in four of
+/// them outside the picture or facing away and nearly all the rest
+/// smaller than a pixel; a surface seen from just above it is edge on, so a
+/// quad this wide is a few pixels deep at most.
+pub const PIXELS_PER_QUAD: f64 = 16.0;
 
 /// Fraction of a tile's parent range where its morph toward the parent
 /// begins. A tile meets a coarser neighbor only where the neighbor is out
 /// of the tile's parent range, so the tile is fully morphed there; the
 /// neighbor must not have started its own morph there, which holds while
-/// `(2 MORPH_START - 1) range(l)` exceeds a tile's diagonal ([`range`]
-/// keeps it so; tested).
+/// `(2 MORPH_START - 1) range(l)` exceeds [`SEAM_PART`] of a tile's
+/// diagonal ([`range`] keeps it so; tested).
 pub const MORPH_START: f64 = 0.9;
 
 /// Margin on the tile diagonal in the morph condition ([`range`]).
 pub const SEAM_MARGIN: f64 = 1.05;
+
+/// The part of a tile's diagonal the morph condition has to cover
+/// ([`range`]). A tile's children are drawn one by one, each only within
+/// the tile's range of its own box (splitting by quarter), so what lies
+/// between a drawn child's nearest and farthest point is the child's
+/// extent, half the tile's diagonal. The distance is measured to the
+/// child's box, which is up to `sqrt 2` times longer than the child when
+/// the child lies diagonally in it: `sqrt 2 / 2`, rounded up.
+pub const SEAM_PART: f64 = 0.75;
 
 /// Children are asked for while the camera is within this multiple of a
 /// tile's range, so they have usually arrived when they are needed.
@@ -914,13 +932,15 @@ pub fn shown_area_sums(g: &TileGeometry) -> ([f64; 3], f64) {
 
 /// The distance within which a tile is split: where its quads
 /// (`edge / TILE_QUADS`) project to [`PIXELS_PER_QUAD`] pixels, but at
-/// least far enough out that `(2 MORPH_START - 1)` of it exceeds the
-/// longest tile diagonal of the level (`sqrt 2 max_edge`, times
-/// [`SEAM_MARGIN`]), so tiles still meet without gaps. In small views the
+/// least far enough out that `(2 MORPH_START - 1)` of it exceeds
+/// [`SEAM_PART`] of the longest tile diagonal of the level
+/// (`sqrt 2 max_edge`, times [`SEAM_MARGIN`]), so tiles still meet
+/// without gaps. In small views the
 /// second bound decides and quads end up finer than [`PIXELS_PER_QUAD`].
 pub fn range(edge: f64, max_edge: f64, focal: f64) -> f64 {
     let pixels = edge / TILE_QUADS as f64 * focal / PIXELS_PER_QUAD;
-    let seams = std::f64::consts::SQRT_2 * max_edge * SEAM_MARGIN / (2.0 * MORPH_START - 1.0);
+    let seams =
+        std::f64::consts::SQRT_2 * SEAM_PART * max_edge * SEAM_MARGIN / (2.0 * MORPH_START - 1.0);
     pixels.max(seams)
 }
 
@@ -2161,10 +2181,26 @@ impl Surfaces {
         // Each child that arrived with the overlays it waits for
         // (`rendering.md` 7.6) covers its part if it can.
         let below = if built { Some(key) } else { up };
+        // A child beyond this tile's split distance stays this tile's
+        // quarter (module docs, splitting by quarter): only within it
+        // does the child's finer grid show anything.
+        let far: [bool; 4] = core::array::from_fn(|q| {
+            d < r
+                && self
+                    .summary(&ch[q])
+                    .is_some_and(|cs| box_distance(walk.cam, cs.bounds) >= r)
+        });
+        if !built && far.contains(&true) {
+            // It draws those quarters itself, so it is needed built.
+            self.want_built(key, 2.0 * px, BuiltReason::Fallback);
+        }
         let mut parts: [Option<Vec<TileDrawInfo>>; 4] = Default::default();
         for q in (0..4).rev() {
             let mut part = Vec::new();
-            if self.arrived_for_split(&ch[q]) && self.cover(ch[q], below, walk, &mut part) {
+            if !far[q]
+                && self.arrived_for_split(&ch[q])
+                && self.cover(ch[q], below, walk, &mut part)
+            {
                 parts[q] = Some(part);
             }
         }
@@ -2173,7 +2209,9 @@ impl Surfaces {
             // built (module docs).
             for q in 0..4 {
                 let c = ch[q];
-                if parts[q].is_none() && self.summary(&c).is_some_and(|cs| Self::visible(walk, &cs))
+                if parts[q].is_none()
+                    && !far[q]
+                    && self.summary(&c).is_some_and(|cs| Self::visible(walk, &cs))
                 {
                     self.want_built(c, px, BuiltReason::Split);
                 }
@@ -3559,14 +3597,20 @@ pub(crate) mod tests {
 
     /// The four edges of a placed tile's vertices (`TILE_VERTICES` per
     /// side, row major).
-    fn tile_edges(v: &[[f64; 3]]) -> [Edge; 4] {
+    /// The four edges of the block of quads `(i, j)` of a placed tile's
+    /// vertices: what an entry drawing that part of the tile ends at.
+    fn part_edges(
+        v: &[[f64; 3]],
+        (qi, qj): (std::ops::Range<usize>, std::ops::Range<usize>),
+    ) -> [Edge; 4] {
         let n = TILE_VERTICES;
-        let edge = |idx: &dyn Fn(usize) -> usize| Edge::new((0..n).map(|i| v[idx(i)]).collect());
+        let along_i = |j: usize| Edge::new((qi.start..=qi.end).map(|i| v[i + n * j]).collect());
+        let along_j = |i: usize| Edge::new((qj.start..=qj.end).map(|j| v[i + n * j]).collect());
         [
-            edge(&|i| i),
-            edge(&|i| i + n * (n - 1)),
-            edge(&|i| n * i),
-            edge(&|i| n * i + n - 1),
+            along_i(qj.start),
+            along_i(qj.end),
+            along_j(qi.start),
+            along_j(qi.end),
         ]
     }
 
@@ -5042,9 +5086,16 @@ pub(crate) mod tests {
         let (a, c) = (RADIUS_XY, RADIUS_Z);
         let mut beside_skipped = 0usize;
         let n = TILE_VERTICES;
-        let boundary: Vec<usize> = (0..n)
-            .flat_map(|i| [i, i + n * (n - 1), n * i, n * i + n - 1])
-            .collect();
+        // The vertices around the block of quads an entry draws (the
+        // whole tile, or the part it draws for children that stay its
+        // quarters).
+        let boundary_of = |t: &TileDrawInfo| -> Vec<usize> {
+            let (qi, qj) = t.quads();
+            (qi.start..=qi.end)
+                .flat_map(|i| [i + n * qj.start, i + n * qj.end])
+                .chain((qj.start..=qj.end).flat_map(|j| [qi.start + n * j, qi.end + n * j]))
+                .collect()
+        };
         let mut checked = 0usize;
         let (mut displaced, mut undisplaced) = (0usize, 0usize);
         let mut levels = std::collections::BTreeSet::new();
@@ -5070,28 +5121,29 @@ pub(crate) mod tests {
             // the drawn tile just outside the tile's edge (or corner) in
             // face coordinates, crossing onto the next face if needed;
             // `None` at the edge of the drawn region.
-            let q = TILE_QUADS as i64;
-            let out = |c: i64| {
-                if c == 0 {
+            let out = |c: i64, block: &std::ops::Range<usize>| {
+                if c == block.start as i64 {
                     -1.0
-                } else if c == q {
+                } else if c == block.end as i64 {
                     1.0
                 } else {
                     0.0
                 }
             };
+            let boundaries: Vec<Vec<usize>> = drawn.iter().map(boundary_of).collect();
             let neighbors: Vec<Vec<Option<usize>>> = (drawn.iter().enumerate())
                 .map(|(ti, t)| {
                     let key = t.geometry.key;
                     levels.insert(key.level);
-                    (boundary.iter())
+                    let (qi, qj) = t.quads();
+                    (boundaries[ti].iter())
                         .map(|&v| {
                             let (vi, vj) = ((v % n) as i64, (v / n) as i64);
                             let eps = 1e-7;
-                            let sc =
-                                gx_core::surface::face_coord(key.level, key.x, vi) + out(vi) * eps;
-                            let tc =
-                                gx_core::surface::face_coord(key.level, key.y, vj) + out(vj) * eps;
+                            let sc = gx_core::surface::face_coord(key.level, key.x, vi)
+                                + out(vi, &qi) * eps;
+                            let tc = gx_core::surface::face_coord(key.level, key.y, vj)
+                                + out(vj, &qj) * eps;
                             let (fnm, fu, fv) = gx_core::surface::face_axes(key.face);
                             let dir: [f64; 3] =
                                 core::array::from_fn(|k| fnm[k] + sc * fu[k] + tc * fv[k]);
@@ -5151,8 +5203,8 @@ pub(crate) mod tests {
                 let placed: Vec<Vec<[f64; 3]>> =
                     drawn.iter().map(|t| morphed_mesh(t, mesh, cam)).collect();
                 // A mesh that cannot show has no vertices and no edges.
-                let edges: Vec<Option<[Edge; 4]>> = (placed.iter())
-                    .map(|v| (!v.is_empty()).then(|| tile_edges(v)))
+                let edges: Vec<Option<[Edge; 4]>> = (placed.iter().zip(&drawn))
+                    .map(|(v, t)| (!v.is_empty()).then(|| part_edges(v, t.quads())))
                     .collect();
                 let shows = |t: &TileDrawInfo| mesh == 0 || t.geometry.sheets[mesh - 1].can_show;
                 let bases: Vec<Vec<[f64; 3]>> = if mesh == 0 {
@@ -5165,7 +5217,7 @@ pub(crate) mod tests {
                     if !shows(t) {
                         continue;
                     }
-                    for (b, &v) in boundary.iter().enumerate() {
+                    for (b, &v) in boundaries[ti].iter().enumerate() {
                         let Some(ui) = neighbors[ti][b] else {
                             continue;
                         };
@@ -5222,7 +5274,14 @@ pub(crate) mod tests {
             let (cam, forward) = low_camera(height);
             settle_compact(&mut s, cam, forward, 11, 0.0);
             let drawn = compact_round(&mut s, cam, forward, 11, 1.0 + BUILT_GRACE_SECONDS);
-            assert!(drawn.iter().all(|t| t.quarter().is_none()));
+            // A part is drawn only for a child that has arrived and stays
+            // its parent's quarter (beyond the parent's range): nothing
+            // is falling back for a missing tile.
+            for t in drawn.iter().filter(|t| t.indices != WHOLE_INDICES) {
+                let q = t.quarter().expect("a part drawn at rest is a quarter");
+                let child = t.geometry.key.children().unwrap()[q];
+                assert!(s.summary(&child).is_some(), "{child} has not arrived");
+            }
             let drawn = by_key(&drawn);
             let mut parents: BTreeSet<SurfaceKey> = BTreeSet::new();
             for k in drawn.keys() {
@@ -5309,9 +5368,18 @@ pub(crate) mod tests {
         let (cam, forward) = low_camera(3000.0);
         let mut s = Surfaces::new();
         let first = settle(&mut s, cam, forward, 11);
-        let keys: BTreeSet<SurfaceKey> = first.iter().map(|t| t.geometry.key).collect();
-        // A drawn tile whose three siblings are drawn too: its parent is
-        // built (the fallback parent), and the tile goes missing.
+        // What is drawn: each tile with the part of it drawn.
+        let entries = |d: &[TileDrawInfo]| -> BTreeSet<(SurfaceKey, u32, u32)> {
+            d.iter()
+                .map(|t| (t.geometry.key, t.indices.start, t.indices.end))
+                .collect()
+        };
+        let keys: BTreeSet<SurfaceKey> = (first.iter())
+            .filter(|t| t.indices == WHOLE_INDICES)
+            .map(|t| t.geometry.key)
+            .collect();
+        // A tile drawn whole whose three siblings are drawn whole too: its
+        // parent is built (the fallback parent), and the tile goes missing.
         let gone = *keys
             .iter()
             .rev()
@@ -5340,18 +5408,13 @@ pub(crate) mod tests {
             .iter()
             .position(|c| *c == gone)
             .unwrap();
-        let quarters: Vec<&TileDrawInfo> = drawn.iter().filter(|t| t.quarter().is_some()).collect();
-        assert_eq!(quarters.len(), 1, "one quarter drawn");
-        assert_eq!(quarters[0].geometry.key, parent);
-        assert_eq!(quarters[0].quarter(), Some(q));
-        // Everything else drawn as before.
-        let others: BTreeSet<SurfaceKey> = (drawn.iter())
-            .filter(|t| t.quarter().is_none())
-            .map(|t| t.geometry.key)
-            .collect();
-        let mut want = keys.clone();
-        want.remove(&gone);
-        assert_eq!(others, want);
+        // The parent draws its quarter for the missing tile; everything
+        // else is drawn as before.
+        let mut want = entries(&first);
+        want.remove(&(gone, WHOLE_INDICES.start, WHOLE_INDICES.end));
+        let part = quarter_indices(q);
+        want.insert((parent, part.start, part.end));
+        assert_eq!(entries(&drawn), want);
         // Every point of the quarter's edges and just outside them is
         // drawn by exactly one entry: no gap and no overlap in coverage.
         let half = (TILE_QUADS / 2) as i64;

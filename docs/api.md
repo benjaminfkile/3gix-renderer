@@ -103,7 +103,7 @@ Rust: `Api::events()` drains the queue each tick. JS: `on(name, fn)` returns an 
 
 ## 10. Not exposed
 
-Caches and eviction, the GPU copy budget, tile and cell selection (split distances, morph, the 8 px rule), cell layout and extraction, mesh formats, worker queues, section addresses, the upload and spot-check protocol, and the hub API. A consumer that needs one of these asks for an item to be added here first.
+Caches and eviction, the GPU copy budget, tile and cell selection (split distances, morph, the pixel rule), cell layout and extraction, mesh formats, worker queues, section addresses, the upload and spot-check protocol, and the hub API. A consumer that needs one of these asks for an item to be added here first.
 
 ## 11. Proof
 

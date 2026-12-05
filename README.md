@@ -95,7 +95,9 @@ without reading numbers off the overlay. Each line is a JSON object:
   percentile, longest) of the tick, the matter step, `draw cpu`, `gpu`,
   `display wait`, and the gap between frames; where the matter steps' time
   went by phase (taking arrivals, selecting cells and tiles, building the
-  draw list, handing out requests); triangles and meshes; cells and tiles;
+  draw list, handing out requests); triangles and meshes; the surface
+  tiles' triangles by how large they come out on the screen and by tile
+  level (`src/triangle_sizes.rs`); cells and tiles;
   what was streamed, read from the cache, and computed; compute jobs
   waiting; the upload queue; the camera; and the process's memory and CPU
   use. When a layer's totals moved, also what each layer's computed
