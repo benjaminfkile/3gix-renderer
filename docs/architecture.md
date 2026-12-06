@@ -240,14 +240,22 @@ and 70 percent of it (`budget::SETTLE_FRACTION`) once the camera has
 been still for 2 s (`budget::DETAIL_WAIT_SECONDS`), so a still view
 leaves about 30 percent free for the tiles a pan or a zoom brings in.
 Under the limit nothing is evicted for size (cells still age out after
-60 s). While over it, in this order:
+60 s). While over it, what is held and not needed is let go one step at
+a time in one order, least recently used first, the deepest level first
+on a tie (then by key, so the order is the same on every run):
 
-1. Built tiles not level-0 and not wanted built (drawn tiles are) go
-   compact, least recently looked at first; the ancestors the selection
-   walks need only their summaries.
-2. Compact tiles, cells, and meshes not drawn and not in the current
-   target go, least recently used first, the deepest level first on a tie
-   (then by key, so the order is the same on every run).
+- A built tile not level-0 and not wanted built (drawn tiles are) goes
+  compact; the ancestors the selection walks need only their summaries.
+  A later pass drops it if it is still the least recently used.
+- A compact tile, a cell, and a mesh not drawn and not in the current
+  target go.
+
+One order for both steps: a tile the view left long ago goes before a
+tile the view just turned away from loses its built form. With every
+built tile taken compact before any tile went (measured 2026-12-05), the
+compact tiles of a whole flight filled the budget, none was ever dropped,
+and each turn of the view took hundreds of tiles a second to compact and
+back.
 
 What the current frame draws, the ancestors the selection walks to reach
 it, level-0 tiles, the tiles the latest selection wants built (drawn,

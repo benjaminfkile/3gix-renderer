@@ -181,6 +181,8 @@ impl Pose {
 /// [`crate::budget::sort_candidates`] on a full tie.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Held {
+    /// A built tile, to take back to compact.
+    Built(gx_core::key::SurfaceKey),
     Tile(gx_core::key::SurfaceKey),
     Cell(CellKey),
     Mesh(CellKey),
@@ -641,10 +643,17 @@ impl World {
     /// Evicts against the memory budget (`crate::budget`, `docs/architecture.md`,
     /// "Memory budget"). The limit is the budget while the camera moves
     /// and [`crate::budget::SETTLE_FRACTION`] of it while it is still
-    /// ([`crate::budget::Detail::limit`]). While over it: built tiles not drawn and not
-    /// wanted built go compact; then compact tiles, cells, and meshes not
-    /// drawn and not in the current target go, least recently used first,
-    /// the deepest first on a tie. The drawn tiles, the ancestors the
+    /// ([`crate::budget::Detail::limit`]). While over it, what is held and not
+    /// needed is let go one step at a time, least recently used first,
+    /// the deepest first on a tie: a built tile not drawn and not wanted
+    /// built goes compact; a compact tile, a cell, and a mesh not drawn
+    /// and not in the current target go. One order for both steps, so a
+    /// tile the view left long ago goes before a tile it just turned away
+    /// from loses its built form. Measured 2026-12-05 with every built
+    /// tile taken compact before any tile went: late in a flight the
+    /// compact tiles of the whole path filled the budget, none was ever
+    /// dropped, and each turn of the view took hundreds of tiles a second
+    /// to compact and back. The drawn tiles, the ancestors the
     /// selection walks to reach them, level-0 tiles, the tiles wanted
     /// built or asked for by the latest selection, the cell target, and
     /// pinned cells stay, even over the limit: after a surface pass that
@@ -663,69 +672,78 @@ impl World {
             // tile held.
             let floor = (limit as f64 * crate::budget::EVICT_TO_FRACTION) as u64;
             let mut over = held - floor;
-            ev.compacted = self.surfaces.compact_over(&mut over);
-            if over > 0 {
-                let mut items: Vec<crate::budget::Candidate<Held>> = Vec::new();
-                for c in self.surfaces.eviction_candidates() {
-                    items.push(crate::budget::Candidate {
-                        last_used: c.last_used,
-                        level: c.level,
-                        key: Held::Tile(c.key),
-                        bytes: c.bytes,
-                    });
-                }
-                for c in self.cache.eviction_candidates() {
-                    items.push(crate::budget::Candidate {
-                        last_used: c.last_used,
-                        level: c.level,
-                        key: Held::Cell(c.key),
-                        bytes: c.bytes,
-                    });
-                }
-                let shown: CellSet = self.shown_keys().iter().copied().collect();
-                for (k, e) in &self.meshes {
-                    if shown.contains(k) || self.cache.in_target(k) {
-                        continue;
-                    }
-                    items.push(crate::budget::Candidate {
-                        last_used: self
-                            .cache
-                            .entry(k)
-                            .map_or(f64::NEG_INFINITY, |e| e.last_used),
-                        level: k.depth,
-                        key: Held::Mesh(*k),
-                        bytes: e.mesh.heap_bytes(),
-                    });
-                }
-                crate::budget::sort_candidates(&mut items);
-                let mut tiles = Vec::new();
-                for c in items {
-                    if over == 0 {
-                        break;
-                    }
-                    let freed = match c.key {
-                        Held::Tile(k) => {
-                            tiles.push(k);
-                            ev.tiles += 1;
-                            c.bytes
-                        }
-                        Held::Cell(k) => {
-                            self.cache.drop_cells(&[k]);
-                            ev.cells += 1;
-                            c.bytes + self.drop_mesh(k, false)
-                        }
-                        Held::Mesh(k) => {
-                            let b = self.drop_mesh(k, true);
-                            if b > 0 {
-                                ev.meshes += 1;
-                            }
-                            b
-                        }
-                    };
-                    over = over.saturating_sub(freed);
-                }
-                self.surfaces.drop_tiles(&tiles);
+            let mut items: Vec<crate::budget::Candidate<Held>> = Vec::new();
+            for c in self.surfaces.compaction_candidates() {
+                items.push(crate::budget::Candidate {
+                    last_used: c.last_used,
+                    level: c.level,
+                    key: Held::Built(c.key),
+                    bytes: c.bytes,
+                });
             }
+            for c in self.surfaces.eviction_candidates() {
+                items.push(crate::budget::Candidate {
+                    last_used: c.last_used,
+                    level: c.level,
+                    key: Held::Tile(c.key),
+                    bytes: c.bytes,
+                });
+            }
+            for c in self.cache.eviction_candidates() {
+                items.push(crate::budget::Candidate {
+                    last_used: c.last_used,
+                    level: c.level,
+                    key: Held::Cell(c.key),
+                    bytes: c.bytes,
+                });
+            }
+            let shown: CellSet = self.shown_keys().iter().copied().collect();
+            for (k, e) in &self.meshes {
+                if shown.contains(k) || self.cache.in_target(k) {
+                    continue;
+                }
+                items.push(crate::budget::Candidate {
+                    last_used: self
+                        .cache
+                        .entry(k)
+                        .map_or(f64::NEG_INFINITY, |e| e.last_used),
+                    level: k.depth,
+                    key: Held::Mesh(*k),
+                    bytes: e.mesh.heap_bytes(),
+                });
+            }
+            crate::budget::sort_candidates(&mut items);
+            let mut tiles = Vec::new();
+            for c in items {
+                if over == 0 {
+                    break;
+                }
+                let freed = match c.key {
+                    Held::Built(k) => {
+                        ev.compacted += 1;
+                        self.surfaces.compact_tile(k)
+                    }
+                    Held::Tile(k) => {
+                        tiles.push(k);
+                        ev.tiles += 1;
+                        c.bytes
+                    }
+                    Held::Cell(k) => {
+                        self.cache.drop_cells(&[k]);
+                        ev.cells += 1;
+                        c.bytes + self.drop_mesh(k, false)
+                    }
+                    Held::Mesh(k) => {
+                        let b = self.drop_mesh(k, true);
+                        if b > 0 {
+                            ev.meshes += 1;
+                        }
+                        b
+                    }
+                };
+                over = over.saturating_sub(freed);
+            }
+            self.surfaces.drop_tiles(&tiles);
             held = self.count_held(true);
         }
         self.holding_ahead = crate::budget::hold_ahead(held, limit, self.holding_ahead);
@@ -2348,6 +2366,62 @@ mod tests {
                 "under the budget, tiles drawn before the pan were built again: {again:?}"
             );
         }
+    }
+
+    #[test]
+    fn looking_around_after_a_long_pan_keeps_the_tiles_around_built() {
+        let rig = surface_rig();
+        let (mut world, budget, mut now) = settled_at_seventy_percent(&rig);
+        // 120 km at 3 km/s, as `a_steady_pan_keeps_detail_and_the_view_covered`:
+        // the tiles of the path fill the budget.
+        let start = world.total_evicted();
+        for i in 1..=2400 {
+            now += 1.0 / 60.0;
+            let (camera, _) = rig_moved(&rig, 50.0 * f64::from(i));
+            surface_frame_keys(&mut world, &rig, &camera, now);
+        }
+        let panned = world.total_evicted();
+        assert!(
+            panned.tiles > start.tiles,
+            "no tile of the path was dropped: the budget holds the whole path"
+        );
+        // There, the view swings a radian to each side and back, every
+        // five seconds, for twenty seconds.
+        let (camera, cam) = rig_moved(&rig, 50.0 * 2400.0);
+        let there = SurfaceRig {
+            system: surface_rig().system,
+            camera,
+            cam,
+            forward: rig.forward,
+        };
+        let (mut built, mut first) = (0, 0);
+        for i in 1..=1200 {
+            now += 1.0 / 60.0;
+            let angle = (f64::from(i) / 300.0 * std::f64::consts::TAU).sin();
+            let (camera, _) = rig_turned(&there, angle);
+            let n = surface_frame_keys(&mut world, &there, &camera, now).len();
+            built += n;
+            if i <= 300 {
+                first += n;
+            }
+            let held = world.held_bytes();
+            assert!(held <= budget, "frame {i}: {held} bytes over {budget}");
+        }
+        let end = world.total_evicted();
+        println!(
+            "look around: pan compacted {} dropped {}; turning compacted {} dropped {}, geometry builds {built} ({first} in the first swing)",
+            panned.compacted - start.compacted,
+            panned.tiles - start.tiles,
+            end.compacted - panned.compacted,
+            end.tiles - panned.tiles,
+        );
+        // The first swing builds what the view had not seen; the later
+        // ones find it built, or compact and built once more, not taken
+        // compact and built again at every pass.
+        assert!(
+            built - first <= 3 * first.max(50),
+            "tiles around the camera were built again and again: {built} builds, {first} in the first swing"
+        );
     }
 
     /// `rig` turned `angle` radians about the local up at its place.

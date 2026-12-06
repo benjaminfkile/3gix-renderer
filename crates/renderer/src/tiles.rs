@@ -2601,17 +2601,14 @@ impl Surfaces {
         out
     }
 
-    /// The first step of eviction over the budget (`crate::budget`):
-    /// while `over` bytes remain, built tiles that are not level-0 and not
-    /// wanted built (drawn ones are) go compact, least recently used
-    /// first, the deepest on a tie: the ancestors the walk passes through
-    /// need only their summaries. Takes the bytes freed off `over` and
-    /// returns how many tiles went compact.
-    pub fn compact_over(&mut self, over: &mut u64) -> usize {
-        if *over == 0 {
-            return 0;
-        }
-        let mut items: Vec<crate::budget::Candidate<SurfaceKey>> = Vec::new();
+    /// The built tiles eviction over the budget may take back to compact
+    /// (`crate::budget`): those that are not level-0 and not wanted built
+    /// (drawn ones are), with their last use. The ancestors the walk
+    /// passes through need only their summaries. The bytes are left at 0:
+    /// what going compact frees is known once it is done
+    /// ([`Surfaces::compact_tile`]).
+    pub fn compaction_candidates(&self) -> Vec<crate::budget::Candidate<SurfaceKey>> {
+        let mut items = Vec::new();
         for (k, l) in &self.layers {
             if k.level == 0 || !l.built() || !l.can_compact() || self.want_built.contains_key(k) {
                 continue;
@@ -2623,31 +2620,47 @@ impl Surfaces {
                 bytes: 0,
             });
         }
+        items
+    }
+
+    /// Takes the built tile `key` back to compact (eviction over the
+    /// budget) and returns the bytes that freed.
+    pub fn compact_tile(&mut self, key: SurfaceKey) -> u64 {
+        let Some(l) = self.layers.get_mut(&key) else {
+            return 0;
+        };
+        let before = self.tiles.get(&key).map_or(0, |s| l.bytes(s));
+        l.compact();
+        let state = l.state(&self.hidden);
+        let after = l.bytes(&state);
+        self.held.recount(l, Some(&state));
+        if let Some(State::Ready(g)) = self.tiles.insert(key, state) {
+            crate::discard::later(g);
+        }
+        before.saturating_sub(after)
+    }
+
+    /// Takes built tiles back to compact while `over` bytes remain, least
+    /// recently used first, the deepest on a tie
+    /// ([`Surfaces::compaction_candidates`]). Takes the bytes freed off
+    /// `over` and returns how many tiles went compact.
+    #[cfg(test)]
+    pub fn compact_over(&mut self, over: &mut u64) -> usize {
+        let mut items = self.compaction_candidates();
         crate::budget::sort_candidates(&mut items);
         let mut done = 0;
         for c in items {
             if *over == 0 {
                 break;
             }
-            let Some(l) = self.layers.get_mut(&c.key) else {
-                continue;
-            };
-            let before = self.tiles.get(&c.key).map_or(0, |s| l.bytes(s));
-            l.compact();
-            let state = l.state(&self.hidden);
-            let after = l.bytes(&state);
-            self.held.recount(l, Some(&state));
-            if let Some(State::Ready(g)) = self.tiles.insert(c.key, state) {
-                crate::discard::later(g);
-            }
-            *over = over.saturating_sub(before.saturating_sub(after));
+            *over = over.saturating_sub(self.compact_tile(c.key));
             done += 1;
         }
         done
     }
 
     /// The tiles eviction over the budget may drop (`crate::budget`):
-    /// every entry that is not level-0, not asked for by the latest
+    /// every entry that is not built, not level-0, not asked for by the latest
     /// selection (arrived or not), not drawn or walked to, and not wanted
     /// built (drawn, a child a split waits on, or about to join), with
     /// its last use and bytes. What the selection wants is never dropped:
@@ -2665,6 +2678,12 @@ impl Surfaces {
                 continue;
             }
             let l = self.layers.get(k);
+            // A built tile goes compact first
+            // ([`Surfaces::compaction_candidates`]) and is dropped by a
+            // later pass, if it is still the least recently used.
+            if l.is_some_and(|l| l.built() && l.can_compact()) {
+                continue;
+            }
             out.push(crate::budget::Candidate {
                 last_used: l.map_or(f64::NEG_INFINITY, |l| l.used_at),
                 level: k.level,

@@ -535,6 +535,8 @@ impl Writer {
                 "cpu_seconds": usage.cpu_seconds.map(round),
                 "cpu_cores": cores.map(round),
                 "page_faults": usage.page_faults,
+                "committed_bytes": usage.committed_bytes,
+                "discard_waiting": crate::discard::waiting(),
             },
             "system": {
                 "memory_bytes": usage.system_memory.map(|m| m.0),
@@ -643,6 +645,9 @@ pub mod process {
         /// Bytes of physical memory the system has, and has available
         /// now.
         pub system_memory: Option<(u64, u64)>,
+        /// Bytes the process has committed, in memory or paged out
+        /// (Windows only).
+        pub committed_bytes: Option<u64>,
     }
 
     /// Asks the system.
@@ -726,6 +731,7 @@ pub mod process {
                 cpu_seconds: times.then(|| (kernel + user) as f64 / 1e7),
                 page_faults: memory.then_some(u64::from(counters.page_fault_count)),
                 system_memory: system_memory(),
+                committed_bytes: memory.then_some(counters.pagefile_usage as u64),
             }
         }
 
@@ -813,6 +819,7 @@ pub mod process {
                 cpu_seconds: times.map(|t| t.0),
                 page_faults: times.map(|t| t.1),
                 system_memory: system_memory(),
+                committed_bytes: None,
             }
         }
 

@@ -9,6 +9,15 @@
 //! priority (`gx_worker::lower_this_thread`), which drops it there. In
 //! the browser, with one thread, it is dropped at once.
 
+/// Values handed to [`later`] and not dropped yet.
+static WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many values handed to [`later`] are still to be dropped: a number
+/// for the flight report, to show the thread keeping up.
+pub fn waiting() -> u64 {
+    WAITING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Drops `value` later, on a background thread (module docs). If another
 /// reference to what it holds lives on, that reference's drop frees it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +34,7 @@ pub fn later<T: Send + 'static>(value: T) {
                 gx_worker::lower_this_thread();
                 for item in rx {
                     drop(item);
+                    WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
             })
             .ok()
@@ -35,7 +45,10 @@ pub fn later<T: Send + 'static>(value: T) {
     // here as it would have been.
     if let Some(tx) = queue {
         if let Ok(tx) = tx.lock() {
-            let _ = tx.send(item);
+            WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tx.send(item).is_err() {
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }
