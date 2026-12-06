@@ -69,6 +69,13 @@ pub const ENV_KEYS: [&str; 6] = [
 /// Default size limit of the local cache, bytes: 20 GB.
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 20_000_000_000;
 
+/// The window's frame rate cap unless `--max-fps` gives another: a display
+/// that refreshes faster would otherwise have the window draw that many
+/// frames a second, which a machine with little cooling does not hold up
+/// (measured 2026-12-06: a laptop with a 120 Hz display raised its thermal
+/// alarm within minutes of flying uncapped).
+pub const DEFAULT_MAX_FPS: u32 = 60;
+
 /// Default render width in pixels.
 pub const DEFAULT_WIDTH: u32 = 1280;
 /// Default render height in pixels.
@@ -150,8 +157,8 @@ FLAGS:
                                    comes from the edge or is computed
     --workers <u32>                threads that run modules (default: cores minus two, at
                                    least one)
-    --max-fps <u32>                cap the window frame rate below the display refresh
-                                   (default 0: one frame per refresh)
+    --max-fps <u32>                cap the window frame rate (default 60; 0: one frame
+                                   per display refresh)
     --print-benchmark-start        print the benchmark views' start, <frame>:<x>,<y>,<z>, picked
                                    by rule from the hub's universe, and exit (rendering.md 5.1)
     --help                         print this text
@@ -273,8 +280,9 @@ pub struct Config {
     /// A part of the name of the graphics adapter to use; `None` lets the
     /// system pick the high performance adapter.
     pub adapter: Option<String>,
-    /// Window frame rate cap, frames per second; 0 means one frame per
-    /// display refresh (the present mode already limits it to that).
+    /// Window frame rate cap, frames per second ([`DEFAULT_MAX_FPS`] unless
+    /// given); 0 means one frame per display refresh (the present mode
+    /// already limits it to that).
     pub max_fps: u32,
     /// Overrides `storageUrl` of the client config (`client-compute.md`
     /// section 2.3), without a trailing slash; `None` takes the client
@@ -533,7 +541,15 @@ where
             "--space-id" => flags.space_id = Some(value(&name)?),
             "--build-id" => flags.build_id = Some(value(&name)?),
             "--adapter" => flags.adapter = Some(value(&name)?),
-            "--max-fps" => flags.max_fps = Some(parse_u32(&name, &value(&name)?)?),
+            "--max-fps" => {
+                // 0 is a value here: no cap below the display refresh.
+                let v = value(&name)?;
+                let fps = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| err(format!("{name}: {v:?} is not a whole number")))?;
+                flags.max_fps = Some(fps);
+            }
             "--edge-url" => flags.edge_url = Some(value(&name)?),
             "--source-storage-url" => flags.source_storage_url = Some(value(&name)?),
             "--cache-dir" => flags.cache_dir = Some(PathBuf::from(value(&name)?)),
@@ -678,7 +694,7 @@ impl Config {
             stay_seconds: flags.stay_seconds.unwrap_or(0.0),
             overlay: !flags.no_overlay,
             adapter: pick(&flags.adapter, ENV_ADAPTER).filter(|a| !a.trim().is_empty()),
-            max_fps: flags.max_fps.unwrap_or(0),
+            max_fps: flags.max_fps.unwrap_or(DEFAULT_MAX_FPS),
             edge_url,
             source_storage_url,
             cache_dir,
@@ -782,7 +798,7 @@ mod tests {
         assert!(c.overlay);
         assert_eq!(c.options.exposure_stops, None);
         assert_eq!(c.adapter, None);
-        assert_eq!(c.max_fps, 0);
+        assert_eq!(c.max_fps, DEFAULT_MAX_FPS);
         assert_eq!(c.edge_url, None);
         assert_eq!(c.cache_max_bytes, DEFAULT_CACHE_MAX_BYTES);
         assert_eq!(c.workers, None);
@@ -834,6 +850,9 @@ mod tests {
         let c = Config::resolve(&env, &flags).unwrap();
         assert_eq!(c.adapter.as_deref(), Some("NVIDIA"), "the flag wins");
         assert_eq!(c.max_fps, 30);
+        let flags = parse_flags(["--max-fps", "0"]).unwrap();
+        let c = Config::resolve(&env, &flags).unwrap();
+        assert_eq!(c.max_fps, 0, "0 asks for one frame per display refresh");
         let flags = parse_flags(["--adapter", "  "]).unwrap();
         let c = Config::resolve(&base_env(), &flags).unwrap();
         assert_eq!(c.adapter, None, "a blank adapter name means no preference");

@@ -62,9 +62,10 @@ The renderer asks for the high performance adapter, so a machine with an
 integrated and a discrete GPU draws on the discrete one; `GX_ADAPTER` or
 `--adapter <name>` picks an adapter by a part of its name instead (the log
 names the one in use). The window draws a frame only when what it shows changes visibly
-(`src/redraw.rs`, `rendering.md` section 4): at most one per display refresh
-while you fly or matter streams in, about one a second (the overlay clock)
-when nothing moves; `--max-fps <u32>` caps it lower. The overlay's `fps` is
+(`src/redraw.rs`, `rendering.md` section 4): at most 60 a second while you
+fly or matter streams in, about one a second (the overlay clock) when
+nothing moves; `--max-fps <u32>` sets another cap, and `--max-fps 0` draws
+one per display refresh. The overlay's `fps` is
 frames drawn in the last second. `matter step` beside it is the frame
 thread's matter work per frame (CPU). The line under it splits the drawing
 itself: `gpu` is how long the GPU takes per frame, from timestamps at the
