@@ -593,6 +593,23 @@ and turned off with `--no-cache`. In the browser it is the Cache API under
 the same keys. Everything in it is immutable, so it is evicted by size
 alone, least recently used first. A hit never touches the network.
 
+**Open item: the cost of many small files under a virus scanner.** The
+native cache writes one file per entry, and the upload queue beside it one
+per section, so a flight that streams and computes writes thousands of
+small files a minute. A scanner that checks every file as it is written
+then does more CPU work than the renderer. Measured 2026-12-06 on a
+Windows laptop (20 threads) with Microsoft Defender's real-time protection:
+the renderer used 3.7 cores while it loaded and the whole machine ran at
+75%; with the protection off the renderer used 3.1 cores and the machine
+ran at 29%. With it on, the laptop's firmware raised its thermal alarm and
+hibernated the machine 2 to 10 minutes into each of five flights; with it
+off, a flight of 14.5 minutes raised none. Excluding the two directories
+from scanning is a workaround for one machine, not something to ask of
+every user. Not decided: how the renderer stops causing this. Candidates
+are a cache held in a few large files instead of one per entry, fewer or
+batched writes, and a lower default for the worker threads; none is
+measured yet.
+
 ## From selection to pixels
 
 Each step knows physics and geometry only. A cell is a cell, a hot sample is
