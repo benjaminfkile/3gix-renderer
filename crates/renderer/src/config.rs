@@ -5,7 +5,9 @@
 //!
 //! 1. command line flags,
 //! 2. variables in the process environment,
-//! 3. variables in a `.env` file in the working directory, if present.
+//! 3. variables in a `.env` file in the working directory, if present,
+//! 4. the settings file named by `--settings`, if any
+//!    ([`crate::settings`]).
 //!
 //! The variables are `GX_HUB_URL`, `GX_API_KEY` (a key with the
 //! `fetch:chunks` capability), `GX_SPACE_ID`, and the optional
@@ -41,6 +43,9 @@ use std::path::PathBuf;
 
 pub use crate::options::ViewOptions;
 use crate::options::{parse_f64, OPTION_NAMES};
+use crate::settings::{
+    check_count, check_detail_scale, Settings, Tuning, COMPACT_PER_PASS_LIMIT, MAX_STREAMS_LIMIT,
+};
 
 /// Name of the variable holding the hub base URL.
 pub const ENV_HUB_URL: &str = "GX_HUB_URL";
@@ -159,6 +164,16 @@ FLAGS:
                                    least one)
     --max-fps <u32>                cap the window frame rate (default 60; 0: one frame
                                    per display refresh)
+    --settings <path.json>         read settings from this file: maxFps, width, height,
+                                   adapter, workers, computeBudget, memoryBudget, cacheDir,
+                                   cacheMaxBytes, detailScale, maxStreams, compactPerPass;
+                                   a flag wins over the file (see the README)
+    --detail-scale <f64>           multiplies the distance at which surface tiles are split,
+                                   0.25 to 2 (default 1; 0.5 draws about a quarter of the
+                                   triangles)
+    --max-streams <n>              most sections streamed at once, 1 to 64 (default 16)
+    --compact-per-pass <n>         most built tiles returned to compact per selection,
+                                   1 to 4096 (default 64)
     --print-benchmark-start        print the benchmark views' start, <frame>:<x>,<y>,<z>, picked
                                    by rule from the hub's universe, and exit (rendering.md 5.1)
     --help                         print this text
@@ -306,6 +321,8 @@ pub struct Config {
     /// The window: the steps of a scripted flight (`--flight-script`,
     /// `crate::flight_script`), or `None` to fly by the keys.
     pub flight_script: Option<String>,
+    /// The loop's tuning (`crate::settings`).
+    pub tuning: Tuning,
     /// The view and time options (`crate::options`).
     pub options: ViewOptions,
     /// Render offscreen with no window.
@@ -463,6 +480,14 @@ pub struct Flags {
     pub flight_script: Option<String>,
     /// `--memory-budget`.
     pub memory_budget: Option<u64>,
+    /// `--settings`.
+    pub settings: Option<PathBuf>,
+    /// `--detail-scale`.
+    pub detail_scale: Option<f64>,
+    /// `--max-streams`.
+    pub max_streams: Option<usize>,
+    /// `--compact-per-pass`.
+    pub compact_per_pass: Option<usize>,
     /// `--print-benchmark-start`.
     pub print_benchmark_start: bool,
     /// `--help`.
@@ -575,6 +600,19 @@ where
                         .ok_or_else(|| err(format!("{name}: {v:?} is not a positive integer")))?,
                 )
             }
+            "--settings" => flags.settings = Some(PathBuf::from(value(&name)?)),
+            "--detail-scale" => {
+                let x = parse_f64(&name, &value(&name)?)?;
+                flags.detail_scale = Some(check_detail_scale(&name, x)?)
+            }
+            "--max-streams" => {
+                let n = parse_u32(&name, &value(&name)?)? as usize;
+                flags.max_streams = Some(check_count(&name, n, MAX_STREAMS_LIMIT)?)
+            }
+            "--compact-per-pass" => {
+                let n = parse_u32(&name, &value(&name)?)? as usize;
+                flags.compact_per_pass = Some(check_count(&name, n, COMPACT_PER_PASS_LIMIT)?)
+            }
             "--print-benchmark-start" => flags.print_benchmark_start = true,
             "--help" | "-h" => flags.help = true,
             other => return Err(err(format!("unknown argument {other:?}, see --help"))),
@@ -629,8 +667,20 @@ pub fn load_env() -> Result<BTreeMap<String, String>, ConfigError> {
 
 impl Config {
     /// Resolves the configuration from the layered environment (see
-    /// [`layer_env`]) and the parsed flags. Flags win.
+    /// [`layer_env`]) and the parsed flags, with no settings file. Flags
+    /// win.
     pub fn resolve(env: &BTreeMap<String, String>, flags: &Flags) -> Result<Config, ConfigError> {
+        Config::resolve_with(env, flags, &Settings::default())
+    }
+
+    /// Resolves the configuration from the layered environment, the
+    /// parsed flags, and the settings file's values. Flags win, then the
+    /// environment, then the file.
+    pub fn resolve_with(
+        env: &BTreeMap<String, String>,
+        flags: &Flags,
+        settings: &Settings,
+    ) -> Result<Config, ConfigError> {
         let pick = |flag: &Option<String>, key: &str| -> Option<String> {
             flag.clone()
                 .filter(|v| !v.trim().is_empty())
@@ -677,32 +727,55 @@ impl Config {
         let cache_dir = if flags.no_cache {
             None
         } else {
-            flags.cache_dir.clone().or_else(default_cache_dir)
+            (flags.cache_dir.clone())
+                .or_else(|| settings.cache_dir.clone())
+                .or_else(default_cache_dir)
         };
+        let defaults = Tuning::default();
+        let tuning = Tuning {
+            detail_scale: (flags.detail_scale)
+                .or(settings.detail_scale)
+                .unwrap_or(defaults.detail_scale),
+            max_streams: (flags.max_streams)
+                .or(settings.max_streams)
+                .unwrap_or(defaults.max_streams),
+            compact_per_pass: (flags.compact_per_pass)
+                .or(settings.compact_per_pass)
+                .unwrap_or(defaults.compact_per_pass),
+        };
+        let mut options = flags.options.clone();
+        options.compute_budget = options.compute_budget.or(settings.compute_budget);
         Ok(Config {
             hub_url,
             api_key,
             space_id: space_id.trim().to_string(),
             build_id: build_id.map(|b| b.trim().to_string()),
-            options: flags.options.clone(),
+            options,
+            tuning,
             headless: flags.headless || flags.screenshot.is_some(),
             screenshot: flags.screenshot.clone(),
-            width: flags.width.unwrap_or(DEFAULT_WIDTH),
-            height: flags.height.unwrap_or(DEFAULT_HEIGHT),
+            width: flags.width.or(settings.width).unwrap_or(DEFAULT_WIDTH),
+            height: (flags.height).or(settings.height).unwrap_or(DEFAULT_HEIGHT),
             wait_ready_seconds: flags.wait_ready_seconds,
             stats_json: flags.stats_json.clone(),
             stay_seconds: flags.stay_seconds.unwrap_or(0.0),
             overlay: !flags.no_overlay,
-            adapter: pick(&flags.adapter, ENV_ADAPTER).filter(|a| !a.trim().is_empty()),
-            max_fps: flags.max_fps.unwrap_or(DEFAULT_MAX_FPS),
+            adapter: pick(&flags.adapter, ENV_ADAPTER)
+                .or_else(|| settings.adapter.clone())
+                .filter(|a| !a.trim().is_empty()),
+            max_fps: (flags.max_fps)
+                .or(settings.max_fps)
+                .unwrap_or(DEFAULT_MAX_FPS),
             edge_url,
             source_storage_url,
             cache_dir,
-            cache_max_bytes: flags.cache_max_bytes.unwrap_or(DEFAULT_CACHE_MAX_BYTES),
-            workers: flags.workers.map(|w| w as usize),
+            cache_max_bytes: (flags.cache_max_bytes)
+                .or(settings.cache_max_bytes)
+                .unwrap_or(DEFAULT_CACHE_MAX_BYTES),
+            workers: flags.workers.or(settings.workers).map(|w| w as usize),
             flight_report: flags.flight_report.clone(),
             flight_script: flags.flight_script.clone(),
-            memory_budget: flags.memory_budget,
+            memory_budget: flags.memory_budget.or(settings.memory_budget),
         })
     }
 }
@@ -1008,5 +1081,63 @@ mod tests {
         let shown = format!("{c:?} {}", c.api_key);
         assert!(!shown.contains("very-secret-value"));
         assert_eq!(c.api_key.expose(), "very-secret-value");
+    }
+    #[test]
+    fn a_flag_wins_over_the_settings_file_and_the_file_over_the_default() {
+        let settings = Settings::parse(
+            r#"{"maxFps": 30, "workers": 3, "computeBudget": 2, "detailScale": 0.5,
+                "maxStreams": 8, "width": 800, "memoryBudget": 600000000,
+                "cacheMaxBytes": 5, "adapter": "file"}"#,
+        )
+        .unwrap();
+        let c = Config::resolve_with(&base_env(), &Flags::default(), &settings).unwrap();
+        assert_eq!((c.max_fps, c.workers, c.width), (30, Some(3), 800));
+        assert_eq!(c.height, DEFAULT_HEIGHT);
+        assert_eq!(c.options.compute_budget, Some(2));
+        assert_eq!(c.memory_budget, Some(600_000_000));
+        assert_eq!(c.cache_max_bytes, 5);
+        assert_eq!(c.adapter.as_deref(), Some("file"));
+        assert_eq!(
+            c.tuning,
+            Tuning {
+                detail_scale: 0.5,
+                max_streams: 8,
+                compact_per_pass: Tuning::default().compact_per_pass,
+            }
+        );
+        let flags = parse_flags([
+            "--max-fps=0",
+            "--detail-scale",
+            "1.5",
+            "--max-streams",
+            "4",
+            "--compact-per-pass",
+            "16",
+            "--compute-budget",
+            "1",
+            "--adapter",
+            "flag",
+        ])
+        .unwrap();
+        let c = Config::resolve_with(&base_env(), &flags, &settings).unwrap();
+        assert_eq!((c.max_fps, c.workers), (0, Some(3)));
+        assert_eq!(c.options.compute_budget, Some(1));
+        assert_eq!(c.adapter.as_deref(), Some("flag"));
+        assert_eq!(
+            c.tuning,
+            Tuning {
+                detail_scale: 1.5,
+                max_streams: 4,
+                compact_per_pass: 16,
+            }
+        );
+        let c = Config::resolve(&base_env(), &Flags::default()).unwrap();
+        assert_eq!(c.tuning, Tuning::default());
+        assert!(parse_flags(["--detail-scale", "9"]).is_err());
+        assert!(parse_flags(["--max-streams", "0"]).is_err());
+        assert_eq!(
+            parse_flags(["--settings", "s.json"]).unwrap().settings,
+            Some(PathBuf::from("s.json"))
+        );
     }
 }

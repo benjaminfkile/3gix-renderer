@@ -149,6 +149,7 @@ pub mod render;
 pub mod rhythm;
 pub mod seen;
 pub mod selector;
+pub mod settings;
 pub mod sheet_mesh;
 pub mod sim;
 pub mod spawn;

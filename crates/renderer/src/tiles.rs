@@ -1337,6 +1337,12 @@ pub struct Surfaces {
     /// ([`crate::budget::Detail`]): every split distance is scaled by
     /// [`crate::budget::DETAIL_STEP`] to this power.
     detail_step: u8,
+    /// The setting's factor on every split distance when set
+    /// ([`crate::settings::Tuning::detail_scale`]).
+    detail_scale: Option<f64>,
+    /// The most built tiles a selection returns to compact when set, in
+    /// place of [`COMPACT_PER_PASS`].
+    compact_limit: Option<usize>,
     /// Every tile the latest selection asked for (arrived or not):
     /// eviction keeps them.
     asked: std::collections::HashSet<SurfaceKey>,
@@ -1779,7 +1785,7 @@ impl Surfaces {
             return;
         }
         let now = self.now;
-        let mut left = COMPACT_PER_PASS;
+        let mut left = self.compact_limit.unwrap_or(COMPACT_PER_PASS);
         for (key, l) in &mut self.layers {
             if key.level == 0 || !l.built() || !l.can_compact() {
                 continue;
@@ -2537,6 +2543,20 @@ impl Surfaces {
     /// The detail factor the selection scales split distances by.
     pub fn detail_factor(&self) -> f64 {
         crate::budget::DETAIL_STEP.powi(i32::from(self.detail_step))
+            * self.detail_scale.unwrap_or(1.0)
+    }
+
+    /// Sets the setting's factor on every split distance
+    /// ([`crate::settings::Tuning::detail_scale`]), on top of the detail
+    /// factor's steps.
+    pub fn set_detail_scale(&mut self, scale: f64) {
+        self.detail_scale = Some(scale);
+    }
+
+    /// Sets the most built tiles one selection returns to compact, at
+    /// least 1.
+    pub fn set_compact_per_pass(&mut self, most: usize) {
+        self.compact_limit = Some(most.max(1));
     }
 
     /// Bytes every held tile counts against the memory budget
@@ -4673,6 +4693,39 @@ pub(crate) mod tests {
         assert!(!under(cam, ([140.0, 230.0, -5.0], [160.0, 250.0, 5.0])));
         assert!(!under(cam, ([-160.0, -210.0, -5.0], [-140.0, -190.0, 5.0])));
         assert!(!under(cam, ([140.0, 190.0, 5.0], [160.0, 210.0, 15.0])));
+    }
+
+    #[test]
+    fn a_compact_limit_of_one_returns_one_tile_a_pass() {
+        let mut s = Surfaces::new();
+        s.set_compact_per_pass(1);
+        let (cam, forward) = low_camera(1.0e4);
+        settle_compact(&mut s, cam, forward, 11, 0.0);
+        let away = forward.map(|v| -v);
+        compact_round(&mut s, cam, away, 11, 1.0);
+        // Looking away builds tiles too, so count the ones that were
+        // built and no longer are.
+        let built = built_keys(&s);
+        let gone = |s: &Surfaces| built.difference(&built_keys(s)).count();
+        compact_round(&mut s, cam, away, 11, 1.0 + BUILT_GRACE_SECONDS);
+        assert_eq!(gone(&s), 1);
+        compact_round(&mut s, cam, away, 11, 1.1 + BUILT_GRACE_SECONDS);
+        assert_eq!(gone(&s), 2);
+    }
+
+    #[test]
+    fn a_smaller_detail_scale_draws_fewer_tiles() {
+        let drawn = |scale: Option<f64>| {
+            let mut s = Surfaces::new();
+            if let Some(x) = scale {
+                s.set_detail_scale(x);
+            }
+            let (cam, forward) = low_camera(1.0e4);
+            settle_compact(&mut s, cam, forward, 11, 0.0).len()
+        };
+        let (half, full, double) = (drawn(Some(0.5)), drawn(None), drawn(Some(2.0)));
+        assert_eq!(drawn(Some(1.0)), full);
+        assert!(half < full && full < double, "{half} {full} {double}");
     }
 
     #[test]

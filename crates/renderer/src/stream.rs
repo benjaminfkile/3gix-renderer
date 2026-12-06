@@ -3121,6 +3121,12 @@ mod native {
             workers
         }
 
+        /// Sets the most section streams in flight at once
+        /// ([`crate::settings::Tuning::max_streams`]).
+        pub fn set_max_streams(&mut self, most: usize) {
+            self.coordinator.set_max_streams(most);
+        }
+
         /// The upload queue (`client-compute.md` section 2.5).
         pub fn upload_queue(&self) -> &Arc<UploadQueue> {
             &self.uploads.queue

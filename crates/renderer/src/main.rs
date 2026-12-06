@@ -46,7 +46,11 @@ mod native {
             print!("{USAGE}");
             return Ok(());
         }
-        let config = Config::resolve(&load_env()?, &flags)?;
+        let settings = match &flags.settings {
+            Some(path) => renderer::settings::Settings::load(path)?,
+            None => renderer::settings::Settings::default(),
+        };
+        let config = Config::resolve_with(&load_env()?, &flags, &settings)?;
         if flags.print_benchmark_start {
             println!("{}", renderer::benchmark::print_benchmark_start(&config)?);
             return Ok(());

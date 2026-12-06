@@ -90,6 +90,49 @@ tile store lets go of (a built tile going back to compact, a tile
 evicted) is freed on such a thread too (`src/discard.rs`), and at most 64
 built tiles go back to compact per frame.
 
+### Settings file
+
+`--settings <path.json>` reads a machine's tuning from a file, so it need
+not be repeated on the command line. Every key is optional, and a key left
+out keeps its default:
+
+```json
+{
+  "maxFps": 60,
+  "width": 1280,
+  "height": 720,
+  "adapter": "part of the adapter's name",
+  "workers": 6,
+  "computeBudget": 4,
+  "memoryBudget": 1073741824,
+  "cacheDir": "path",
+  "cacheMaxBytes": 20000000000,
+  "detailScale": 1.0,
+  "maxStreams": 16,
+  "compactPerPass": 64
+}
+```
+
+| Key | Flag | What it sets |
+|---|---|---|
+| `maxFps` | `--max-fps` | most frames a second in the window; 0 is one per display refresh |
+| `width`, `height` | `--width`, `--height` | the window's size at start, pixels |
+| `adapter` | `--adapter` | the graphics adapter, by a part of its name |
+| `workers` | `--workers` | threads that run modules |
+| `computeBudget` | `--compute-budget` | how many of them may run at once; 0 computes and uploads nothing |
+| `memoryBudget` | `--memory-budget` | bytes of matter held in memory |
+| `cacheDir`, `cacheMaxBytes` | `--cache-dir`, `--cache-max-bytes` | where the local cache is and how large it may grow |
+| `detailScale` | `--detail-scale` | factor on the distance at which surface tiles are split, 0.25 to 2: 0.5 draws about a quarter of the triangles, coarser; above 1 draws more, finer |
+| `maxStreams` | `--max-streams` | most sections streamed at once, 1 to 64 |
+| `compactPerPass` | `--compact-per-pass` | most built tiles returned to compact per frame, 1 to 4096 |
+
+A flag on the command line wins over the file, and `GX_ADAPTER` wins over
+the file's `adapter`. A key the renderer does not know, or a value out of
+range, stops the launch with a message naming it. The file is read once,
+at launch. A flight report's first line records `max_fps`, `detail_scale`,
+`max_streams`, and `compact_per_pass` as the flight ran with them
+(`src/settings.rs`).
+
 ### Flight report
 
 `--flight-report <dir>` makes a windowed run write what it did, second by

@@ -425,6 +425,9 @@ pub struct Coordinator {
     keys: BTreeMap<ChunkKey, Entry>,
     stream_queue: Vec<(ChunkKey, usize, [u8; 32], [u8; 32])>,
     streams_in_flight: usize,
+    /// The most section streams in flight at once when set, in place of
+    /// [`MAX_STREAMS_IN_FLIGHT`].
+    stream_limit: Option<usize>,
     directions_in_flight: usize,
     /// Every wanted key and its priority.
     wanted: BTreeMap<ChunkKey, f64>,
@@ -480,6 +483,16 @@ impl Coordinator {
     /// No keys in flight.
     pub fn new() -> Coordinator {
         Coordinator::default()
+    }
+
+    /// The most section streams in flight at once.
+    pub fn max_streams(&self) -> usize {
+        self.stream_limit.unwrap_or(MAX_STREAMS_IN_FLIGHT)
+    }
+
+    /// Sets the most section streams in flight at once, at least 1.
+    pub fn set_max_streams(&mut self, most: usize) {
+        self.stream_limit = Some(most.max(1));
     }
 
     /// The build's overlay and sheet layers, by index
@@ -931,7 +944,7 @@ impl Coordinator {
                 .then(a.1.cmp(&b.1))
         });
         let mut queue = queue.into_iter();
-        while self.streams_in_flight < MAX_STREAMS_IN_FLIGHT {
+        while self.streams_in_flight < self.max_streams() {
             let Some((key, layer, address, sha256)) = queue.next() else {
                 break;
             };
@@ -994,7 +1007,7 @@ impl Coordinator {
         });
         queue.dedup();
         let mut queue = queue.into_iter();
-        while self.streams_in_flight < MAX_STREAMS_IN_FLIGHT {
+        while self.streams_in_flight < self.max_streams() {
             let Some((key, layer)) = queue.next() else {
                 break;
             };
@@ -1040,7 +1053,7 @@ impl Coordinator {
             if r.in_flight
                 || r.due_at > now
                 || !self.wanted.contains_key(&key)
-                || self.streams_in_flight >= MAX_STREAMS_IN_FLIGHT
+                || self.streams_in_flight >= self.max_streams()
             {
                 continue;
             }
@@ -2365,6 +2378,33 @@ mod tests {
             |i| ChunkKey::Surface(tile_key(i)),
             |c, v| c.set_wanted_surfaces(v.into_iter().map(|(i, p)| (tile_key(i), p)), 0.0),
         );
+    }
+
+    #[test]
+    fn a_stream_limit_holds_the_streams_in_flight() {
+        let streams_of = |limit: Option<usize>| {
+            let mut c = Coordinator::new();
+            if let Some(n) = limit {
+                c.set_max_streams(n);
+            }
+            let keys: Vec<ChunkKey> = (1..=40).map(cell).collect();
+            for k in &keys {
+                c.request(*k, 0.0);
+            }
+            c.poll(0.0);
+            let rows = (keys.iter())
+                .enumerate()
+                .map(|(i, k)| (*k, vec![ready("a", i as u8)]))
+                .collect();
+            let mut a = c.directions_done(&keys, answer(rows), 0.1);
+            a.extend(c.poll(0.1));
+            a.iter()
+                .filter(|a| matches!(a, Action::Stream { .. }))
+                .count()
+        };
+        assert_eq!(streams_of(None), MAX_STREAMS_IN_FLIGHT);
+        assert_eq!(streams_of(Some(4)), 4);
+        assert_eq!(streams_of(Some(32)), 32);
     }
 
     #[test]

@@ -575,6 +575,13 @@ impl World {
         }
     }
 
+    /// Applies the settings' tuning to the surface selection
+    /// ([`crate::settings::Tuning`]).
+    pub fn set_tuning(&mut self, tuning: &crate::settings::Tuning) {
+        self.surfaces.set_detail_scale(tuning.detail_scale);
+        self.surfaces.set_compact_per_pass(tuning.compact_per_pass);
+    }
+
     /// The detail factor the surface selection scales split distances by
     /// ([`crate::budget::Detail`]): 1 unless the view's full detail did
     /// not fit the memory budget.

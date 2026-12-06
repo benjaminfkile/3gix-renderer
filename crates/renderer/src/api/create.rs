@@ -94,6 +94,7 @@ pub(crate) fn connect(config: &Config, registry_deadline: Duration) -> anyhow::R
     if let Some(n) = config.options.compute_budget {
         fetcher.set_compute_budget(n);
     }
+    fetcher.set_max_streams(config.tuning.max_streams);
     let system = fetcher.load_registry(registry_deadline)?;
     Ok(Connected {
         system,
@@ -157,6 +158,7 @@ fn run_headless_loop(
     let mut keys = Keys::new(config.options.exposure_stops);
     keys.mesh_mode = config.options.mesh_mode;
     let mut world = World::new(default_threads());
+    world.set_tuning(&config.tuning);
     world.start_layers(
         fetcher.client().build(),
         config.options.hide_layers.as_deref(),

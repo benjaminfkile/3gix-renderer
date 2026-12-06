@@ -300,6 +300,8 @@ pub struct HeadlessRun {
     /// check tasks, and background requests go on, and the statistics
     /// are taken at its end.
     pub stay_seconds: f64,
+    /// The loop's tuning (`crate::settings`).
+    pub tuning: crate::settings::Tuning,
 }
 
 impl HeadlessRun {
@@ -319,6 +321,7 @@ impl HeadlessRun {
             hide_layers: None,
             screenshot: None,
             stay_seconds: 0.0,
+            tuning: crate::settings::Tuning::default(),
         }
     }
 
@@ -337,6 +340,7 @@ impl HeadlessRun {
             hide_layers: config.options.hide_layers.clone(),
             screenshot: config.screenshot.clone(),
             stay_seconds: config.stay_seconds,
+            tuning: config.tuning,
         }
     }
 }
@@ -597,6 +601,7 @@ pub fn render_headless_view(
     };
     let mut controls = Controls::new(None);
     let mut world = World::new(default_threads());
+    world.set_tuning(&run.tuning);
     if let Some(f) = &fetcher {
         world.start_layers(f.client().build(), run.hide_layers.as_deref());
     }
@@ -814,6 +819,9 @@ fn start_report(
         "build": build.build_id,
         "layers": build.layers.len(),
         "max_fps": config.max_fps,
+        "detail_scale": config.tuning.detail_scale,
+        "max_streams": config.tuning.max_streams,
+        "compact_per_pass": config.tuning.compact_per_pass,
         "cache": config.cache_dir.is_some(),
         "memory_available_bytes": crate::flight_report::process::system_memory().map(|m| m.1),
         "memory_total_bytes": crate::flight_report::process::system_memory().map(|m| m.0),
@@ -863,6 +871,7 @@ pub fn run_windowed(
         },
         world: {
             let mut w = World::new(default_threads());
+            w.set_tuning(&config.tuning);
             w.start_layers(
                 fetcher.client().build(),
                 config.options.hide_layers.as_deref(),
