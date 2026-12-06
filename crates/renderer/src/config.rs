@@ -44,7 +44,8 @@ use std::path::PathBuf;
 pub use crate::options::ViewOptions;
 use crate::options::{parse_f64, OPTION_NAMES};
 use crate::settings::{
-    check_count, check_detail_scale, Settings, Tuning, COMPACT_PER_PASS_LIMIT, MAX_STREAMS_LIMIT,
+    check_count, check_detail_scale, check_render_scale, Preset, Settings, Tuning,
+    COMPACT_PER_PASS_LIMIT, MAX_STREAMS_LIMIT,
 };
 
 /// Name of the variable holding the hub base URL.
@@ -164,13 +165,20 @@ FLAGS:
                                    least one)
     --max-fps <u32>                cap the window frame rate (default 60; 0: one frame
                                    per display refresh)
-    --settings <path.json>         read settings from this file: maxFps, width, height,
+    --preset <low|medium|high>     detail scale, render scale, and frame rate cap at once:
+                                   low 0.5, 0.5, 30; medium 0.75, 0.75, 60; high (the
+                                   defaults) 1, 1, 60; a setting given by itself wins
+    --settings <path.json>         read settings from this file: preset, maxFps, width, height,
                                    adapter, workers, computeBudget, memoryBudget, cacheDir,
-                                   cacheMaxBytes, detailScale, maxStreams, compactPerPass;
+                                   cacheMaxBytes, detailScale, renderScale, maxStreams,
+                                   compactPerPass;
                                    a flag wins over the file (see the README)
     --detail-scale <f64>           multiplies the distance at which surface tiles are split,
                                    0.25 to 2 (default 1; 0.5 draws about a quarter of the
                                    triangles)
+    --render-scale <f64>           draw matter at this fraction of the picture's width and
+                                   height and stretch it over the picture, 0.25 to 1
+                                   (default 1; 0.75 shades a little over half the pixels)
     --max-streams <n>              most sections streamed at once, 1 to 64 (default 16)
     --compact-per-pass <n>         most built tiles returned to compact per selection,
                                    1 to 4096 (default 64)
@@ -482,8 +490,12 @@ pub struct Flags {
     pub memory_budget: Option<u64>,
     /// `--settings`.
     pub settings: Option<PathBuf>,
+    /// `--preset`.
+    pub preset: Option<Preset>,
     /// `--detail-scale`.
     pub detail_scale: Option<f64>,
+    /// `--render-scale`.
+    pub render_scale: Option<f64>,
     /// `--max-streams`.
     pub max_streams: Option<usize>,
     /// `--compact-per-pass`.
@@ -601,9 +613,14 @@ where
                 )
             }
             "--settings" => flags.settings = Some(PathBuf::from(value(&name)?)),
+            "--preset" => flags.preset = Some(Preset::parse(&name, &value(&name)?)?),
             "--detail-scale" => {
                 let x = parse_f64(&name, &value(&name)?)?;
                 flags.detail_scale = Some(check_detail_scale(&name, x)?)
+            }
+            "--render-scale" => {
+                let x = parse_f64(&name, &value(&name)?)?;
+                flags.render_scale = Some(check_render_scale(&name, x)?)
             }
             "--max-streams" => {
                 let n = parse_u32(&name, &value(&name)?)? as usize;
@@ -731,11 +748,19 @@ impl Config {
                 .or_else(|| settings.cache_dir.clone())
                 .or_else(default_cache_dir)
         };
+        // A setting given by itself, on the command line or in the file,
+        // wins over a preset from either.
+        let preset = flags.preset.or(settings.preset).map(Preset::values);
         let defaults = Tuning::default();
         let tuning = Tuning {
             detail_scale: (flags.detail_scale)
                 .or(settings.detail_scale)
+                .or(preset.map(|p| p.0))
                 .unwrap_or(defaults.detail_scale),
+            render_scale: (flags.render_scale)
+                .or(settings.render_scale)
+                .or(preset.map(|p| p.1))
+                .unwrap_or(defaults.render_scale),
             max_streams: (flags.max_streams)
                 .or(settings.max_streams)
                 .unwrap_or(defaults.max_streams),
@@ -765,6 +790,7 @@ impl Config {
                 .filter(|a| !a.trim().is_empty()),
             max_fps: (flags.max_fps)
                 .or(settings.max_fps)
+                .or(preset.map(|p| p.2))
                 .unwrap_or(DEFAULT_MAX_FPS),
             edge_url,
             source_storage_url,
@@ -1101,6 +1127,7 @@ mod tests {
             c.tuning,
             Tuning {
                 detail_scale: 0.5,
+                render_scale: 1.0,
                 max_streams: 8,
                 compact_per_pass: Tuning::default().compact_per_pass,
             }
@@ -1109,6 +1136,7 @@ mod tests {
             "--max-fps=0",
             "--detail-scale",
             "1.5",
+            "--render-scale=0.75",
             "--max-streams",
             "4",
             "--compact-per-pass",
@@ -1127,6 +1155,7 @@ mod tests {
             c.tuning,
             Tuning {
                 detail_scale: 1.5,
+                render_scale: 0.75,
                 max_streams: 4,
                 compact_per_pass: 16,
             }
@@ -1135,6 +1164,26 @@ mod tests {
         assert_eq!(c.tuning, Tuning::default());
         assert!(parse_flags(["--detail-scale", "9"]).is_err());
         assert!(parse_flags(["--max-streams", "0"]).is_err());
+        assert!(parse_flags(["--render-scale", "2"]).is_err());
+        // A preset sets three at once; a setting given by itself wins.
+        let low = parse_flags(["--preset", "low"]).unwrap();
+        let c = Config::resolve(&base_env(), &low).unwrap();
+        assert_eq!(
+            (c.tuning.detail_scale, c.tuning.render_scale, c.max_fps),
+            (0.5, 0.5, 30)
+        );
+        let file = Settings::parse(r#"{"preset": "medium", "maxFps": 45}"#).unwrap();
+        let c = Config::resolve_with(&base_env(), &Flags::default(), &file).unwrap();
+        assert_eq!(
+            (c.tuning.detail_scale, c.tuning.render_scale, c.max_fps),
+            (0.75, 0.75, 45)
+        );
+        let c = Config::resolve_with(&base_env(), &low, &file).unwrap();
+        assert_eq!(
+            (c.tuning.detail_scale, c.tuning.render_scale, c.max_fps),
+            (0.5, 0.5, 45)
+        );
+        assert!(parse_flags(["--preset", "ultra"]).is_err());
         assert_eq!(
             parse_flags(["--settings", "s.json"]).unwrap().settings,
             Some(PathBuf::from("s.json"))

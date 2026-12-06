@@ -170,6 +170,12 @@ impl Headless {
         self.read_back()
     }
 
+    /// Sets the render scale
+    /// ([`crate::render::gpu::Renderer::set_render_scale`]).
+    pub fn set_render_scale(&mut self, scale: f64) {
+        self.renderer.set_render_scale(scale);
+    }
+
     /// What the last frame drew.
     pub fn stats(&self) -> FrameStats {
         self.renderer.stats()

@@ -673,6 +673,7 @@ pub fn render_headless_view(
         scene.lines.clear();
     }
     let mut headless = Headless::new(width, height, run.adapter.as_deref())?;
+    headless.set_render_scale(run.tuning.render_scale);
     tracing::info!(adapter = headless.adapter_name(), "headless rendering");
     let mut info = overlay_info(
         sim,
@@ -820,6 +821,7 @@ fn start_report(
         "layers": build.layers.len(),
         "max_fps": config.max_fps,
         "detail_scale": config.tuning.detail_scale,
+        "render_scale": config.tuning.render_scale,
         "max_streams": config.tuning.max_streams,
         "compact_per_pass": config.tuning.compact_per_pass,
         "cache": config.cache_dir.is_some(),
@@ -896,6 +898,7 @@ pub fn run_windowed(
             c
         },
         adapter: config.adapter.clone(),
+        render_scale: config.tuning.render_scale,
         frame_interval: (config.max_fps > 0)
             .then(|| Duration::from_secs_f64(1.0 / f64::from(config.max_fps))),
         next_frame: None,
@@ -1044,6 +1047,8 @@ struct App {
     controls: Controls,
     /// A part of the graphics adapter's name to render with, if chosen.
     adapter: Option<String>,
+    /// The render scale the window draws at (`crate::settings`).
+    render_scale: f64,
     /// Minimum time between frames when `--max-fps` is given.
     frame_interval: Option<Duration>,
     /// With a cap: the earliest the next frame may start.
@@ -1436,14 +1441,17 @@ impl ApplicationHandler for App {
             return;
         }
         match Gfx::new(event_loop, self.size, self.adapter.as_deref()) {
-            Ok(gfx) => {
+            Ok(mut gfx) => {
+                gfx.renderer.set_render_scale(self.render_scale);
                 gfx.window.request_redraw();
                 if let Some(report) = &self.report {
                     let size = gfx.renderer.size();
+                    let drawn = gfx.renderer.render_size();
                     report.note(serde_json::json!({
                         "adapter": gfx.adapter,
                         "present_mode": format!("{:?}", gfx.surface_config.present_mode),
                         "size": [size.0, size.1],
+                        "render_size": [drawn.0, drawn.1],
                         "gpu_timed": gfx.renderer.frame_times().gpu_timed,
                     }));
                 }

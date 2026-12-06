@@ -536,12 +536,44 @@ struct Targets {
     tonemap_bind: wgpu::BindGroup,
 }
 
+/// The targets of a render scale below 1 ([`Renderer::set_render_scale`]):
+/// the picture at the render size, in the output's format, and what the
+/// pass that stretches it over the output needs.
+struct Upscale {
+    picture: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+    /// A depth buffer of the output's size: the overlay's pipelines are
+    /// built for a pass with one.
+    depth: wgpu::TextureView,
+}
+
+/// The least render scale ([`Renderer::set_render_scale`]).
+pub const RENDER_SCALE_MIN: f64 = 0.25;
+
+/// The size matter is drawn at for an output of `out` pixels at render
+/// scale `scale`: each side scaled and rounded, at least 1.
+pub fn render_size(out: (u32, u32), scale: f64) -> (u32, u32) {
+    let side = |n: u32| ((f64::from(n) * scale).round() as u32).clamp(1, n.max(1));
+    (side(out.0), side(out.1))
+}
+
 /// The pipelines and buffers of the frame.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The size matter is drawn at: the output's unless the render scale
+    /// is below 1.
     width: u32,
     height: u32,
+    /// The output's size, pixels.
+    out: (u32, u32),
+    /// The output's format.
+    format: wgpu::TextureFormat,
+    render_scale: f64,
+    upscale_layout: wgpu::BindGroupLayout,
+    upscale_pipeline: wgpu::RenderPipeline,
+    upscale_sampler: wgpu::Sampler,
+    upscale: Option<Upscale>,
     frame: u64,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -1573,6 +1605,62 @@ impl Renderer {
             multiview_mask: None,
         });
 
+        let upscale_shader =
+            device.create_shader_module(wgpu::include_wgsl!("../shaders/upscale.wgsl"));
+        let upscale_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("upscale"),
+            entries: &[
+                texture_entry(
+                    0,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2,
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let upscale_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("upscale"),
+                bind_group_layouts: &[Some(&upscale_layout)],
+                immediate_size: 0,
+            });
+        let upscale_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("upscale"),
+            layout: Some(&upscale_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &upscale_shader,
+                entry_point: Some("vs_upscale"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(no_depth.clone()),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &upscale_shader,
+                entry_point: Some("fs_upscale"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            cache: None,
+            multiview_mask: None,
+        });
+        let upscale_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("upscale"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         // The text shares the display pass and its depth buffer, drawn last,
         // on top of everything, without touching depth.
         let brush = BrushBuilder::using_font_bytes(OVERLAY_FONT)
@@ -1594,6 +1682,13 @@ impl Renderer {
             queue: queue.clone(),
             width,
             height,
+            out: (width, height),
+            format,
+            render_scale: 1.0,
+            upscale_layout,
+            upscale_pipeline,
+            upscale_sampler,
+            upscale: None,
             frame: 0,
             globals,
             bind_group,
@@ -1839,9 +1934,101 @@ impl Renderer {
         }
     }
 
-    /// The current target size in pixels.
+    /// The output's size in pixels.
     pub fn size(&self) -> (u32, u32) {
+        self.out
+    }
+
+    /// The size matter is drawn at, pixels: the output's unless the
+    /// render scale is below 1.
+    pub fn render_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The render scale ([`Renderer::set_render_scale`]).
+    pub fn render_scale(&self) -> f64 {
+        self.render_scale
+    }
+
+    /// Sets the render scale, [`RENDER_SCALE_MIN`] to 1: matter is drawn
+    /// at this fraction of the output's width and height and the picture
+    /// stretched over the output, so the GPU shades `scale^2` of the
+    /// pixels. The crosshair and the overlay text are still drawn at the
+    /// output's size. At 1 the frame is drawn straight to the output, as
+    /// without a scale.
+    pub fn set_render_scale(&mut self, scale: f64) {
+        let scale = if scale.is_finite() {
+            scale.clamp(RENDER_SCALE_MIN, 1.0)
+        } else {
+            1.0
+        };
+        if scale != self.render_scale {
+            self.render_scale = scale;
+            self.size_targets(self.out, true);
+        }
+    }
+
+    /// Builds the targets for an output of `out` pixels at the render
+    /// scale: those of the render size when it changed (or `force`), and
+    /// those of the upscale when the render size is not the output's.
+    fn size_targets(&mut self, out: (u32, u32), force: bool) {
+        let render = render_size(out, self.render_scale);
+        if force || render != (self.width, self.height) {
+            (self.width, self.height) = render;
+            self.targets = Self::targets(
+                &self.device,
+                render.0,
+                render.1,
+                &self.exposure_layout,
+                &self.tonemap_layout,
+                &self.exposure_state,
+                &self.exposure_params,
+                &self.exposure_applied,
+            );
+            self.beneath_depth = None;
+        }
+        self.out = out;
+        self.upscale = (render != out).then(|| {
+            let picture = texture_2d(
+                &self.device,
+                "picture at the render scale",
+                render.0,
+                render.1,
+                self.format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("upscale"),
+                layout: &self.upscale_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&picture),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.upscale_sampler),
+                    },
+                ],
+            });
+            let depth = texture_2d(
+                &self.device,
+                "overlay depth",
+                out.0,
+                out.1,
+                DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default());
+            Upscale {
+                picture,
+                bind,
+                depth,
+            }
+        });
+        self.brush
+            .resize_view(out.0 as f32, out.1 as f32, &self.queue);
     }
 
     /// What the last frame drew.
@@ -1874,28 +2061,13 @@ impl Renderer {
         &self.targets.radiance_texture
     }
 
-    /// Resizes the depth buffer, the radiance target, and the overlay
-    /// projection.
+    /// Resizes the output: the depth buffer, the radiance target, and the
+    /// overlay projection follow.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let (width, height) = (width.max(1), height.max(1));
-        if (width, height) == (self.width, self.height) {
-            return;
+        let out = (width.max(1), height.max(1));
+        if out != self.out {
+            self.size_targets(out, false);
         }
-        self.width = width;
-        self.height = height;
-        self.targets = Self::targets(
-            &self.device,
-            width,
-            height,
-            &self.exposure_layout,
-            &self.tonemap_layout,
-            &self.exposure_state,
-            &self.exposure_params,
-            &self.exposure_applied,
-        );
-        self.beneath_depth = None;
-        self.brush
-            .resize_view(width as f32, height as f32, &self.queue);
     }
 
     /// Every shown sheet of the camera's frame above the sheet holding the
@@ -2032,7 +2204,7 @@ impl Renderer {
             view: [
                 scene.near,
                 (0.5 * scene.fov_y).tan(),
-                self.width as f32 / self.height as f32,
+                self.out.0 as f32 / self.out.1 as f32,
                 0.0,
             ],
         };
@@ -2353,11 +2525,13 @@ impl Renderer {
         self.take_readback();
         let pre = self.pre;
         self.pre_used = pre;
-        let aspect = self.width as f32 / self.height as f32;
+        // The picture is stretched over the output, so its shape and the
+        // sizes given in pixels are the output's.
+        let aspect = self.out.0 as f32 / self.out.1 as f32;
         let view_proj = scene.view_projection(aspect).to_cols_array_2d();
         let globals = Globals {
             view_proj,
-            viewport: [self.width as f32, self.height as f32],
+            viewport: [self.out.0 as f32, self.out.1 as f32],
             pad: [pre, 0.0],
         };
         self.queue
@@ -2865,11 +3039,17 @@ impl Renderer {
         if start_readback {
             encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &self.exposure_readback, 0, 16);
         }
+        // The frame's GPU time ends with its last pass.
+        let mut timed_end = self.gpu_timer.finish();
+        let upscale_end = match self.upscale {
+            Some(_) => timed_end.take(),
+            None => None,
+        };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("display pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: self.upscale.as_ref().map_or(target, |u| &u.picture),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2885,7 +3065,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: self.gpu_timer.finish(),
+                timestamp_writes: timed_end.take(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2903,8 +3083,44 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.markers.buffer.slice(..));
                 pass.draw(0..6, 0..self.markers.len);
             }
-            if overlay.is_some() {
+            if overlay.is_some() && self.upscale.is_none() {
                 // The view direction: where the forward key flies.
+                pass.set_pipeline(&self.crosshair_pipeline);
+                pass.draw(0..CROSSHAIR_VERTICES, 0..1);
+                self.brush.draw(&mut pass);
+            }
+        }
+        if let Some(u) = &self.upscale {
+            // The picture stretched over the output, then the crosshair
+            // and the text at the output's size.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("upscale pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &u.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: upscale_end,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.upscale_pipeline);
+            pass.set_bind_group(0, &u.bind, &[]);
+            pass.draw(0..3, 0..1);
+            if overlay.is_some() {
+                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.crosshair_pipeline);
                 pass.draw(0..CROSSHAIR_VERTICES, 0..1);
                 self.brush.draw(&mut pass);

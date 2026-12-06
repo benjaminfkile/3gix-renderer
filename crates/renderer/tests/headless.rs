@@ -105,9 +105,35 @@ fn home_view_renders_markers_and_overlay_deterministically() {
     // Same state, same pixels.
     assert!(first == second, "two renders of the same state differ");
 
+    // At half the render scale the image keeps its size, the marker is
+    // where it was, and the text is as sharp: the same pixels are text.
+    headless.set_render_scale(0.5);
+    let half = headless.render(&scene, Some(&overlay)).unwrap();
+    let half_bare = headless.render(&scene, None).unwrap();
+    assert_eq!((half.width, half.height), (WIDTH, HEIGHT));
+    assert!(
+        lit_in(&half, cx - r, cy - r, cx + r + 1, cy + r + 1) > 0,
+        "no marker pixel near the projected root at half the render scale"
+    );
+    let text = |with: &Image, without: &Image| -> Vec<bool> {
+        (0..120u32)
+            .flat_map(|y| (0..320u32).map(move |x| (x, y)))
+            .map(|(x, y)| with.pixel(x, y) != without.pixel(x, y))
+            .collect()
+    };
+    assert!(
+        text(&first, &bare) == text(&half, &half_bare),
+        "the text moved"
+    );
+    // Back at 1 the frame is drawn as before.
+    headless.set_render_scale(1.0);
+    assert!(headless.render(&scene, Some(&overlay)).unwrap() == first);
+
     if let Ok(dir) = std::env::var("GX_TEST_OUTPUT_DIR") {
         first
             .write_png(&std::path::Path::new(&dir).join("headless-home.png"))
+            .unwrap();
+        half.write_png(&std::path::Path::new(&dir).join("headless-home-half.png"))
             .unwrap();
     }
 }

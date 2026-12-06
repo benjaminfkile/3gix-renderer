@@ -7,6 +7,7 @@
 //!
 //! ```json
 //! {
+//!   "preset": "high",
 //!   "maxFps": 60,
 //!   "width": 1280,
 //!   "height": 720,
@@ -17,10 +18,14 @@
 //!   "cacheDir": "path",
 //!   "cacheMaxBytes": 20000000000,
 //!   "detailScale": 1.0,
+//!   "renderScale": 1.0,
 //!   "maxStreams": 16,
 //!   "compactPerPass": 64
 //! }
 //! ```
+//!
+//! `preset` sets several keys at once ([`Preset`]); a key given beside it
+//! wins over the preset's value.
 //!
 //! A key the renderer does not know, or a value out of range, is an error
 //! naming it: a misspelled setting never silently keeps its default. The
@@ -34,6 +39,10 @@ use std::path::PathBuf;
 /// is a few tiles; above 2 the quads are smaller than the 8 pixels
 /// measured as mostly wasted ([`crate::tiles::PIXELS_PER_QUAD`]).
 pub const DETAIL_SCALE_LIMITS: (f64, f64) = (0.25, 2.0);
+
+/// The least and the greatest `renderScale`
+/// ([`crate::render::gpu::RENDER_SCALE_MIN`]).
+pub const RENDER_SCALE_LIMITS: (f64, f64) = (crate::render::gpu::RENDER_SCALE_MIN, 1.0);
 
 /// The greatest `maxStreams`.
 pub const MAX_STREAMS_LIMIT: usize = 64;
@@ -49,6 +58,11 @@ pub struct Tuning {
     /// quad reaches [`crate::tiles::PIXELS_PER_QUAD`] pixels, 0.5 at half
     /// that distance (about a quarter of the triangles).
     pub detail_scale: f64,
+    /// The fraction of the picture's width and height matter is drawn
+    /// at before it is stretched over the picture
+    /// ([`crate::render::gpu::Renderer::set_render_scale`]): 0.75 shades
+    /// a little over half the pixels.
+    pub render_scale: f64,
     /// Most section streams in flight at once.
     pub max_streams: usize,
     /// Most built tiles one selection returns to compact.
@@ -59,8 +73,44 @@ impl Default for Tuning {
     fn default() -> Tuning {
         Tuning {
             detail_scale: 1.0,
+            render_scale: 1.0,
             max_streams: crate::directions::MAX_STREAMS_IN_FLIGHT,
             compact_per_pass: crate::tiles::COMPACT_PER_PASS,
+        }
+    }
+}
+
+/// A named set of values for the settings that trade the picture for
+/// load: `low`, `medium`, or `high`. `high` is the defaults.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    /// Half the detail distance, half the render scale, 30 frames a
+    /// second.
+    Low,
+    /// Three quarters of the detail distance and of the render scale.
+    Medium,
+    /// The defaults.
+    High,
+}
+
+impl Preset {
+    /// Parses `low`, `medium`, or `high`.
+    pub fn parse(name: &str, v: &str) -> Result<Preset, ConfigError> {
+        match v.trim() {
+            "low" => Ok(Preset::Low),
+            "medium" => Ok(Preset::Medium),
+            "high" => Ok(Preset::High),
+            _ => Err(err(format!("{name}: {v:?} is not low, medium, or high"))),
+        }
+    }
+
+    /// The preset's detail scale, render scale, and frame rate cap.
+    pub fn values(self) -> (f64, f64, u32) {
+        match self {
+            Preset::Low => (0.5, 0.5, 30),
+            Preset::Medium => (0.75, 0.75, crate::config::DEFAULT_MAX_FPS),
+            Preset::High => (1.0, 1.0, crate::config::DEFAULT_MAX_FPS),
         }
     }
 }
@@ -69,6 +119,8 @@ impl Default for Tuning {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    /// `preset`: [`Preset`].
+    pub preset: Option<Preset>,
     /// `maxFps`: the window's frame rate cap; 0 is one frame per display
     /// refresh.
     pub max_fps: Option<u32>,
@@ -90,6 +142,8 @@ pub struct Settings {
     pub cache_max_bytes: Option<u64>,
     /// `detailScale`: [`Tuning::detail_scale`].
     pub detail_scale: Option<f64>,
+    /// `renderScale`: [`Tuning::render_scale`].
+    pub render_scale: Option<f64>,
     /// `maxStreams`: [`Tuning::max_streams`].
     pub max_streams: Option<usize>,
     /// `compactPerPass`: [`Tuning::compact_per_pass`].
@@ -103,6 +157,16 @@ fn err(msg: impl Into<String>) -> ConfigError {
 /// Checks a detail scale given as `name`.
 pub fn check_detail_scale(name: &str, x: f64) -> Result<f64, ConfigError> {
     let (lo, hi) = DETAIL_SCALE_LIMITS;
+    if x.is_finite() && (lo..=hi).contains(&x) {
+        Ok(x)
+    } else {
+        Err(err(format!("{name}: must be between {lo} and {hi}")))
+    }
+}
+
+/// Checks a render scale given as `name`.
+pub fn check_render_scale(name: &str, x: f64) -> Result<f64, ConfigError> {
+    let (lo, hi) = RENDER_SCALE_LIMITS;
     if x.is_finite() && (lo..=hi).contains(&x) {
         Ok(x)
     } else {
@@ -138,6 +202,9 @@ impl Settings {
         if let Some(x) = s.detail_scale {
             check_detail_scale("detailScale", x)?;
         }
+        if let Some(x) = s.render_scale {
+            check_render_scale("renderScale", x)?;
+        }
         if let Some(n) = s.max_streams {
             check_count("maxStreams", n, MAX_STREAMS_LIMIT)?;
         }
@@ -168,15 +235,16 @@ mod tests {
     #[test]
     fn every_key_is_read() {
         let s = Settings::parse(
-            r#"{"maxFps": 0, "width": 800, "height": 600, "adapter": "a",
+            r#"{"preset": "low", "maxFps": 0, "width": 800, "height": 600, "adapter": "a",
                 "workers": 3, "computeBudget": 0, "memoryBudget": 600000000,
                 "cacheDir": "c", "cacheMaxBytes": 5, "detailScale": 0.5,
-                "maxStreams": 8, "compactPerPass": 32}"#,
+                "renderScale": 0.75, "maxStreams": 8, "compactPerPass": 32}"#,
         )
         .unwrap();
         assert_eq!(
             s,
             Settings {
+                preset: Some(Preset::Low),
                 max_fps: Some(0),
                 width: Some(800),
                 height: Some(600),
@@ -187,6 +255,7 @@ mod tests {
                 cache_dir: Some(PathBuf::from("c")),
                 cache_max_bytes: Some(5),
                 detail_scale: Some(0.5),
+                render_scale: Some(0.75),
                 max_streams: Some(8),
                 compact_per_pass: Some(32),
             }
@@ -207,6 +276,9 @@ mod tests {
             r#"{"memoryBudget": 0}"#,
             r#"{"detailScale": 0.1}"#,
             r#"{"detailScale": 3}"#,
+            r#"{"renderScale": 0.1}"#,
+            r#"{"preset": "ultra"}"#,
+            r#"{"renderScale": 1.5}"#,
             r#"{"maxStreams": 0}"#,
             r#"{"maxStreams": 65}"#,
             r#"{"compactPerPass": 0}"#,

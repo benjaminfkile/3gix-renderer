@@ -98,6 +98,7 @@ out keeps its default:
 
 ```json
 {
+  "preset": "high",
   "maxFps": 60,
   "width": 1280,
   "height": 720,
@@ -108,6 +109,7 @@ out keeps its default:
   "cacheDir": "path",
   "cacheMaxBytes": 20000000000,
   "detailScale": 1.0,
+  "renderScale": 1.0,
   "maxStreams": 16,
   "compactPerPass": 64
 }
@@ -115,6 +117,7 @@ out keeps its default:
 
 | Key | Flag | What it sets |
 |---|---|---|
+| `preset` | `--preset` | `detailScale`, `renderScale`, and `maxFps` at once: `low` is 0.5, 0.5, 30; `medium` 0.75, 0.75, 60; `high` (the defaults) 1, 1, 60 |
 | `maxFps` | `--max-fps` | most frames a second in the window; 0 is one per display refresh |
 | `width`, `height` | `--width`, `--height` | the window's size at start, pixels |
 | `adapter` | `--adapter` | the graphics adapter, by a part of its name |
@@ -123,14 +126,18 @@ out keeps its default:
 | `memoryBudget` | `--memory-budget` | bytes of matter held in memory |
 | `cacheDir`, `cacheMaxBytes` | `--cache-dir`, `--cache-max-bytes` | where the local cache is and how large it may grow |
 | `detailScale` | `--detail-scale` | factor on the distance at which surface tiles are split, 0.25 to 2: 0.5 draws about a quarter of the triangles, coarser; above 1 draws more, finer |
+| `renderScale` | `--render-scale` | matter is drawn at this fraction of the picture's width and height and stretched over it, 0.25 to 1: 0.75 shades a little over half the pixels, softer; the crosshair and the overlay text stay sharp |
 | `maxStreams` | `--max-streams` | most sections streamed at once, 1 to 64 |
 | `compactPerPass` | `--compact-per-pass` | most built tiles returned to compact per frame, 1 to 4096 |
 
 A flag on the command line wins over the file, and `GX_ADAPTER` wins over
-the file's `adapter`. A key the renderer does not know, or a value out of
+the file's `adapter`. A setting given by itself, in either place, wins
+over a preset from either. A key the renderer does not know, or a value out of
 range, stops the launch with a message naming it. The file is read once,
 at launch. A flight report's first line records `max_fps`, `detail_scale`,
-`max_streams`, and `compact_per_pass` as the flight ran with them
+`render_scale`, `max_streams`, and `compact_per_pass` as the flight ran
+with them, and its graphics line the window's `size` and the `render_size`
+matter was drawn at
 (`src/settings.rs`).
 
 ### Flight report
