@@ -1334,13 +1334,20 @@ impl App {
         }
     }
 
+    /// With a frame cap: how far ahead of its slot a frame may start, an
+    /// eighth of the interval between slots.
+    fn frame_slack(&self) -> Duration {
+        self.frame_interval.map_or(Duration::ZERO, |i| i / 8)
+    }
+
     /// Draws the pending scene, or the last one again when the window asks
     /// without a tick having asked.
     fn draw(&mut self) {
         let now = Instant::now();
         if let Some(next) = self.next_frame {
-            if now < next && self.pending.is_some() {
+            if now + self.frame_slack() < next && self.pending.is_some() {
                 // Capped: the tick at the slot asks again.
+                self.next_tick = self.next_tick.min(next - self.frame_slack());
                 return;
             }
         }
@@ -1359,7 +1366,22 @@ impl App {
             .last_draw
             .map_or(0.0, |t| (now - t).as_secs_f64().min(MAX_FRAME_SECONDS));
         self.last_draw = Some(now);
-        self.next_frame = self.frame_interval.map(|i| now + i);
+        // With a cap, the slots lie one interval apart from each other, not
+        // from each draw, so a draw that comes a little late does not push
+        // every later one back; a draw that fell a whole interval behind
+        // starts the slots over. The next tick waits for the slot (less the
+        // slack, since the tick runs before its draw): a tick well ahead of
+        // it would only have its frame held back for a whole tick more
+        // (measured 2026-12-06: 34 frames a second under a cap of 60).
+        self.next_frame = self.frame_interval.map(|i| match self.next_frame {
+            Some(slot) if slot + i > now => slot + i,
+            _ => now + i,
+        });
+        if let (Some(next), Some(i)) = (self.next_frame, self.frame_interval) {
+            // Not later than a tick from now: a low cap does not slow the
+            // ticks, whose early frame is held back to its slot above.
+            self.next_tick = self.next_tick.max((next - i / 8).min(now + ACTIVE_TICK));
+        }
         self.fps.frame(now);
         if let Some(report) = self.report.as_mut() {
             report.drawn(now);
