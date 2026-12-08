@@ -87,7 +87,7 @@ fn sheet_tile(key: &SurfaceKey) -> Vec<u8> {
         parent_top: vec![12.0; sheet::PARENT_TOP_COUNT],
         presence: vec![255; VERTEX_COUNT],
         parent_presence: vec![255; (TILE_QUADS / 2 + 1) * (TILE_QUADS / 2 + 1)],
-        albedo: vec![[30; 3]; VERTEX_COUNT],
+        albedo: vec![[30; 3].map(sheet::albedo_from_u8); VERTEX_COUNT],
         clarity: vec![[128; 3]; VERTEX_COUNT],
         roughness: vec![60; VERTEX_COUNT],
         temperature: vec![250.0; VERTEX_COUNT],

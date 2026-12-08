@@ -1066,7 +1066,7 @@ fn sheets_at_4096_tiles() {
             parent_top: vec![top; sheet::PARENT_TOP_COUNT],
             presence: vec![255; VERTEX_COUNT],
             parent_presence: vec![255; gx_core::overlay::PARENT_COUNT],
-            albedo: vec![[30, 70, 160]; VERTEX_COUNT],
+            albedo: vec![[30, 70, 160].map(sheet::albedo_from_u8); VERTEX_COUNT],
             clarity: vec![[150; 3]; VERTEX_COUNT],
             roughness: vec![50; VERTEX_COUNT],
             temperature: vec![270.0; VERTEX_COUNT],

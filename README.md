@@ -157,7 +157,9 @@ without reading numbers off the overlay. Each line is a JSON object:
   went by phase (taking arrivals, selecting cells and tiles, building the
   draw list, handing out requests); triangles and meshes; the surface
   tiles' triangles by how large they come out on the screen and by tile
-  level (`src/triangle_sizes.rs`); cells and tiles;
+  level (`src/triangle_sizes.rs`); cells and tiles; sheet tiles arrived,
+  failed, and ended (layers of tiles never asked for because a coarser
+  tile of the layer is flagged ENDS, `docs/architecture.md`);
   what was streamed, read from the cache, and computed; compute jobs
   waiting; the upload queue; the camera; the process's memory, CPU use,
   and page faults; and, on Windows, the system's memory and how much of

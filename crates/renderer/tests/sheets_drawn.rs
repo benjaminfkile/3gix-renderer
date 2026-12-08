@@ -17,7 +17,7 @@ mod universe;
 use gx_core::key::SurfaceKey;
 use gx_core::matter::Compression;
 use gx_core::registry::ROOT_PARENT;
-use gx_core::sheet::{SheetTile, State};
+use gx_core::sheet::{self, SheetTile, State};
 use gx_core::surface::{vertex_direction, TILE_QUADS, VERTEX_COUNT};
 use gx_core::units::Vec3;
 use renderer::api::Kind;
@@ -126,7 +126,7 @@ fn holed_tile(key: &SurfaceKey) -> Vec<u8> {
         parent_presence: parents
             .map(|(k, m)| byte(holed_present(dir(2 * k, 2 * m))))
             .collect(),
-        albedo: vec![[220, 40, 20]; VERTEX_COUNT],
+        albedo: vec![[220, 40, 20].map(sheet::albedo_from_u8); VERTEX_COUNT],
         clarity: vec![[255, 255, 255]; VERTEX_COUNT],
         roughness: vec![140; VERTEX_COUNT],
         temperature: vec![250.0; VERTEX_COUNT],

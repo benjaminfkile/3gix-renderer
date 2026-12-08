@@ -119,7 +119,7 @@ fn sheet_tile(
         parent_top: vec![top; sheet::PARENT_TOP_COUNT],
         presence: inner.map(|(i, j)| present(i, j)).collect(),
         parent_presence: parents.map(|(k, m)| present(2 * k, 2 * m)).collect(),
-        albedo: vec![albedo; VERTEX_COUNT],
+        albedo: vec![albedo.map(sheet::albedo_from_u8); VERTEX_COUNT],
         clarity: vec![clarity; VERTEX_COUNT],
         roughness: vec![140; VERTEX_COUNT],
         temperature: vec![250.0; VERTEX_COUNT],

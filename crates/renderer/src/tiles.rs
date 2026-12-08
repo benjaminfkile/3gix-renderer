@@ -3882,7 +3882,7 @@ pub(crate) mod tests {
                 .collect(),
             presence,
             parent_presence: vec![255; overlay::PARENT_COUNT],
-            albedo: vec![[30, 120, 210]; VERTEX_COUNT],
+            albedo: vec![[30, 120, 210].map(sheet::albedo_from_u8); VERTEX_COUNT],
             clarity: vec![[150, 140, 130]; VERTEX_COUNT],
             roughness: vec![17; VERTEX_COUNT],
             temperature: vec![SURFACE_KELVIN - 9.0; VERTEX_COUNT],
@@ -5301,7 +5301,7 @@ pub(crate) mod tests {
             parent_presence: (inner_parents)
                 .map(|(k, m)| byte(present(dir(2 * k, 2 * m))))
                 .collect(),
-            albedo: vec![[30, 90, 170]; VERTEX_COUNT],
+            albedo: vec![[30, 90, 170].map(sheet::albedo_from_u8); VERTEX_COUNT],
             clarity: vec![[150, 140, 130]; VERTEX_COUNT],
             roughness: vec![20; VERTEX_COUNT],
             temperature: vec![SURFACE_KELVIN; VERTEX_COUNT],
@@ -5873,6 +5873,48 @@ pub(crate) mod tests {
         (base, g.expect("a shown base"))
     }
 
+    /// A version 3 sheet tile keeps albedo steps finer than `1 / 255`
+    /// (`matter-format.md` section 13.3): two tiles alike but for made-up
+    /// albedo values, none a multiple of 257 and all less than one 8 bit
+    /// step apart, mesh that far apart. Read in 8 bits they would be
+    /// equal. A version 1 or 2 value `v`, held as `257 v`, draws as
+    /// `v / 255` exactly, as before.
+    #[test]
+    fn sixteen_bit_sheet_albedo_keeps_its_steps() {
+        let key = calm_key();
+        let v3 = |albedo: [u16; 3]| {
+            let mut t = sheet_tile(key, SheetShape::Level(10.0));
+            t.albedo = vec![albedo; VERTEX_COUNT];
+            let bytes = sheet::encode_v3(&t, gx_core::matter::Compression::None);
+            let Ok(Sheet::Tile(t)) = sheet::decode(&key, &bytes) else {
+                panic!("a valid version 3 tile");
+            };
+            *t
+        };
+        let (a, b): ([u16; 3], [u16; 3]) = ([1000, 2001, 30_003], [1100, 2050, 30_100]);
+        assert_eq!(a.map(sheet::albedo_to_u8), b.map(sheet::albedo_to_u8));
+        let (_, ga) = drawn_with(v3(a), &[], &[], &[]);
+        let (_, gb) = drawn_with(v3(b), &[], &[], &[]);
+        for v in [0, VERTEX_COUNT / 2, VERTEX_COUNT - 1] {
+            for band in 0..3 {
+                let (x, y) = (ga.sheets[0].albedo[v][band], gb.sheets[0].albedo[v][band]);
+                assert_eq!(x, f32::from(a[band]) / 65535.0);
+                assert_eq!(y, f32::from(b[band]) / 65535.0);
+                assert_eq!(
+                    y - x,
+                    f32::from(b[band]) / 65535.0 - f32::from(a[band]) / 65535.0
+                );
+                assert!(y > x, "{v} {band}");
+            }
+        }
+        for v in 0..=255u8 {
+            assert_eq!(
+                sheet::albedo_ratio(sheet::albedo_from_u8(v)),
+                f32::from(v) / 255.0
+            );
+        }
+    }
+
     fn calm_key() -> SurfaceKey {
         SurfaceKey::new(FRAME, 2, 3, 1, 4).unwrap()
     }
@@ -6286,7 +6328,7 @@ pub(crate) mod far_albedo_tests {
         present: impl Fn(usize, usize) -> bool,
     ) -> sheet::SheetTile {
         let mut t = sheet_tile(key, SheetShape::Level(10.0));
-        t.albedo = vec![SHEET_BRIGHT; VERTEX_COUNT];
+        t.albedo = vec![SHEET_BRIGHT.map(sheet::albedo_from_u8); VERTEX_COUNT];
         t.clarity = vec![[clarity; 3]; VERTEX_COUNT];
         t.presence = (0..VERTEX_COUNT)
             .map(|v| {

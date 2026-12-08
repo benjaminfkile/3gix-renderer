@@ -345,9 +345,10 @@ fn material(
         .filter(|(l, _)| *l == layer)
         .map(|(_, o)| *o)
         .collect();
-    let mut albedo: Vec<[f32; 3]> = (t.albedo.iter())
-        .map(|b| b.map(|v| f32::from(v) / 255.0))
-        .collect();
+    // The one place sheet albedo becomes `f32`: the core's ratio,
+    // `value / 65535` (a version 1 or 2 value `v` is held as `257 v`, so
+    // it draws as `v / 255` exactly).
+    let mut albedo: Vec<[f32; 3]> = (0..t.albedo.len()).map(|v| t.albedo_at(v)).collect();
     let mut roughness: Vec<f32> = t.roughness.iter().map(|&v| f32::from(v) / 255.0).collect();
     if mine.is_empty() {
         return (albedo, roughness, Vec::new());
