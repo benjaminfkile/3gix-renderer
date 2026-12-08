@@ -18,7 +18,7 @@ mod universe;
 use gx_core::key::SurfaceKey;
 use gx_core::matter::Compression;
 use gx_core::registry::ROOT_PARENT;
-use gx_core::sheet::{SheetTile, State};
+use gx_core::sheet::{self, SheetTile, State};
 use gx_core::surface::{TILE_QUADS, VERTEX_COUNT};
 use gx_core::units::Vec3;
 use renderer::api::Kind;
@@ -91,7 +91,7 @@ fn low_tile(key: &SurfaceKey) -> Vec<u8> {
         parent_top: vec![LOW_TOP; gx_core::sheet::PARENT_TOP_COUNT],
         presence: vec![255; VERTEX_COUNT],
         parent_presence: vec![255; (q / 2 + 1) * (q / 2 + 1)],
-        albedo: vec![[20, 60, 210]; VERTEX_COUNT],
+        albedo: vec![[20, 60, 210].map(sheet::albedo_from_u8); VERTEX_COUNT],
         clarity: vec![[128, 128, 128]; VERTEX_COUNT],
         roughness: vec![60; VERTEX_COUNT],
         temperature: vec![250.0; VERTEX_COUNT],

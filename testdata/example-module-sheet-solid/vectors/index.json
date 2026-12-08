@@ -26,11 +26,19 @@
     },
     "07-empty": {
       "key": "s-7-0-0-0-0",
-      "sha256": "f5dc461e8b5c8408f5654ced9c494d7dc29775cc18134c2850ff2a870f1dfba4"
+      "sha256": "99e40bd6ad03aed1622836103eb8ee44280b383b33d8cb48f08519bc6b5eac06"
     },
     "08-other-frame": {
       "key": "s-3-5-2-1-2",
       "sha256": "51d6e8478ed289816418b5b7f4c4a9affb37af81ff4867ddc508c1c05c53db3c"
+    },
+    "09-ends": {
+      "key": "s-7-4-2-0-3",
+      "sha256": "79f946f207fde44f7be26063053a9536d261af1b83fc800dfffe420653e7e3c6"
+    },
+    "10-below-ends": {
+      "key": "s-7-4-4-1-14",
+      "sha256": "5b86b84af48aa9e12540bd79c204a79c0e861b14bdfbd8da8dc551e34a1fc51e"
     }
   }
 }

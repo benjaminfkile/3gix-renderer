@@ -433,6 +433,7 @@ pub fn second_line(s: &Sample) -> Value {
             },
             "sheet_tiles": m.sheets.arrived,
             "sheet_tiles_failed": m.sheets.failed,
+            "sheet_tiles_ended": m.layers_ended,
             "sheet_bytes": m.sheets.bytes,
         },
         "stream": {

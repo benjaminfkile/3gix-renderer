@@ -94,6 +94,27 @@
 //!    the key's priority and fetched or computed like any section. A
 //!    permanent worker failure of a late layer of a surface key is logged
 //!    and that layer is not waited for: the key completes without it.
+//! 7. Where a layer ends (`rendering.md` section 7 item 16,
+//!    `client-compute.md` section 2.4): a late layer's tile that arrives
+//!    for a surface key flagged ENDS (`matter-format.md` sections 12.4 and
+//!    13.5, read with the core's `ends`) is remembered per layer and span.
+//!    Every surface key that lies below a remembered key
+//!    ([`SurfaceKey::is_below`]) is answered `empty` for that layer and
+//!    span when it is decided: no stream, read, or compute is started for
+//!    it, and the layer's slot takes an empty tile of the layer's kind
+//!    (`sheet::encode_empty` or `overlay::encode_empty`), so the key
+//!    completes as if that empty tile had arrived. The
+//!    key's other layers are asked for as before. A key below that was
+//!    already decided when the flagged tile arrived finishes normally.
+//!    The span of a layer's answer is its job's span; a `ready` answer
+//!    of the hub carries none and is remembered and matched as spanless,
+//!    as kept answers are. The memory is bounded (remembering a key drops
+//!    every remembered key below it, and a key below a remembered one is
+//!    not added), holds one known span per layer (deciding a layer in
+//!    another known span drops the others), and is cleared when answers are forgotten
+//!    ([`Coordinator::forget_answers`]) or layers are switched
+//!    ([`Coordinator::switch_layers`]). [`DirectionStats::layers_ended`]
+//!    counts the keys and layers answered this way.
 //! 6. From its first partial completion until it completes, a surface
 //!    key's compute jobs go before every job of a key with nothing drawn
 //!    ([`drawn_first`], `rendering.md` section 7 item 6); the drivers give
@@ -117,6 +138,7 @@ use crate::plan::Plan;
 use crate::protocol::{Direction, DirectionsResponse, MAX_DIRECTION_KEYS};
 use gx_core::key::{CellKey, ChunkKey, SurfaceKey};
 use gx_core::matter::Section;
+use gx_core::{overlay, sheet};
 use gx_worker::{ComputeJob, Computed, FailureKind, WorkerError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -338,6 +360,9 @@ struct Entry {
     /// Finished slots when the key last completed early (module docs,
     /// item 5); 0 before.
     emitted: usize,
+    /// The span each slot's answer was decided in, parallel to `slots`
+    /// (module docs, item 7); `None` for an answer without a span.
+    spans: Vec<Option<u64>>,
 }
 
 impl Entry {
@@ -409,6 +434,9 @@ pub struct DirectionStats {
     pub keys_completed: u64,
     /// Keys failed.
     pub keys_failed: u64,
+    /// Layers of surface keys answered `empty` because a coarser tile of
+    /// the layer is flagged ENDS (module docs, item 7): never asked for.
+    pub layers_ended: u64,
 }
 
 /// A read's job, computed on a `404`, and for a correction its object and
@@ -467,6 +495,19 @@ pub struct Coordinator {
     /// set that held any ([`Coordinator::near_keys`]): a view whose every
     /// key is drawn wants none, and is still looking there.
     last_near: Vec<ChunkKey>,
+    /// The surface keys whose tile of a late layer arrived flagged ENDS,
+    /// by layer and span (module docs, item 7): none below another.
+    ends: BTreeMap<(usize, Option<u64>), Ends>,
+}
+
+/// The keys of one layer and span whose tile arrived flagged ENDS
+/// (module docs, item 7), none below another.
+#[derive(Clone, Debug, Default)]
+struct Ends {
+    /// `true` for a sheet layer, `false` for an overlay layer: the kind of
+    /// empty tile a key below them takes.
+    sheet: bool,
+    keys: Vec<SurfaceKey>,
 }
 
 /// A read tried again while its compute runs ([`Coordinator::read_done`]).
@@ -561,6 +602,7 @@ impl Coordinator {
     /// flight finishes.
     pub fn forget_answers(&mut self) {
         self.answers.clear();
+        self.ends.clear();
     }
 
     /// Takes up a build with another layer list (`client-compute.md`
@@ -588,12 +630,16 @@ impl Coordinator {
                 continue;
             }
             let mut slots = vec![Slot::Unknown; layers];
+            let mut spans = vec![None; layers];
+            let old_spans = std::mem::take(&mut e.spans);
             for (old, slot) in std::mem::take(&mut e.slots).into_iter().enumerate() {
                 if let Some(n) = moved(old) {
                     slots[n] = slot;
+                    spans[n] = old_spans.get(old).copied().flatten();
                 }
             }
             e.slots = slots;
+            e.spans = spans;
             e.emitted = 0;
         }
         self.stream_queue = (std::mem::take(&mut self.stream_queue).into_iter())
@@ -613,6 +659,7 @@ impl Coordinator {
             .collect();
         self.late_layers = late_layers;
         self.answers.clear();
+        self.ends.clear();
         self.finished.clear();
     }
 
@@ -868,6 +915,7 @@ impl Coordinator {
                 hold_until: f64::NEG_INFINITY,
                 failures: 0,
                 emitted: 0,
+                spans: Vec::new(),
             },
         );
     }
@@ -1323,6 +1371,9 @@ impl Coordinator {
         if entry.slots.len() != directions.len() {
             entry.slots = vec![Slot::Unknown; directions.len()];
         }
+        if entry.spans.len() != directions.len() {
+            entry.spans = vec![None; directions.len()];
+        }
         let mut streams = Vec::new();
         let mut reads = Vec::new();
         let planned = self.plan.is_some();
@@ -1342,9 +1393,37 @@ impl Coordinator {
             let hidden = matches!(key, ChunkKey::Surface(_))
                 && self.late_layers.contains(&layer)
                 && self.hidden_layers.contains(&layer);
+            // Below a tile of the layer flagged ENDS, in the same span,
+            // the layer's tile is empty and never asked for (module docs,
+            // item 7).
+            let span = direction_span(&d);
+            entry.spans[layer] = span;
+            let ended = match key {
+                ChunkKey::Surface(s) if self.late_layers.contains(&layer) => {
+                    // One known span per layer is remembered.
+                    self.ends
+                        .retain(|&(l, sp), _| same_span(l, sp, layer, span));
+                    (self.ends.get(&(layer, span)))
+                        .filter(|e| e.keys.iter().any(|k| s.is_below(k)))
+                        .map(|e| (*s, e.sheet))
+                }
+                _ => None,
+            };
+            if ended.is_some() && !hidden && !matches!(d, Direction::Empty) {
+                self.stats.layers_ended += 1;
+            }
             *slot = match d {
                 _ if hidden => Slot::Empty,
                 Direction::Empty => Slot::Empty,
+                // Taken as an empty tile that arrived.
+                _ if ended.is_some() => {
+                    let (s, sheet) = ended.expect("matched");
+                    Slot::Done(Arrived::raw(Arc::from(if sheet {
+                        sheet::encode_empty(&s)
+                    } else {
+                        overlay::encode_empty(&s)
+                    })))
+                }
                 Direction::Ready { address, sha256 } => {
                     if let Some(computed) = self.replaced.get(&address) {
                         self.stats.sections_computed += 1;
@@ -1522,7 +1601,40 @@ impl Coordinator {
         }
     }
 
+    /// Remembers `key` for every late layer whose tile arrived flagged
+    /// ENDS (module docs, item 7): a key below one already remembered is
+    /// not added, and adding one drops those below it.
+    fn remember_ends(&mut self, key: &ChunkKey) {
+        let ChunkKey::Surface(s) = key else {
+            return;
+        };
+        let Some(e) = self.keys.get(key) else {
+            return;
+        };
+        let flagged: Vec<(usize, Option<u64>, bool)> = (e.slots.iter().enumerate())
+            .filter(|(l, _)| self.late_layers.contains(l))
+            .filter_map(|(l, slot)| match slot {
+                Slot::Done(a) if sheet::ends(&a.bytes) || overlay::ends(&a.bytes) => {
+                    Some((l, e.spans.get(l).copied().flatten(), sheet::ends(&a.bytes)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (layer, span, sheet) in flagged {
+            self.ends
+                .retain(|&(l, sp), _| same_span(l, sp, layer, span));
+            let ends = self.ends.entry((layer, span)).or_default();
+            ends.sheet = sheet;
+            if ends.keys.iter().any(|k| k == s || s.is_below(k)) {
+                continue;
+            }
+            ends.keys.retain(|k| !k.is_below(s));
+            ends.keys.push(*s);
+        }
+    }
+
     fn finish_if_done(&mut self, key: &ChunkKey, out: &mut Vec<Action>) {
+        self.remember_ends(key);
         let surface = matches!(key, ChunkKey::Surface(_));
         let late = &self.late_layers;
         let Some(e) = self.keys.get_mut(key) else {
@@ -1593,6 +1705,24 @@ pub fn drawn_first(priority: f64, drawn: bool) -> f64 {
         p + 2.0 * PRIORITY_CEILING
     } else {
         p
+    }
+}
+
+/// `false` when a remembered key of `layer` at span `sp` is to be dropped
+/// because `layer` was decided at span `span`: both known and different.
+fn same_span(l: usize, sp: Option<u64>, layer: usize, span: Option<u64>) -> bool {
+    l != layer || sp.is_none() || span.is_none() || sp == span
+}
+
+/// The span a layer's answer was decided in: its job's span, `None` for
+/// an answer without a job (`empty`, or the hub's `ready`).
+fn direction_span(d: &Direction) -> Option<u64> {
+    match d {
+        Direction::Empty | Direction::Ready { .. } => None,
+        Direction::Missing(j) | Direction::Local(j) | Direction::Stored(j) => {
+            Some(j.request.span_index)
+        }
+        Direction::Corrected { job, .. } => Some(job.request.span_index),
     }
 }
 
@@ -2599,5 +2729,256 @@ mod tests {
             panic!("{a:?}")
         };
         assert_eq!(done.sections, vec![bytes(7)]);
+    }
+
+    // Where a layer ends (module docs, item 7).
+
+    fn tile(level: u8, x: u32, y: u32) -> SurfaceKey {
+        SurfaceKey::new(1, 0, level, x, y).unwrap()
+    }
+
+    /// ENDS bytes of the late layer `layer` (1 an overlay, 2 a sheet) at
+    /// `key`.
+    fn ends_bytes(layer: usize, key: &SurfaceKey) -> Arc<[u8]> {
+        Arc::from(if layer == 1 {
+            overlay::encode_empty_ends(key)
+        } else {
+            sheet::encode_empty_ends(key)
+        })
+    }
+
+    /// The layers each `Compute` of `key` in `out` is for.
+    fn computes(out: &[Action], key: &SurfaceKey) -> Vec<usize> {
+        (out.iter())
+            .filter_map(|a| match a {
+                Action::Compute { key: k, layer, .. } if *k == ChunkKey::Surface(*key) => {
+                    Some(*layer)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The layers each `Read` of `key` in `out` is for.
+    fn reads(out: &[Action], key: &SurfaceKey) -> Vec<usize> {
+        (out.iter())
+            .filter_map(|a| match a {
+                Action::Read { key: k, layer, .. } if *k == ChunkKey::Surface(*key) => Some(*layer),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hub directions for surface `keys`: a plain layer `s` ready, then
+    /// an overlay `o` and a sheet `p` to compute, at addresses by key.
+    fn ask(c: &mut Coordinator, keys: &[SurfaceKey], now: f64) -> Vec<Action> {
+        for k in keys {
+            c.request(ChunkKey::Surface(*k), now);
+        }
+        let mut out = Vec::new();
+        for a in c.poll(now) {
+            let Action::Directions(asked) = a else {
+                continue;
+            };
+            let rows = (asked.iter())
+                .map(|k| {
+                    let ChunkKey::Surface(s) = k else {
+                        panic!("{k}")
+                    };
+                    let a = 3 * (s.level * 16 + s.x as u8);
+                    (
+                        *k,
+                        vec![ready("s", a), compute("o", a + 1), compute("p", a + 2)],
+                    )
+                })
+                .collect();
+            out.extend(c.directions_done(&asked, answer(rows), now));
+        }
+        out
+    }
+
+    fn ends_at(c: &mut Coordinator, key: &SurfaceKey, layer: usize, now: f64) -> Vec<Action> {
+        let a = 3 * (key.level * 16 + key.x as u8) + layer as u8;
+        let done = Computed {
+            bytes: ends_bytes(layer, key),
+            section: None,
+            inputs_sha256: None,
+        };
+        c.compute_done(&ChunkKey::Surface(*key), layer, [a; 32], Ok(done), now)
+    }
+
+    #[test]
+    fn an_ends_tile_empties_the_keys_below_it_for_its_layer_only() {
+        for ended in [1, 2] {
+            let other = 3 - ended;
+            let mut c = Coordinator::new();
+            c.set_late_layers([1, 2].into());
+            let top = tile(1, 0, 0);
+            ask(&mut c, &[top], 0.0);
+            ends_at(&mut c, &top, ended, 0.1);
+            assert_eq!(c.ends[&(ended, Some(0))].keys, vec![top]);
+            // A child and a grandchild: the ended layer is never computed,
+            // the other late layer is; a key not below is asked as before.
+            let (child, grandchild, beside) = (tile(2, 1, 1), tile(3, 1, 2), tile(2, 2, 0));
+            let out = ask(&mut c, &[child, grandchild, beside], 0.2);
+            assert_eq!(computes(&out, &child), vec![other], "layer {ended}");
+            assert_eq!(computes(&out, &grandchild), vec![other]);
+            assert_eq!(computes(&out, &beside), vec![1, 2]);
+            assert!(!out.iter().any(|a| matches!(
+                a,
+                Action::Stream { layer, .. } | Action::Read { layer, .. } if *layer == ended
+            )));
+            assert_eq!(c.stats().layers_ended, 2);
+            // The child completes as if an empty tile of the ended layer
+            // had arrived: nothing waits for it.
+            let ck = ChunkKey::Surface(child);
+            let a = 3 * (2 * 16 + 1);
+            c.poll(0.2);
+            let out = c.stream_done(
+                &ck,
+                0,
+                [a; 32],
+                [a + 100; 32],
+                StreamResult::Bytes(bytes(1), Origin::Cache),
+                0.3,
+            );
+            let [Action::Complete(early)] = &out[..] else {
+                panic!("{out:?}")
+            };
+            assert_eq!(early.layers, vec![0, ended]);
+            assert_eq!(early.waiting, vec![other]);
+            let out = c.compute_done(&ck, other, [a + other as u8; 32], Ok(computed(2)), 0.4);
+            let [Action::Complete(all)] = &out[..] else {
+                panic!("{out:?}")
+            };
+            assert!(!all.partial);
+            assert_eq!(all.layers, vec![0, 1, 2]);
+            let empty = if ended == 1 {
+                overlay::encode_empty(&child)
+            } else {
+                sheet::encode_empty(&child)
+            };
+            assert_eq!(&*all.sections[ended].bytes, &empty[..]);
+        }
+    }
+
+    #[test]
+    fn forgetting_answers_forgets_where_layers_end() {
+        let mut c = Coordinator::new();
+        c.set_late_layers([1, 2].into());
+        let top = tile(1, 0, 0);
+        ask(&mut c, &[top], 0.0);
+        ends_at(&mut c, &top, 2, 0.1);
+        c.forget_answers();
+        assert!(c.ends.is_empty());
+        let child = tile(2, 0, 1);
+        let out = ask(&mut c, &[child], 0.2);
+        assert_eq!(computes(&out, &child), vec![1, 2]);
+        assert_eq!(c.stats().layers_ended, 0);
+    }
+
+    #[test]
+    fn the_memory_holds_no_key_below_another() {
+        let mut c = Coordinator::new();
+        c.set_late_layers([1, 2].into());
+        let (top, child, grandchild) = (tile(1, 0, 0), tile(2, 1, 0), tile(3, 2, 1));
+        // The child and the grandchild were asked for before the top's
+        // tile arrived, and finish normally.
+        ask(&mut c, &[child, grandchild], 0.0);
+        ends_at(&mut c, &grandchild, 1, 0.1);
+        assert_eq!(c.ends[&(1, Some(0))].keys, vec![grandchild]);
+        ask(&mut c, &[top], 0.2);
+        // Remembering the top drops the grandchild.
+        ends_at(&mut c, &top, 1, 0.3);
+        assert_eq!(c.ends[&(1, Some(0))].keys, vec![top]);
+        // The child's flagged tile, below the top, is not stored.
+        ends_at(&mut c, &child, 1, 0.4);
+        assert_eq!(c.ends[&(1, Some(0))].keys, vec![top]);
+        assert_eq!(c.stats().layers_ended, 0);
+    }
+
+    /// A plan of a plain layer, an overlay, and a sheet layer of spans of
+    /// `span_seconds`.
+    fn late_plan(span_seconds: u64) -> Plan {
+        let layer = |id: &str, n: u8, extra: &str, span: u64| {
+            format!(
+                r#"{{"layer":"{id}","module":"{n:064x}","sourceManifest":null,
+                "attachment":"all","exclusive":false,"maxDepth":{{"*":20}},
+                "spanSeconds":{span},"usesOrigin":false{extra}}}"#
+            )
+        };
+        let json = format!(
+            r#"{{"buildId":"b","layers":[{},{},{}]}}"#,
+            layer("s", 1, "", 0),
+            layer("o", 2, r#","overlay":true"#, span_seconds),
+            layer("p", 3, r#","sheet":true"#, span_seconds),
+        );
+        Plan::new(serde_json::from_str(&json).unwrap(), 0)
+    }
+
+    /// Reads `layer` of `key` in plan mode, answered with `arrived`.
+    fn plan_read(
+        c: &mut Coordinator,
+        out: &[Action],
+        key: &SurfaceKey,
+        layer: usize,
+        arrived: Arc<[u8]>,
+    ) {
+        let address = (out.iter())
+            .find_map(|a| match a {
+                Action::Read {
+                    key: k,
+                    layer: l,
+                    address,
+                    ..
+                } if *k == ChunkKey::Surface(*key) && *l == layer => Some(*address),
+                _ => None,
+            })
+            .expect("read");
+        let r = StreamResult::Bytes(Arrived::raw(arrived), Origin::Edge);
+        c.read_done(&ChunkKey::Surface(*key), layer, address, r, 0.0);
+    }
+
+    #[test]
+    fn from_the_plan_a_layer_ends_in_one_span_only() {
+        let mut c = Coordinator::new();
+        c.set_late_layers([1, 2].into());
+        c.set_plan(late_plan(60));
+        let top = tile(1, 1, 1);
+        c.request(ChunkKey::Surface(top), 0.0);
+        let out = c.poll(0.0);
+        assert_eq!(reads(&out, &top), vec![0, 1, 2]);
+        plan_read(&mut c, &out, &top, 2, ends_bytes(2, &top));
+        plan_read(&mut c, &out, &top, 1, ends_bytes(1, &top));
+        assert_eq!(c.ends[&(2, Some(0))].keys, vec![top]);
+        assert_eq!(c.ends[&(1, Some(0))].keys, vec![top]);
+        // In span 0 neither late layer is read below the top.
+        let child = tile(2, 3, 2);
+        c.request(ChunkKey::Surface(child), 0.0);
+        let out = c.poll(0.0);
+        assert_eq!(reads(&out, &child), vec![0]);
+        assert_eq!(c.stats().layers_ended, 2);
+        // In span 1 they are: the layer ended in span 0 only.
+        c.plan_mut().unwrap().t_utc_ms = 61_000;
+        let other = tile(2, 2, 3);
+        c.request(ChunkKey::Surface(other), 0.0);
+        let out = c.poll(0.0);
+        assert_eq!(reads(&out, &other), vec![0, 1, 2]);
+        assert!(!c.ends.contains_key(&(1, Some(0))));
+        assert_eq!(c.stats().layers_ended, 2);
+    }
+
+    #[test]
+    fn switching_layers_forgets_where_layers_end() {
+        let mut c = Coordinator::new();
+        c.set_late_layers([1, 2].into());
+        c.set_plan(late_plan(0));
+        let top = tile(1, 0, 0);
+        c.request(ChunkKey::Surface(top), 0.0);
+        let out = c.poll(0.0);
+        plan_read(&mut c, &out, &top, 2, ends_bytes(2, &top));
+        assert!(!c.ends.is_empty());
+        c.switch_layers(&[Some(0), Some(1), Some(2)], 3, [1, 2].into());
+        assert!(c.ends.is_empty());
     }
 }

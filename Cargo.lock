@@ -1119,6 +1119,7 @@ dependencies = [
 [[package]]
 name = "gx-core"
 version = "0.1.0"
+source = "git+https://github.com/benjaminfkile/3gix-core?branch=grunt#962c1fa16792e0c9e037691008d0861b23483859"
 dependencies = [
  "wasm-bindgen",
  "zstd",
@@ -1127,7 +1128,7 @@ dependencies = [
 [[package]]
 name = "gx-module-host"
 version = "0.1.0"
-source = "git+https://github.com/benjaminfkile/3gix-core?branch=grunt#57e030f00d3aad406c17cd02c6ffbd11687af8ba"
+source = "git+https://github.com/benjaminfkile/3gix-core?branch=grunt#962c1fa16792e0c9e037691008d0861b23483859"
 dependencies = [
  "gx-core",
  "wasmparser 0.261.0",

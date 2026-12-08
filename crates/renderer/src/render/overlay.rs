@@ -114,6 +114,10 @@ pub struct MatterStats {
     /// held (`rendering.md` section 7 item 9,
     /// [`crate::tiles::Surfaces::sheet_counts`]).
     pub sheets: crate::tiles::SheetCounts,
+    /// Layers of surface keys answered `empty` because a coarser tile of
+    /// the layer is flagged ENDS, never asked for (`rendering.md` section
+    /// 7 item 16, [`crate::directions::DirectionStats::layers_ended`]).
+    pub layers_ended: u64,
     /// 95th percentile of the frame thread's matter work per step over the
     /// latest steps, milliseconds (`rendering.md` section 4), or `None`
     /// before the first step.
@@ -163,6 +167,7 @@ impl MatterStats {
             checks_disputed: s.worker.checks_disputed,
             checks_failed: s.worker.checks_failed,
             directions_requests: s.directions.directions_requests,
+            layers_ended: s.directions.layers_ended,
             ..MatterStats::default()
         }
     }
@@ -300,11 +305,12 @@ impl OverlayInfo {
         ));
         // Only once a sheet tile has come: a view without sheets shows the
         // same text as before.
-        if m.sheets.arrived + m.sheets.failed > 0 {
+        if m.sheets.arrived + m.sheets.failed + m.layers_ended > 0 {
             lines.push(format!(
-                "sheet tiles {}  failed {}  {:.1} MB",
+                "sheet tiles {}  failed {}  ended {}  {:.1} MB",
                 m.sheets.arrived,
                 m.sheets.failed,
+                m.layers_ended,
                 m.sheets.bytes as f64 / 1e6
             ));
         }
@@ -464,6 +470,7 @@ mod tests {
                 checks_failed: 0,
                 directions_requests: 5,
                 sheets: crate::tiles::SheetCounts::default(),
+                layers_ended: 0,
                 frame_step_p95_ms: None,
                 #[cfg(feature = "memory-report")]
                 memory_bytes: None,
@@ -481,9 +488,10 @@ mod tests {
             failed: 1,
             bytes: 2_500_000,
         };
+        i.matter.layers_ended = 7;
         let with = i.lines();
         assert_eq!(with.len(), without.len() + 1);
-        assert!(with.contains(&"sheet tiles 12  failed 1  2.5 MB".to_string()));
+        assert!(with.contains(&"sheet tiles 12  failed 1  ended 7  2.5 MB".to_string()));
     }
 
     #[cfg(feature = "memory-report")]

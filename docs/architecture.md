@@ -633,7 +633,20 @@ layers sheet tiles (`gx_core::sheet::Sheet`). The coordinator treats
 overlay and sheet layers alike (`directions::Coordinator::set_late_layers`):
 a surface key completes as soon as its plain layers have, and again as
 each overlay or sheet arrives, so sheet tiles are fetched or computed
-with the key's priority. An exclusive layer empties neither. Each tile
+with the key's priority. A tile of an overlay or sheet layer that
+arrives flagged ENDS (`matter-format.md` 12.4 and 13.5, `rendering.md`
+7.16, read with `gx_core::overlay::ends` and `gx_core::sheet::ends`) is
+remembered by the coordinator per layer and span; every surface key
+below it (`SurfaceKey::is_below`) then takes an empty tile of that
+layer at once, with no stream, read, or compute, and the rest of the
+renderer sees it as an empty tile that arrived. The key's other layers
+are asked for as before, and a key below that was already asked for
+finishes normally. The memory holds no key below another and is cleared
+when answers are forgotten or layers switched
+(`directions` module docs, item 7). The debug text's sheet line,
+`sheet tiles N  failed N  ended N  X MB`, and the flight report's
+`sheet_tiles_ended` count the layers of keys answered this way
+(`DirectionStats::layers_ended`). An exclusive layer empties neither. Each tile
 holds its sheets in layer order beside its overlays
 (`tiles::Surfaces::sheets`); an invalid one is logged once and left out.
 An overlay with a `target` is held, marked with its sheet
@@ -662,7 +675,10 @@ library's geometry in `f64`, normals from the top's border ring, morph
 targets from the parent's top, and per vertex its presence and the
 parent's, its thickness and the parent's (what is below is the highest
 of the base height and the earlier shown sheets' tops present there),
-albedo, extinction per band, roughness, radiating temperature, its
+albedo (the tile's 16 bit values as `value / 65535`,
+`gx_core::sheet::albedo_ratio`, in `sheet_mesh`'s `material` alone, so a
+version 3 tile keeps its finer steps and a version 1 or 2 value `v`,
+held as `257 v`, draws as `v / 255` exactly), extinction per band, roughness, radiating temperature, its
 mirror reflectance at normal incidence (`gx_core::sheet::mirror_reflectance`
 of the tile's refractive index), and the optical depth along the normal
 of the shown sheets above it, own and the parent's, per band (the sum of
