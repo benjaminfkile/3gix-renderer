@@ -724,10 +724,11 @@ above 0 (`not_shown`: `rendering.md` 7.9, drawn only where its top is
 above what is below it), and drawn with the tile's own index range, so
 it follows every quarter and part fallback. The thickness decides which
 of two tops is in front; the depth test only agrees with it: each
-sheet's depth is brought toward the camera along the line of sight by
-2 cm plus 2.5e-7 of its distance per place in the tile's stack, at
-most a hundredth of its distance (`SHEET_DEPTH_STEP`,
-`SHEET_DEPTH_RATIO`, `SHEET_DEPTH_MOST`), more than `f32` positions
+sheet above the lowest is lifted along its own normal by 4 steps of an
+`f32` of its distance from the frame's anchor per place above the
+lowest, and every sheet's depth is brought toward the camera along the
+line of sight by 16 steps of an `f32` of its distance per place (a step
+is 2^-23 of the size; `SHEET_ANCHOR_STEPS`, `SHEET_CAMERA_STEPS`), more than `f32` positions
 and the depth buffer can blur, so a sheet a few millimeters thick on
 another shows whole, without specks of the one under it. A tile without shown sheets
 is drawn by `vs_tile` and `fs_surface` as before. A tile's drawn bounds hold the tops of its

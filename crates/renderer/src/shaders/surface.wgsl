@@ -74,18 +74,30 @@ const MAX_LIGHTS: u32 = 8u;
 // The largest pre-exposed value written (RADIANCE_MAX in render::gpu).
 const RADIANCE_MAX: f32 = 60000.0;
 const EMISSION_TABLE_WIDTH: u32 = 1024u;
-// How far a sheet's depth is brought toward the camera, per place in its
-// tile's stack of sheets (sheet_out): SHEET_DEPTH_STEP meters plus
-// SHEET_DEPTH_RATIO of its distance. Which of two tops is in front is
-// decided by the signed thickness (not_shown), exactly; the depth test
-// only has to agree with it, and it cannot tell apart two tops a few
-// millimeters apart: vertex positions are f32 relative to an anchor up to
-// 100 km away (8 mm steps) and the depth buffer holds a distance d to
-// about d / 2^24. The step is above the first, the ratio four times the
-// second. A sheet whose top is under what is below it is not drawn at
-// all, so being brought nearer shows nothing that should be hidden there.
-const SHEET_DEPTH_STEP: f32 = 0.02;
-const SHEET_DEPTH_RATIO: f32 = 2.5e-7;
+// How a sheet is kept in front of the sheet it lies on (sheet_out).
+// Which of two tops is in front is decided by the signed thickness
+// (not_shown), exactly; the depth test only has to agree with it, and it
+// cannot tell apart two tops a few centimeters apart. What blurs them is
+// f32 alone, in two places (F32_STEP is one step of an f32 of size 1,
+// 2^-23):
+// - a vertex is an f32 position relative to the frame's anchor, which
+//   lies as far away as the camera is high: at a distance p from the
+//   anchor one step is p times F32_STEP, in each coordinate, for this
+//   top and for the one below. A sheet above the lowest is lifted along
+//   its own normal by SHEET_ANCHOR_STEPS such steps per place above the
+//   lowest (along the line of sight would not do: seen at a low angle
+//   that hardly raises it).
+// - at a distance d from the camera the position is an f32 of size d,
+//   the product with the view and projection matrix loses a few of its
+//   steps, and the depth buffer holds d to about half a step. A sheet's
+//   depth is brought toward the camera along the line of sight (the
+//   pixel it covers does not change) by SHEET_CAMERA_STEPS such steps
+//   per place.
+// A sheet whose top is under what is below it is not drawn at all, so
+// neither shows anything that should be hidden there.
+const F32_STEP: f32 = 1.1920929e-7;
+const SHEET_ANCHOR_STEPS: f32 = 4.0;
+const SHEET_CAMERA_STEPS: f32 = 16.0;
 // The most a sheet's depth is brought nearer, as a part of its distance:
 // a top a hand's width from the camera stays on its side of the near
 // plane.
@@ -511,12 +523,13 @@ fn sheet_out(in: SheetIn, m: SheetMoved) -> SheetOut {
     let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
     let v = tile_vertex(m.tile);
     var out: SheetOut;
-    // The depth a sheet is drawn at, brought toward the camera along the
-    // line of sight (the pixel it covers does not change): where a sheet
-    // has thickness it is in front of what it lies on, however thin it
-    // is and however far away (SHEET_DEPTH_STEP).
-    let near = in.rides.z * (SHEET_DEPTH_RATIO + SHEET_DEPTH_STEP / max(length(v.rel), 1.0e-3));
-    out.clip = globals.view_proj * vec4<f32>(v.rel * (1.0 - min(near, SHEET_DEPTH_MOST)), 1.0);
+    // Kept in front of the sheet it lies on (SHEET_ANCHOR_STEPS,
+    // SHEET_CAMERA_STEPS).
+    let from_anchor = max(length(in.position), length(in.target_position));
+    let lift = (in.rides.z - 1.0) * SHEET_ANCHOR_STEPS * F32_STEP * from_anchor;
+    let near = in.rides.z * SHEET_CAMERA_STEPS * F32_STEP;
+    let drawn = (v.rel + lift * v.normal) * (1.0 - min(near, SHEET_DEPTH_MOST));
+    out.clip = globals.view_proj * vec4<f32>(drawn, 1.0);
     out.rel = v.rel;
     out.normal = v.normal;
     out.albedo = v.albedo;
