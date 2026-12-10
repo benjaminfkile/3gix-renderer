@@ -880,6 +880,8 @@ fn rhythm_tile(
         temperature: Vec::new(),
         mirror: 0.0,
         depth_above: Vec::new(),
+        rides_on: None,
+        rides: Vec::new(),
         hidden_below: false,
         can_show: true,
         bounds: ([0.0; 3], [0.0; 3]),

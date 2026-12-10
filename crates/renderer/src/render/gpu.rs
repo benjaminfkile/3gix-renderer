@@ -150,15 +150,17 @@ const LUMINANCE_BLOCK: u32 = 16;
 const MODEL_STRIDE: u64 = 256;
 
 /// Bytes between two sheet meshes' rhythm uniforms ([`RhythmGpu`]).
-const RHYTHM_STRIDE: u64 = 1536;
+const RHYTHM_STRIDE: u64 = 2048;
 
 /// A sheet mesh's rhythms as the vertex stage reads them (`Rhythm` in
 /// `shaders/surface.wgsl`, [`crate::rhythm`]): its own and parent offset
 /// grids, the frame's anchor, and the reference ellipsoid's radii; and
 /// the agitation pattern's uniforms (`crate::agitation::Bands::flat`)
 /// with the finest band displaced, own and the parent's, and whether the
-/// pattern is on. All zero (the first entry of the buffer) for a sheet
-/// without rhythms or agitation.
+/// pattern is on; and the offset grids of the sheet it lies on
+/// (`crate::sheet_mesh::SheetMesh::rides_on`), zero when it lies on none.
+/// All zero (the first entry of the buffer) for a sheet without rhythms
+/// or agitation that lies on no moving sheet.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct RhythmGpu {
@@ -168,6 +170,8 @@ struct RhythmGpu {
     radii: [f32; 4],
     agit: [f32; 4],
     bands: [[f32; 4]; 3 * crate::agitation::BANDS],
+    below_own: [f32; 84],
+    below_parent: [f32; 28],
 }
 
 /// Frames a mesh or volume may go undrawn before its GPU buffers are
@@ -377,11 +381,19 @@ struct SheetGpuVertex {
     agitation: [f32; 4],
     /// Extinction per band, per meter.
     extinction: [f32; 3],
+    /// Mirror reflectance at normal incidence (one attribute with the
+    /// extinction).
+    mirror: f32,
     /// Optical depth along the normal of the sheets above, own and the
     /// parent's, per band.
     depth_above: [[f32; 3]; 2],
-    /// Mirror reflectance at normal incidence.
-    mirror: f32,
+    /// How much of what is below the vertex moves with the sheet this
+    /// one lies on, own and the parent's
+    /// (`crate::sheet_mesh::SheetMesh::rides_at`); then the mesh's place
+    /// among its tile's sheets, from 1 for the lowest: the depth it is
+    /// drawn at is brought toward the camera by that many steps
+    /// (`SHEET_DEPTH_STEP` in `shaders/surface.wgsl`).
+    rides_place: [f32; 3],
     /// Half the vector between the parent's two vertices whose mean is
     /// the target, zero at an even vertex (`crate::tiles::parent_corners`):
     /// the pattern moves the target by the mean of its moves there.
@@ -1211,10 +1223,10 @@ impl Renderer {
                                 6 => Uint32,
                                 7 => Float32x4,
                                 8 => Float32x4,
-                                9 => Float32x3,
+                                9 => Float32x4,
                                 10 => Float32x3,
                                 11 => Float32x3,
-                                12 => Float32,
+                                12 => Float32x3,
                                 13 => Float32x3,
                                 14 => Float32x4,
                                 15 => Float32x4
@@ -2373,9 +2385,10 @@ impl Renderer {
         let vertices = tile_vertices(t, &mut self.emission);
         // A mesh that cannot show gets no copy.
         let sheets = (t.geometry.sheets.iter())
-            .map(|m| {
+            .enumerate()
+            .map(|(n, m)| {
                 m.can_show.then(|| {
-                    let v = sheet_vertices(m, t.anchor.position, &mut self.emission);
+                    let v = sheet_vertices(m, n + 1, t.anchor.position, &mut self.emission);
                     self.device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("sheet vertices"),
@@ -2702,9 +2715,13 @@ impl Renderer {
                             return (0, false);
                         }
                         let rhythms = t.rhythms.get(n).and_then(Option::as_ref);
+                        // The grids of the sheet it lies on: what is
+                        // below it moves by them.
+                        let below =
+                            (m.rides_on).and_then(|r| t.rhythms.get(r).and_then(Option::as_ref));
                         let bands = (t.agitation.as_ref())
                             .filter(|_| !m.agitation.is_empty() && m.displaces());
-                        if rhythms.is_none() && bands.is_none() {
+                        if rhythms.is_none() && bands.is_none() && below.is_none() {
                             return (0, false);
                         }
                         let mut e = RhythmGpu::zeroed();
@@ -2714,6 +2731,10 @@ impl Renderer {
                             e.own[..g.own.len()].copy_from_slice(&g.own);
                             e.parent[..g.parent.len()].copy_from_slice(&g.parent);
                             e.radii[2] = 1.0;
+                        }
+                        if let Some(g) = below {
+                            e.below_own[..g.own.len()].copy_from_slice(&g.own);
+                            e.below_parent[..g.parent.len()].copy_from_slice(&g.parent);
                         }
                         if let Some(b) = bands {
                             let [own, parent] = m.displaced_from;
@@ -2869,15 +2890,22 @@ impl Renderer {
                         continue;
                     }
                     pass.set_vertex_buffer(0, g.vertices.slice(..));
-                    if let Some(depth) = &g.depth_above {
-                        // Under shown sheets: lit through them.
+                    // Under shown sheets with the camera inside one of
+                    // the frame's: lit through them here, since no top
+                    // between the camera and the base does it
+                    // (`shaders/surface.wgsl`, `T_l`).
+                    let below = (g.depth_above.as_ref()).filter(|_| {
+                        (scene.inside.as_ref())
+                            .is_some_and(|i| i.frame_id == t.geometry.key.frame_id)
+                    });
+                    if let Some(depth) = below {
                         pass.set_pipeline(&self.tile_below_pipeline);
                         pass.set_vertex_buffer(1, depth.slice(..));
                     }
                     stats.triangles += range.len() / 3;
                     pass.draw_indexed(range, 0, 0..1);
                     stats.meshes += 1;
-                    if g.depth_above.is_some() {
+                    if below.is_some() {
                         pass.set_pipeline(&self.tile_pipeline);
                     }
                 }
@@ -3282,9 +3310,11 @@ fn tile_vertices(
 }
 
 /// A sheet mesh's vertices as the GPU reads them, relative to its
-/// frame's anchor `anchor` (`crate::sheet_mesh`).
+/// frame's anchor `anchor` (`crate::sheet_mesh`); `place` is the mesh's
+/// place among its tile's sheets, from 1 for the lowest.
 fn sheet_vertices(
     m: &crate::sheet_mesh::SheetMesh,
+    place: usize,
     anchor: [f64; 3],
     emission: &mut EmissionTable,
 ) -> Vec<SheetGpuVertex> {
@@ -3317,8 +3347,12 @@ fn sheet_vertices(
                 ],
                 agitation: packed(i),
                 extinction: m.extinction[i],
-                depth_above: m.depth_above[i],
                 mirror: m.mirror,
+                depth_above: m.depth_above[i],
+                rides_place: {
+                    let [own, parent] = m.rides_at(i);
+                    [own, parent, place as f32]
+                },
                 corner_half: core::array::from_fn(|n| (0.5 * (c1[n] - c0[n])) as f32),
                 corner_agitation: [packed(c[0]), packed(c[1])],
             }

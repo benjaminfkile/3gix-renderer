@@ -283,7 +283,13 @@ fn sheet_vertex(tile: &TileDrawInfo, n: usize, v: usize, camera: [f64; 3]) -> Sh
     };
     let k = morph_factor(tile, p, camera);
     let [t0, t1] = m.thickness[v];
-    let moved = |t: f32, o: f32| f64::from(if t > 0.0 { (t + o).max(0.0) } else { t });
+    // Less the moves of what is below, where the mesh lies on a moving
+    // sheet (`vs_sheet`).
+    let (below_own, below_parent) = crate::rhythm::below_offsets_at(tile, n, v);
+    let (own, parent) = (own - below_own, parent - below_parent);
+    // Signed (`SheetMesh::thickness`): 0 marks a vertex without the
+    // sheet, which no move gives a thickness.
+    let moved = |t: f32, o: f32| f64::from(if t != 0.0 { t + o } else { t });
     let [p0, p1] = m.presence[v].map(f64::from);
     SheetVertex {
         p: std::array::from_fn(|a| p[a] + (q[a] - p[a]) * k),
@@ -727,7 +733,7 @@ impl Picture {
         let key = tile.geometry.key;
         Some(SheetTop {
             height: ellipsoid_height(d.map(|c| c * top.t), s.radius_xy, s.radius_z),
-            thickness: top.mix(|v| at(n, v).thickness),
+            thickness: top.mix(|v| at(n, v).thickness).max(0.0),
             state: tile.geometry.sheets[n].state,
             level: key.level,
             finer: self.coarse.contains(&key),
@@ -784,7 +790,7 @@ mod tests {
     use gx_core::surface::{ellipsoid_point, vertex_direction, TILE_VERTICES};
     use std::collections::BTreeSet;
 
-    const LAYERS: [&str; 2] = ["made-up-base", "made-up-sheet"];
+    const LAYERS: [&str; 3] = ["made-up-base", "made-up-sheet", "made-up-upper"];
 
     fn key() -> SurfaceKey {
         let level = 9;
@@ -899,6 +905,90 @@ mod tests {
         }
         close(
             (tops[0] - tops[1]).abs(),
+            2.0 * f64::from(amplitude),
+            1e-3,
+            "rise and fall",
+        );
+    }
+
+    /// A sheet lying on a sheet that moves keeps its thickness: its top
+    /// and what is below it rise and fall together (`rendering.md`
+    /// section 7 item 12, `SheetMesh::rides_on`).
+    #[test]
+    fn a_sheet_on_a_moving_sheet_keeps_its_thickness() {
+        let (amplitude, rate) = (0.25f32, 0.0031);
+        let moving = |top: f32, state: State| {
+            let mut st = sheet_tile(key(), SheetShape::Level(top));
+            st.state = state;
+            st.rhythm_rates = vec![rate];
+            let terms = |n| sheet::RhythmTerms {
+                cos: vec![amplitude; n],
+                sin: vec![0.0; n],
+            };
+            st.rhythm_terms = vec![terms(sheet::RHYTHM_COUNT)];
+            st.parent_rhythm_terms = vec![terms(sheet::PARENT_RHYTHM_COUNT)];
+            st
+        };
+        let base = Arc::new(TileGeometry::under_sheets(&tile(key())));
+        let lowest = base
+            .tile_shape
+            .heights
+            .iter()
+            .fold(f32::MAX, |a, &b| a.min(b));
+        let highest = base
+            .tile_shape
+            .heights
+            .iter()
+            .fold(f32::MIN, |a, &b| a.max(b));
+        // Both above the base everywhere; the upper 0.1 m thick, less
+        // than the lower one moves.
+        let (low, high) = (highest + 40.0, highest + 40.1);
+        assert!(lowest <= highest);
+        let sheets = [
+            (
+                1,
+                Arc::new(Sheet::Tile(Box::new(moving(low, State::Fluid)))),
+            ),
+            (
+                2,
+                Arc::new(Sheet::Tile(Box::new(moving(high, State::Solid)))),
+            ),
+        ];
+        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new());
+        let (lower, upper) = (&geometry.sheets[0], &geometry.sheets[1]);
+        assert_eq!((lower.rides_on, upper.rides_on), (None, Some(0)));
+        assert!(lower.rides.is_empty());
+        assert!(upper.rides.iter().all(|r| *r == [2, 2]));
+        assert!(upper.thickness.iter().all(|t| (t[0] - 0.1).abs() < 1e-3));
+        let mut tiles = vec![TileDrawInfo {
+            anchor: Anchor {
+                position: geometry.positions[0],
+                generation: 0,
+            },
+            geometry,
+            morph: [f32::INFINITY; 2],
+            indices: WHOLE_INDICES,
+            rhythms: Vec::new(),
+            agitation: None,
+        }];
+        let (d, _, camera) = over(&tiles[0], 32, 32);
+        let half_period = std::f64::consts::PI / rate;
+        let mut r = Rhythms::new();
+        let mut heights = Vec::new();
+        // The top at its highest and at its lowest: 0.25 m up and down,
+        // more than the upper sheet is thick.
+        for t in [4.0 * half_period, 5.0 * half_period] {
+            r.evaluate(&mut tiles, &|_, _| t, &|_| 0.0);
+            let p = picture(tiles.clone(), camera);
+            let top = p
+                .sheet_top(FRAME, LAYERS[2], d)
+                .expect("the upper sheet's top");
+            close(top.thickness, 0.1, 1e-3, "thickness");
+            assert_eq!(top.state, State::Solid);
+            heights.push(top.height);
+        }
+        close(
+            (heights[0] - heights[1]).abs(),
             2.0 * f64::from(amplitude),
             1e-3,
             "rise and fall",

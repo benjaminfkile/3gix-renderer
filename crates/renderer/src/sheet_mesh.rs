@@ -98,6 +98,18 @@ pub fn mirror_roughness(r: f32, g: &Agitation) -> f32 {
     (alpha * alpha + s * s).sqrt().min(1.0).sqrt()
 }
 
+/// A sheet's signed thickness at a vertex, meters
+/// ([`SheetMesh::thickness`]): its top less what is below it where it is
+/// present, 0 where it is not. `gx_core::sheet::thickness` is this with
+/// values below 0 taken as 0.
+pub fn signed_thickness(top: f32, below: f32, present: bool) -> f32 {
+    if present {
+        top - below
+    } else {
+        0.0
+    }
+}
+
 /// A box in frame coordinates: its smallest and largest corner, meters.
 pub type Bounds = ([f64; 3], [f64; 3]);
 
@@ -122,7 +134,13 @@ pub struct SheetMesh {
     /// morphed, interpolated value is at least one half.
     pub presence: Vec<[f32; 2]>,
     /// Thickness per vertex, own and the parent's, meters
-    /// (`matter-format.md` 13.1).
+    /// (`matter-format.md` 13.1), signed ([`signed_thickness`]): the
+    /// stored top less what is below it where the sheet is present,
+    /// below 0 where the top is under what is below, and 0 where the
+    /// sheet is not present. Kept signed so that a top its rhythms lift
+    /// above what is below gets its thickness, and so that the thickness
+    /// between two vertices crosses 0 where the top meets what is below;
+    /// a value below 0 is no thickness ([`SheetMesh::thickness_at`]).
     pub thickness: Vec<[f32; 2]>,
     /// Albedo per vertex, three bands.
     pub albedo: Vec<[f32; 3]>,
@@ -154,6 +172,18 @@ pub struct SheetMesh {
     /// extinction times thickness, zero where nothing is above
     /// (`rendering.md` section 7 item 10, light below a sheet).
     pub depth_above: Vec<[[f32; 3]; 2]>,
+    /// The index, in the tile's sheet meshes, of the earlier shown sheet
+    /// with rhythms whose top is what is below this one at some vertex
+    /// (the latest such sheet), or `None`: this sheet lies on it there,
+    /// so its thickness moves with its own top less that sheet's
+    /// (`rendering.md` section 7 item 12: thickness uses the moving
+    /// top; what is below moves too).
+    pub rides_on: Option<usize>,
+    /// Per vertex, how much of what is below it is the top of
+    /// [`SheetMesh::rides_on`], own and the parent's, in halves (0, 1,
+    /// or 2: the parent's value at an odd vertex is the mean of two even
+    /// vertices). Empty when [`SheetMesh::rides_on`] is `None`.
+    pub rides: Vec<[u8; 2]>,
     /// Whether this sheet is left out because a sheet above it hides it
     /// over the whole tile (`rendering.md` section 7 item 11).
     pub hidden_below: bool,
@@ -194,7 +224,8 @@ impl SheetMesh {
             + cap(&self.roughness)
             + cap(&self.agitation)
             + cap(&self.temperature)
-            + cap(&self.depth_above)) as u64
+            + cap(&self.depth_above)
+            + cap(&self.rides)) as u64
     }
 
     /// The roughness the mirror reflection uses at vertex `v`: the top's
@@ -217,6 +248,18 @@ impl SheetMesh {
             }
             None => self.roughness[v],
         }
+    }
+
+    /// The thickness at vertex `v`, own and the parent's, meters: the
+    /// signed values, none below 0.
+    pub fn thickness_at(&self, v: usize) -> [f32; 2] {
+        self.thickness[v].map(|t| t.max(0.0))
+    }
+
+    /// How much of what is below vertex `v` moves with
+    /// [`SheetMesh::rides_on`], own and the parent's, 0 to 1.
+    pub fn rides_at(&self, v: usize) -> [f32; 2] {
+        (self.rides.get(v)).map_or([0.0; 2], |r| r.map(|h| f32::from(h) / 2.0))
     }
 
     /// Whether any band of this mesh's agitation moves its top, own or
@@ -454,6 +497,9 @@ pub fn with_sheets(
     // frame's lowest height below its sheets.
     let (base, parent_base) = base_heights(&g);
     let (mut below, mut parent_below) = (base.clone(), parent_base.clone());
+    // Which sheet mesh's top that is (`None`: the base).
+    let mut below_from: Vec<Option<usize>> = vec![None; VERTEX_COUNT];
+    let mut parent_below_from: Vec<Option<usize>> = vec![None; PARENT_SIDE * PARENT_SIDE];
     let mut meshes: Vec<SheetMesh> = Vec::with_capacity(shown.len());
     let mut hides = Vec::with_capacity(shown.len());
     for (layer, t) in shown {
@@ -486,6 +532,8 @@ pub fn with_sheets(
                 temperature: Vec::new(),
                 mirror: sheet::mirror_reflectance(t.refractive_index),
                 depth_above: Vec::new(),
+                rides_on: None,
+                rides: Vec::new(),
                 hidden_below: false,
                 can_show: false,
                 bounds: ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
@@ -506,7 +554,7 @@ pub fn with_sheets(
         let parent_thickness: Vec<f32> = (0..PARENT_SIDE * PARENT_SIDE)
             .map(|p| {
                 let (k, m) = ((p % PARENT_SIDE) as i64, (p / PARENT_SIDE) as i64);
-                sheet::thickness(t.parent_top(k, m), parent_below[p], parent_present[p])
+                signed_thickness(t.parent_top(k, m), parent_below[p], parent_present[p])
             })
             .collect();
         let mean = |f: &dyn Fn(usize) -> f32, i: i64, j: i64| -> f32 {
@@ -514,6 +562,32 @@ pub fn with_sheets(
             let at = |k: i64, m: i64| k as usize + PARENT_SIDE * m as usize;
             0.5 * (f(at(k0, m0)) + f(at(k1, m1)))
         };
+        // The sheet this one lies on (`SheetMesh::rides_on`), from what
+        // is below it before its own top is added.
+        let moving = |n: &Option<usize>| n.filter(|&n| meshes[n].rhythms.is_some());
+        let rides_on = (below_from.iter())
+            .chain(&parent_below_from)
+            .filter_map(moving)
+            .max();
+        let rides: Vec<[u8; 2]> = match rides_on {
+            None => Vec::new(),
+            Some(r) => (0..VERTEX_COUNT)
+                .map(|v| {
+                    let (i, j) = ((v % TILE_VERTICES) as i64, (v / TILE_VERTICES) as i64);
+                    let [(k0, m0), (k1, m1)] = parent_corners(i, j);
+                    let at = |k: i64, m: i64| {
+                        u8::from(
+                            parent_below_from[k as usize + PARENT_SIDE * m as usize] == Some(r),
+                        )
+                    };
+                    [
+                        2 * u8::from(below_from[v] == Some(r)),
+                        at(k0, m0) + at(k1, m1),
+                    ]
+                })
+                .collect(),
+        };
+        let index = meshes.len();
         let mut presence = Vec::with_capacity(VERTEX_COUNT);
         let mut thickness = Vec::with_capacity(VERTEX_COUNT);
         let mut extinction = Vec::with_capacity(VERTEX_COUNT);
@@ -522,19 +596,25 @@ pub fn with_sheets(
             for i in 0..=q {
                 let v = i as usize + TILE_VERTICES * j as usize;
                 let present = sheet::present(t.presence[v]);
-                let own = sheet::thickness(t.top(i, j), below[v], present);
+                let own = signed_thickness(t.top(i, j), below[v], present);
                 let parent = mean(&|p| parent_thickness[p], i, j);
                 let parent_presence = mean(&|p| f32::from(t.parent_presence[p]) / 255.0, i, j);
                 let k = t.clarity[v].map(sheet::extinction);
-                hiding = hiding && present && sheet::hides(k, own.min(parent));
+                hiding = hiding && present && sheet::hides(k, own.min(parent).max(0.0));
                 presence.push([f32::from(t.presence[v]) / 255.0, parent_presence]);
                 thickness.push([own, parent]);
                 extinction.push(k);
+                if own > 0.0 {
+                    below_from[v] = Some(index);
+                }
                 below[v] = sheet::below(below[v], &[(present, t.top(i, j))]);
             }
         }
         for (p, b) in parent_below.iter_mut().enumerate() {
             let (k, m) = ((p % PARENT_SIDE) as i64, (p / PARENT_SIDE) as i64);
+            if parent_thickness[p] > 0.0 {
+                parent_below_from[p] = Some(index);
+            }
             *b = sheet::below(*b, &[(parent_present[p], t.parent_top(k, m))]);
         }
         hides.push(hiding);
@@ -567,6 +647,8 @@ pub fn with_sheets(
             temperature: t.temperature.clone(),
             mirror: sheet::mirror_reflectance(t.refractive_index),
             depth_above: Vec::new(),
+            rides_on,
+            rides,
             hidden_below: false,
             can_show: true,
             block_bounds,
@@ -588,7 +670,7 @@ pub fn with_sheets(
         }
         m.depth_above = depth.clone();
         for (v, d) in depth.iter_mut().enumerate() {
-            let (k, s) = (m.extinction[v], m.thickness[v]);
+            let (k, s) = (m.extinction[v], m.thickness_at(v));
             for (side, own) in d.iter_mut().zip(s) {
                 for (b, x) in side.iter_mut().zip(k) {
                     *b += x * own;

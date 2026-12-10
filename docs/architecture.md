@@ -674,8 +674,12 @@ from its top over the base tile's reference ellipsoid by the core
 library's geometry in `f64`, normals from the top's border ring, morph
 targets from the parent's top, and per vertex its presence and the
 parent's, its thickness and the parent's (what is below is the highest
-of the base height and the earlier shown sheets' tops present there),
-albedo (the tile's 16 bit values as `value / 65535`,
+of the base height and the earlier shown sheets' tops present there;
+the thickness is kept signed, `sheet_mesh::signed_thickness`: below 0
+where the top is under what is below, 0 where the sheet is not
+present), how much of what is below it is the top of an earlier sheet
+with rhythms (`SheetMesh::rides_on` and `rides`: the sheet lies on that
+one there), albedo (the tile's 16 bit values as `value / 65535`,
 `gx_core::sheet::albedo_ratio`, in `sheet_mesh`'s `material` alone, so a
 version 3 tile keeps its finer steps and a version 1 or 2 value `v`,
 held as `257 v`, draws as `v / 255` exactly), extinction per band, roughness, radiating temperature, its
@@ -684,23 +688,48 @@ of the tile's refractive index), and the optical depth along the normal
 of the shown sheets above it, own and the parent's, per band (the sum of
 extinction times thickness); the base of a tile with shown sheets
 carries the same (`tiles::TileGeometry::depth_above`), uploaded as a
-second vertex buffer. Sheets are seen through by `rendering.md` 7.10
-(the rule is written out at the top of `shaders/surface.wgsl`): a base
-under shown sheets is drawn by `vs_tile_below` and `fs_tile_below`, each
-light's irradiance multiplied by `exp(-tau / max(n . l, c))`; then, after
+second vertex buffer. Both are used only while the camera is inside a
+sheet (below). Sheets are seen through by `rendering.md` 7.10
+(the rule is written out at the top of `shaders/surface.wgsl`): the
+bases are drawn as without sheets; then, after
 every base, each tile's sheets in layer order from the lowest up, each
 drawn twice with the depth test on and depth written: `fs_sheet_through`
-multiplies what is in the target by `(1 - F) T(s_v)` per band (plain
+multiplies what is in the target by `(1 - F) T(s_v) T_l` per band (plain
 blending, target times source), and `fs_sheet` adds the mirror
 reflection (GGX with Schlick's F from the mirror reflectance), the
 returned light `(1 - F) (1 - T(s_v)) (albedo / pi) E`, and the emission
 times `1 - T(s_v)` (target plus source). `s_v = d / max(n . v, c)` from
 the morphed thickness; `F` in the `1 - F` factors is Schlick's at
-`n . v`. The floor `c` is `sheet_mesh::COSINE_FLOOR`, 0.05: a line stays
+`n . v`. `T_l` is the light that reaches what is below through the
+sheet, `T(s_l)` with `s_l = d / max(n . l, c)` at the fragment of the
+top the line of sight crosses: one light's exactly, several lights'
+weighted by the irradiance each gives the top, 1 where none reaches it.
+What is below is therefore lit as without the sheet and dimmed where,
+and only where, the sheet is drawn over it: beside a sheet's edge
+nothing is darkened (until 2026-12-10 the base and the lower sheets
+were lit through an optical depth interpolated between their own
+vertices, which drew a dark band half a quad wide along every edge of
+an opaque sheet; `tests/sheets_seen_through.rs`,
+`beside_the_edge_of_a_sheet_the_base_is_lit_as_without_it`). The
+emission of what is below is multiplied by `T_l` too, which the rule
+does not ask for. While the camera is inside a sheet of the frame no
+top lies between it and what is below, so that frame's bases are drawn
+by `vs_tile_below` and `fs_tile_below`, each light's irradiance
+multiplied by `exp(-tau / max(n . l, c))` with `tau` the stored optical
+depth above. The floor `c` is `sheet_mesh::COSINE_FLOOR`, 0.05: a line stays
 inside a sheet for at most 20 times its thickness. Both builds use the
 same shader and blending. A sheet is discarded where the morphed
-presence is below one half and drawn with the tile's own index range, so
-it follows every quarter and part fallback. A tile without shown sheets
+presence is below one half or the morphed thickness, signed, is not
+above 0 (`not_shown`: `rendering.md` 7.9, drawn only where its top is
+above what is below it), and drawn with the tile's own index range, so
+it follows every quarter and part fallback. The thickness decides which
+of two tops is in front; the depth test only agrees with it: each
+sheet's depth is brought toward the camera along the line of sight by
+2 cm plus 2.5e-7 of its distance per place in the tile's stack, at
+most a hundredth of its distance (`SHEET_DEPTH_STEP`,
+`SHEET_DEPTH_RATIO`, `SHEET_DEPTH_MOST`), more than `f32` positions
+and the depth buffer can blur, so a sheet a few millimeters thick on
+another shows whole, without specks of the one under it. A tile without shown sheets
 is drawn by `vs_tile` and `fs_surface` as before. A tile's drawn bounds hold the tops of its
 shown sheets only (`tiles::TileGeometry::drawn_bounds`, `rendering.md`
 7.7 and 7.9): a compact tile keeps each sheet's top box
@@ -741,9 +770,16 @@ the ellipsoid's normal there by the own offset and the morph target by
 the parent offset, so a tile still meets a coarser neighbor
 (`rhythm::displaced` is its CPU mirror, used by the seam proof
 `tiles::tests::a_sheet_with_rhythms_meets_without_gaps`). The sheet's
-own thickness, and so `s_v`, moves with the offset where the sheet has
-matter. The optical depth that lights what is below a sheet still uses
-the stored tops. A scene needs drawing when the largest change of a
+own thickness, and so `s_v` and `T_l`, moves with the offset where the
+sheet is present, less the offset of what is below it where it lies on
+an earlier sheet with rhythms (`SheetMesh::rides_on`; that sheet's
+grids go into the uniform beside its own, and `rides` weights them per
+vertex): a sheet floating on one that rises and falls keeps its
+thickness (`api::query` tests,
+`a_sheet_on_a_moving_sheet_keeps_its_thickness`). The grids of all
+sheets of a tile are worked out at the same moment
+(`rhythm::Rhythms::evaluate`), so one is never drawn ahead of the other.
+The stored optical depth used from inside a sheet uses the stored tops. A scene needs drawing when the largest change of a
 drawn tile's offsets since the last frame, seen from the tile's nearest
 distance, reaches a quarter pixel (`redraw::rhythm_moved`).
 

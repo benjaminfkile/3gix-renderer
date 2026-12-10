@@ -219,8 +219,8 @@ E = sum over lights of I / d^2 * (n . l) * exp(-(tau + k z) / max(n . l, c))
 L = T(s) L_drawn + (1 - T(s)) (a / pi) E,    T(s) = exp(-k s) per band
 ```
 
-`tau` is the optical depth of the shown sheets above (as item 10 lights a
-point under them) and `c` the floor `sheet_mesh::COSINE_FLOOR`. `E` is
+`tau` is the optical depth of the shown sheets above (stored tops,
+`sheet_mesh`) and `c` the floor `sheet_mesh::COSINE_FLOOR`. `E` is
 worked out on the CPU per frame (`InsideView::irradiance`), at the top
 above the camera.
 

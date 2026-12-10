@@ -6,33 +6,45 @@
 // Alpha 1 marks a covered pixel for the exposure pass.
 //
 // Sheets (src/sheet_mesh.rs, vs_sheet) are seen through by
-// rendering.md section 7 item 10, discarded where not present. After the
+// rendering.md section 7 item 10, discarded where not present or where
+// the thickness at the fragment is not above 0 (not_shown). After the
 // bases, each sheet is drawn twice in layer order, lowest first, with the
 // depth test on and depth written: fs_sheet_through multiplies what is in
 // the target (what is drawn below along the same line) by
-// (1 - F) T(s_v) per band (blending: target times source), then fs_sheet
-// adds the sheet's own terms (blending: target plus source):
+// (1 - F) T(s_v) T_l per band (blending: target times source), then
+// fs_sheet adds the sheet's own terms (blending: target plus source):
 //
-//   L = sum over lights of specular(F0 = mirror) * E'
-//       + (1 - F) (1 - T(s_v)) (albedo / pi) E'
+//   L = sum over lights of specular(F0 = mirror) * E
+//       + (1 - F) (1 - T(s_v)) (albedo / pi) E
 //       + (1 - T(s_v)) emission
 //   T(s) = exp(-k s) per band, k the extinction from the sheet's clarity
-//   s_v = d / max(n . v, COSINE_FLOOR), d the morphed thickness
+//   s_v = d / max(n . v, COSINE_FLOOR), d the thickness at the fragment
 //   F = mirror + (1 - mirror) (1 - n . v)^5  (Schlick, the line of sight)
-//   E' = E exp(-tau / max(n . l, COSINE_FLOOR))
+//   T_l = sum over lights of E T(s_l) / sum over lights of E,
+//         s_l = d / max(n . l, COSINE_FLOOR); 1 where no light reaches
+//         the top
 //
 // mirror is ((r - 1) / (r + 1))^2 from the tile's refractive index; the
 // specular term is the GGX term below with Schlick's F at v . h from that
-// mirror reflectance. tau is the optical depth along the normal of the
-// sheets above the point (src/sheet_mesh.rs), so E' is the light that
-// reaches it through them, with n the point's own normal. A tile base
-// under shown sheets is drawn by vs_tile_below and fs_tile_below: the
-// rule below with E' for E; its emission is not reduced (the sheets above
-// multiply it by T(s_v) when they are drawn). A tile without shown sheets
-// is drawn by vs_tile and fs_surface exactly as before. While the camera
-// is inside a sheet, its top is also drawn from beneath by fs_sheet_beneath
-// (depth only) for shaders/inside.wgsl, and every shown sheet above it
-// from beneath by fs_sheet_overhead_through and fs_sheet_overhead.
+// mirror reflectance. T_l is the light that reaches what is below through
+// the sheet (the rule's "each light's irradiance multiplied by T(s_l)"),
+// taken where the line of sight crosses the sheet's top, with the top's
+// own thickness, presence, and normal at the moment drawn: with one light
+// it is that light's T(s_l) exactly; with several, their mean weighted by
+// the irradiance each gives the top. It multiplies everything drawn
+// below along the line, so what is below is lit as if nothing were above
+// it and a place the sheet does not cover is not darkened by it. (The
+// emission of what is below is multiplied by T_l as well, which the rule
+// does not ask for; it is 1 where no light reaches the top.) A tile base
+// is drawn by vs_tile and fs_surface. While the camera is inside a sheet
+// of the frame, no top lies between it and what is below, so the bases
+// of that frame are drawn by vs_tile_below and fs_tile_below instead,
+// lit through the optical depth tau along the normal of the shown sheets
+// above them (src/sheet_mesh.rs, stored tops); the sheet's top is also
+// drawn from beneath by fs_sheet_beneath (depth only) for
+// shaders/inside.wgsl, and every shown sheet above it from beneath by
+// fs_sheet_overhead_through and fs_sheet_overhead, lit through tau the
+// same way.
 //
 // Radiance leaving a surface point toward the camera, per band:
 //
@@ -62,6 +74,22 @@ const MAX_LIGHTS: u32 = 8u;
 // The largest pre-exposed value written (RADIANCE_MAX in render::gpu).
 const RADIANCE_MAX: f32 = 60000.0;
 const EMISSION_TABLE_WIDTH: u32 = 1024u;
+// How far a sheet's depth is brought toward the camera, per place in its
+// tile's stack of sheets (sheet_out): SHEET_DEPTH_STEP meters plus
+// SHEET_DEPTH_RATIO of its distance. Which of two tops is in front is
+// decided by the signed thickness (not_shown), exactly; the depth test
+// only has to agree with it, and it cannot tell apart two tops a few
+// millimeters apart: vertex positions are f32 relative to an anchor up to
+// 100 km away (8 mm steps) and the depth buffer holds a distance d to
+// about d / 2^24. The step is above the first, the ratio four times the
+// second. A sheet whose top is under what is below it is not drawn at
+// all, so being brought nearer shows nothing that should be hidden there.
+const SHEET_DEPTH_STEP: f32 = 0.02;
+const SHEET_DEPTH_RATIO: f32 = 2.5e-7;
+// The most a sheet's depth is brought nearer, as a part of its distance:
+// a top a hand's width from the camera stays on its side of the near
+// plane.
+const SHEET_DEPTH_MOST: f32 = 0.01;
 // The floor c of the cosines in s_v and s_l (rendering.md section 7 item
 // 10): a line stays inside a sheet for at most 1 / c = 20 times its
 // thickness. COSINE_FLOOR in src/sheet_mesh.rs.
@@ -124,30 +152,53 @@ struct Rhythm {
     // Per band from AGIT_J_LOW: phase a (whole cell, travel in cells),
     // phase b (the same), the anchor's fraction and phase a's weight.
     bands: array<vec4<f32>, 60>,
+    // The offsets, laid out as own and parent, of the sheet this one
+    // lies on (src/sheet_mesh.rs, rides_on): what is below it moves by
+    // them where a vertex rides. All zero when it lies on none.
+    below_own: array<vec4<f32>, 21>,
+    below_parent: array<vec4<f32>, 7>,
 };
 
 @group(2) @binding(0) var<uniform> rhythm: Rhythm;
 
-fn own_offset(n: u32) -> f32 {
-    return rhythm.own[n / 4u][n % 4u];
+// The grids of the uniform: the sheet's own offsets and its parent's,
+// and those of the sheet it lies on.
+const GRID_OWN: u32 = 0u;
+const GRID_PARENT: u32 = 1u;
+const GRID_BELOW_OWN: u32 = 2u;
+const GRID_BELOW_PARENT: u32 = 3u;
+
+fn grid_offset(grid: u32, n: u32) -> f32 {
+    switch grid {
+        case 0u: {
+            return rhythm.own[n / 4u][n % 4u];
+        }
+        case 1u: {
+            return rhythm.parent[n / 4u][n % 4u];
+        }
+        case 2u: {
+            return rhythm.below_own[n / 4u][n % 4u];
+        }
+        default: {
+            return rhythm.below_parent[n / 4u][n % 4u];
+        }
+    }
 }
 
-fn parent_offset(n: u32) -> f32 {
-    return rhythm.parent[n / 4u][n % 4u];
-}
-
-// Bilinear between the stored offsets around vertex (i, j), as
+// Bilinear between the stored offsets of `grid` around vertex (i, j), as
 // src/rhythm.rs (bilinear) and the core library's rhythm_at.
-fn rhythm_at(i: u32, j: u32, side: u32, step: u32, parent: bool) -> f32 {
+fn rhythm_at(i: u32, j: u32, side: u32, step: u32, grid: u32) -> f32 {
     let p = min(i / step, side - 2u);
     let q = min(j / step, side - 2u);
     let fx = f32(i - p * step) / f32(step);
     let fy = f32(j - q * step) / f32(step);
     let n = p + side * q;
-    var g = vec4<f32>(own_offset(n), own_offset(n + 1u), own_offset(n + side), own_offset(n + side + 1u));
-    if parent {
-        g = vec4<f32>(parent_offset(n), parent_offset(n + 1u), parent_offset(n + side), parent_offset(n + side + 1u));
-    }
+    let g = vec4<f32>(
+        grid_offset(grid, n),
+        grid_offset(grid, n + 1u),
+        grid_offset(grid, n + side),
+        grid_offset(grid, n + side + 1u),
+    );
     let row0 = (1.0 - fx) * g.x + fx * g.y;
     let row1 = (1.0 - fx) * g.z + fx * g.w;
     return (1.0 - fy) * row0 + fy * row1;
@@ -370,14 +421,17 @@ struct SheetIn {
     @location(7) presence_thickness: vec4<f32>,
     // The agitation at the vertex, packed (src/agitation.rs, pack).
     @location(8) agitation: vec4<f32>,
-    // Extinction per band, per meter.
-    @location(9) extinction: vec3<f32>,
+    // xyz: extinction per band, per meter; w: mirror reflectance at
+    // normal incidence.
+    @location(9) extinction_mirror: vec4<f32>,
     // Optical depth along the normal of the sheets above, own and the
     // parent's, per band.
     @location(10) depth_above: vec3<f32>,
     @location(11) parent_depth_above: vec3<f32>,
-    // Mirror reflectance at normal incidence.
-    @location(12) mirror: f32,
+    // How much of what is below the vertex moves with the sheet this one
+    // lies on, own (x) and the parent's (y), 0 to 1; z: the mesh's place
+    // among its tile's sheets, from 1 for the lowest.
+    @location(12) rides: vec3<f32>,
     // Half the vector between the parent's two vertices whose mean is the
     // target, and the agitation at each, packed.
     @location(13) corner_half: vec3<f32>,
@@ -410,6 +464,9 @@ struct SheetMoved {
     tile: TileIn,
     own: f32,
     parent: f32,
+    // The moves of what is below the vertex, own and the parent's.
+    below_own: f32,
+    below_parent: f32,
 };
 
 // A sheet vertex (src/sheet_mesh.rs) moved by the rhythms' offsets, own
@@ -417,8 +474,8 @@ struct SheetMoved {
 fn sheet_moved(in: SheetIn, vertex: u32) -> SheetMoved {
     let i = vertex % 65u;
     let j = vertex / 65u;
-    let own = rhythm_at(i, j, 9u, 8u, false);
-    let parent = rhythm_at(i, j, 5u, 16u, true);
+    let own = rhythm_at(i, j, 9u, 8u, GRID_OWN);
+    let parent = rhythm_at(i, j, 5u, 16u, GRID_PARENT);
     var tile: TileIn;
     tile.position = in.position;
     tile.target_position = in.target_position;
@@ -435,6 +492,14 @@ fn sheet_moved(in: SheetIn, vertex: u32) -> SheetMoved {
     m.tile = tile;
     m.own = own;
     m.parent = parent;
+    m.below_own = 0.0;
+    m.below_parent = 0.0;
+    if in.rides.x > 0.0 {
+        m.below_own = in.rides.x * rhythm_at(i, j, 9u, 8u, GRID_BELOW_OWN);
+    }
+    if in.rides.y > 0.0 {
+        m.below_parent = in.rides.y * rhythm_at(i, j, 5u, 16u, GRID_BELOW_PARENT);
+    }
     return m;
 }
 
@@ -446,7 +511,12 @@ fn sheet_out(in: SheetIn, m: SheetMoved) -> SheetOut {
     let k = clamp((d - model.morph.x) / max(model.morph.y - model.morph.x, 1.0e-6), 0.0, 1.0);
     let v = tile_vertex(m.tile);
     var out: SheetOut;
-    out.clip = v.clip;
+    // The depth a sheet is drawn at, brought toward the camera along the
+    // line of sight (the pixel it covers does not change): where a sheet
+    // has thickness it is in front of what it lies on, however thin it
+    // is and however far away (SHEET_DEPTH_STEP).
+    let near = in.rides.z * (SHEET_DEPTH_RATIO + SHEET_DEPTH_STEP / max(length(v.rel), 1.0e-3));
+    out.clip = globals.view_proj * vec4<f32>(v.rel * (1.0 - min(near, SHEET_DEPTH_MOST)), 1.0);
     out.rel = v.rel;
     out.normal = v.normal;
     out.albedo = v.albedo;
@@ -455,18 +525,21 @@ fn sheet_out(in: SheetIn, m: SheetMoved) -> SheetOut {
     out.weight = v.weight;
     out.presence = mix(in.presence_thickness.x, in.presence_thickness.y, k);
     // The moving top's thickness: the stored one plus the top's moves
-    // where the sheet has matter (src/rhythm.rs, src/agitation.rs).
+    // less the moves of what is below it (src/rhythm.rs,
+    // src/agitation.rs). Signed, as stored (src/sheet_mesh.rs,
+    // SheetMesh::thickness): below 0 where the top is under what is
+    // below, exactly 0 at a vertex without the sheet, which stays 0.
     var thickness = in.presence_thickness.zw;
-    if thickness.x > 0.0 {
-        thickness.x = max(thickness.x + m.own, 0.0);
+    if thickness.x != 0.0 {
+        thickness.x = thickness.x + m.own - m.below_own;
     }
-    if thickness.y > 0.0 {
-        thickness.y = max(thickness.y + m.parent, 0.0);
+    if thickness.y != 0.0 {
+        thickness.y = thickness.y + m.parent - m.below_parent;
     }
     out.thickness = mix(thickness.x, thickness.y, k);
-    out.extinction = in.extinction;
+    out.extinction = in.extinction_mirror.xyz;
     out.depth_above = mix(in.depth_above, in.parent_depth_above, k);
-    out.mirror = in.mirror;
+    out.mirror = in.extinction_mirror.w;
     return out;
 }
 
@@ -511,6 +584,16 @@ fn vs_sheet_agitated(in: SheetIn, @builtin(vertex_index) vertex: u32) -> SheetOu
     return sheet_out(in, m);
 }
 
+// Whether a sheet fragment is not drawn (rendering.md section 7 item 9:
+// a sheet is drawn only where it is present and its top is above what is
+// below it): the interpolated presence is below one half, or the
+// interpolated thickness, signed, is not above 0. The thickness crosses 0
+// where the moving top meets what is below it, so the edge there does not
+// depend on the depth test telling two nearly equal depths apart.
+fn not_shown(in: SheetOut) -> bool {
+    return in.presence < 0.5 || in.thickness <= 0.0;
+}
+
 // T(s_v) per band at a sheet fragment (the rule at the top of this file).
 fn view_transmittance(in: SheetOut, ndv: f32) -> vec3<f32> {
     return exp(-in.extinction * (max(in.thickness, 0.0) / max(ndv, COSINE_FLOOR)));
@@ -521,23 +604,49 @@ fn view_reflectance(mirror: f32, ndv: f32) -> f32 {
     return mirror + (1.0 - mirror) * pow(1.0 - clamp(ndv, 0.0, 1.0), 5.0);
 }
 
-// The first draw of a sheet: what is below it, times (1 - F) T(s_v) per
-// band. Not drawn where the interpolated presence is below one half;
-// where its top is under what is below it, the depth test hides it.
+// T_l per band at a sheet fragment with unit normal n (the rule at the
+// top of this file): the share of the lights' irradiance at the top that
+// crosses the sheet, each light along its own path.
+fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
+    let tau = in.extinction * max(in.thickness, 0.0);
+    var through = vec3<f32>(0.0);
+    var whole = vec3<f32>(0.0);
+    let count = min(globals.counts.x, MAX_LIGHTS);
+    for (var i = 0u; i < count; i++) {
+        let to_light = model.lights[i].xyz - in.rel;
+        let d2 = dot(to_light, to_light);
+        if d2 <= 0.0 {
+            continue;
+        }
+        let ndl = dot(n, to_light * inverseSqrt(d2));
+        if ndl <= 0.0 {
+            continue;
+        }
+        let e = globals.lights[i].intensity.rgb / d2 * ndl;
+        through += e * exp(-tau / max(ndl, COSINE_FLOOR));
+        whole += e;
+    }
+    return select(vec3<f32>(1.0), through / max(whole, vec3<f32>(1.0e-30)), whole > vec3<f32>(0.0));
+}
+
+// The first draw of a sheet: what is below it, times (1 - F) T(s_v) T_l
+// per band. Not drawn where the interpolated presence is below one half
+// or its top is not above what is below it (not_shown).
 @fragment
 fn fs_sheet_through(in: SheetOut) -> @location(0) vec4<f32> {
-    if in.presence < 0.5 {
+    if not_shown(in) {
         discard;
     }
-    let ndv = dot(normalize(in.normal), normalize(-in.rel));
+    let n = normalize(in.normal);
+    let ndv = dot(n, normalize(-in.rel));
     let f = view_reflectance(in.mirror, ndv);
-    return vec4<f32>((1.0 - f) * view_transmittance(in, ndv), 1.0);
+    return vec4<f32>((1.0 - f) * view_transmittance(in, ndv) * light_transmittance(in, n), 1.0);
 }
 
 // The second draw of a sheet: its own terms, added.
 @fragment
 fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
-    if in.presence < 0.5 {
+    if not_shown(in) {
         discard;
     }
     let n = normalize(in.normal);
@@ -545,8 +654,7 @@ fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
     let f = view_reflectance(in.mirror, ndv);
     let opacity = vec3<f32>(1.0) - view_transmittance(in, ndv);
     let diffuse = (1.0 - f) * opacity * in.albedo;
-    let color = opacity * in.emission
-        + lit(in.rel, n, in.roughness, diffuse, in.mirror, in.depth_above);
+    let color = opacity * in.emission + lit(in.rel, n, in.roughness, diffuse, in.mirror);
     return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
 }
 
@@ -556,7 +664,7 @@ fn fs_sheet(in: SheetOut) -> @location(0) vec4<f32> {
 // top passes, dimmed by the path to the top.
 @fragment
 fn fs_sheet_beneath(in: SheetOut) {
-    if in.presence < 0.5 {
+    if not_shown(in) {
         discard;
     }
 }
@@ -577,7 +685,7 @@ fn beneath_cosine(in: SheetOut) -> f32 {
 
 @fragment
 fn fs_sheet_overhead_through(in: SheetOut) -> @location(0) vec4<f32> {
-    if in.presence < 0.5 {
+    if not_shown(in) {
         discard;
     }
     return vec4<f32>(view_transmittance(in, beneath_cosine(in)), 1.0);
@@ -585,7 +693,7 @@ fn fs_sheet_overhead_through(in: SheetOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
-    if in.presence < 0.5 {
+    if not_shown(in) {
         discard;
     }
     let n = normalize(in.normal);
@@ -637,7 +745,8 @@ struct BelowOut {
     @location(6) depth_above: vec3<f32>,
 };
 
-// A tile base under shown sheets: vs_tile with the optical depth above.
+// A tile base under shown sheets while the camera is inside one of
+// them: vs_tile with the optical depth above.
 @vertex
 fn vs_tile_below(in: TileBelowIn) -> BelowOut {
     var tile: TileIn;
@@ -664,19 +773,32 @@ fn vs_tile_below(in: TileBelowIn) -> BelowOut {
     return out;
 }
 
-// A tile base under shown sheets: lit with the light through them.
+// A tile base under shown sheets while the camera is inside one of
+// them: lit with the light through the sheets above it (no top between
+// the camera and the base multiplies it by T_l then).
 @fragment
 fn fs_tile_below(in: BelowOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let color = in.emission + lit(in.rel, n, in.roughness, in.albedo, F0, in.depth_above);
+    let color = in.emission + lit_through(in.rel, n, in.roughness, in.albedo, F0, in.depth_above);
     return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
 }
 
-// The lights at a point under sheets or of a sheet's top, per band:
-// sum of (diffuse / pi + specular) E', with GGX specular from the
-// reflectance f0 at normal incidence and E' the irradiance through the
-// optical depth `depth` above (the rule at the top of this file).
+// The lights at a point of a sheet's top, per band: sum of
+// (diffuse / pi + specular) E, with GGX specular from the reflectance f0
+// at normal incidence (the rule at the top of this file).
 fn lit(
+    rel: vec3<f32>,
+    n: vec3<f32>,
+    roughness: f32,
+    diffuse: vec3<f32>,
+    f0: f32,
+) -> vec3<f32> {
+    return lit_through(rel, n, roughness, diffuse, f0, vec3<f32>(0.0));
+}
+
+// lit with each light's irradiance through the optical depth `depth`
+// above the point, along the normal: E exp(-depth / max(n . l, c)).
+fn lit_through(
     rel: vec3<f32>,
     n: vec3<f32>,
     roughness: f32,

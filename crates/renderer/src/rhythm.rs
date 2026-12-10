@@ -170,6 +170,25 @@ pub fn offsets_at(g: &RhythmGrids, v: usize) -> (f32, f32) {
     )
 }
 
+/// How far what is below vertex `v` of sheet mesh `n` of `tile` has
+/// moved with the sheet the mesh lies on
+/// ([`SheetMesh::rides_on`]), own and the parent's, meters: that sheet's
+/// offsets there times the vertex's share ([`SheetMesh::rides_at`]), as
+/// the vertex stage takes them from the thickness. Zero when the mesh
+/// lies on no moving sheet.
+pub fn below_offsets_at(tile: &TileDrawInfo, n: usize, v: usize) -> (f32, f32) {
+    let m = &tile.geometry.sheets[n];
+    let grids = (m.rides_on).and_then(|r| tile.rhythms.get(r).and_then(Option::as_ref));
+    match grids {
+        Some(g) => {
+            let (own, parent) = offsets_at(g, v);
+            let [a, b] = m.rides_at(v);
+            (a * own, b * parent)
+        }
+        None => (0.0, 0.0),
+    }
+}
+
 /// The unit normal of the reference ellipsoid `(a, c)` through the level
 /// surfaces at the frame point `p`: the direction the vertex stage moves
 /// a top along.
@@ -246,26 +265,40 @@ impl Rhythms {
             any = true;
             let key = g.key;
             let lag = lag(n);
+            // The meshes of one tile are worked out together: when any
+            // of them is due, all are, so two sheets of a tile are never
+            // drawn at different moments (one lying on the other keeps
+            // its thickness, and which is above the other, exact).
+            let mut due = false;
+            for m in g.sheets.iter() {
+                let Some(r) = m.rhythms.as_ref().filter(|_| m.can_show) else {
+                    continue;
+                };
+                let at = time(key.frame_id, m.layer);
+                let entry = self.last.entry((key, m.layer)).or_insert_with(|| Kept {
+                    seen: tick,
+                    rhythms: Arc::clone(r),
+                    speed: speed(r),
+                    grids: None,
+                });
+                entry.seen = tick;
+                if !Arc::ptr_eq(&entry.rhythms, r) {
+                    entry.rhythms = Arc::clone(r);
+                    entry.speed = speed(r);
+                    entry.grids = None;
+                }
+                let fresh = entry.grids.as_ref().is_some_and(|g| {
+                    g.t == at || (lag > 0.0 && (at - g.t).abs() * entry.speed <= lag)
+                });
+                due |= !fresh;
+            }
             t.rhythms = (g.sheets.iter())
                 .map(|m| {
                     let r = m.rhythms.as_ref().filter(|_| m.can_show)?;
                     let at = time(key.frame_id, m.layer);
-                    let entry = self.last.entry((key, m.layer)).or_insert_with(|| Kept {
-                        seen: tick,
-                        rhythms: Arc::clone(r),
-                        speed: speed(r),
-                        grids: None,
-                    });
-                    entry.seen = tick;
-                    if !Arc::ptr_eq(&entry.rhythms, r) {
-                        entry.rhythms = Arc::clone(r);
-                        entry.speed = speed(r);
-                        entry.grids = None;
-                    }
-                    let fresh = entry.grids.as_ref().is_some_and(|g| {
-                        g.t == at || (lag > 0.0 && (at - g.t).abs() * entry.speed <= lag)
-                    });
-                    if !fresh {
+                    let entry = self.last.get_mut(&(key, m.layer))?;
+                    let same = entry.grids.as_ref().is_some_and(|g| g.t == at);
+                    if due && !same {
                         entry.grids = Some(Arc::new(grids_at(&mut phases, r, at)));
                         computed += 1;
                     }
@@ -393,6 +426,58 @@ mod tests {
             assert_eq!((made, asked.get()), (0, 0));
             assert!(tiles.iter().all(|t| t.rhythms.is_empty()));
         }
+    }
+
+    /// Two sheets of one tile are worked out at the same moment: when
+    /// either is due, both are, though one moves much slower.
+    #[test]
+    fn the_sheets_of_a_tile_are_worked_out_together() {
+        let key = SurfaceKey::new(FRAME, 4, 9, 170, 102).unwrap();
+        let fast = sheet_tile(key, SheetShape::Slope(40.0));
+        let mut slow = sheet_tile(key, SheetShape::Slope(60.0));
+        for w in slow.rhythm_rates.iter_mut() {
+            *w /= 1000.0;
+        }
+        assert!(speed(&slow) < speed(&fast) / 100.0);
+        let sheets = [
+            (1, Arc::new(Sheet::Tile(Box::new(fast)))),
+            (2, Arc::new(Sheet::Tile(Box::new(slow)))),
+        ];
+        let base = Arc::new(TileGeometry::under_sheets(&tile(key)));
+        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new());
+        let fastest = geometry
+            .sheets
+            .iter()
+            .map(|m| speed(m.rhythms.as_ref().unwrap()))
+            .fold(0.0, f64::max);
+        let mut tiles = vec![TileDrawInfo {
+            anchor: Anchor {
+                position: geometry.positions[0],
+                generation: 0,
+            },
+            geometry,
+            morph: [f32::INFINITY; 2],
+            indices: WHOLE_INDICES,
+            rhythms: Vec::new(),
+            agitation: None,
+        }];
+        let mut r = Rhythms::new();
+        let lag = 1.0;
+        let times = |tiles: &[TileDrawInfo]| -> Vec<f64> {
+            (tiles[0].rhythms.iter())
+                .map(|g| g.as_ref().unwrap().t)
+                .collect()
+        };
+        assert_eq!(r.evaluate(&mut tiles, &|_, _| 100.0, &|_| lag), 2);
+        assert_eq!(times(&tiles), [100.0, 100.0]);
+        // Within the lag of both: kept.
+        let soon = 100.0 + 0.5 * lag / fastest;
+        assert_eq!(r.evaluate(&mut tiles, &|_, _| soon, &|_| lag), 0);
+        assert_eq!(times(&tiles), [100.0, 100.0]);
+        // Past the fast one's lag, far within the slow one's: both anew.
+        let later = 100.0 + 2.0 * lag / fastest;
+        assert_eq!(r.evaluate(&mut tiles, &|_, _| later, &|_| lag), 2);
+        assert_eq!(times(&tiles), [later, later]);
     }
 
     #[test]

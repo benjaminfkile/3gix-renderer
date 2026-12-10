@@ -60,14 +60,30 @@ const CLEAR_BRIGHT: usize = 4;
 const OPAQUE_BRIGHT: usize = 5;
 const MIRROR_LOW: usize = 6;
 const MIRROR_HIGH: usize = 7;
-const SHEETS: [usize; 6] = [
+/// The opaque bright sheet again, present over a part of the body only
+/// ([`covers`]).
+const OPAQUE_PART: usize = 8;
+const SHEETS: [usize; 7] = [
     CLEAR_DARK,
     NO_EXTINCTION,
     CLEAR_BRIGHT,
     OPAQUE_BRIGHT,
     MIRROR_LOW,
     MIRROR_HIGH,
+    OPAQUE_PART,
 ];
+
+/// Where the sheet of [`OPAQUE_PART`] is present, by the unit direction
+/// from the body's center: on the low side of the slope up to a line
+/// 3 m past the point under the camera, where the base is still nearly
+/// [`TOP`] below the sheet's top.
+fn covers(n: [f64; 3]) -> bool {
+    dot(n, across()) < 0.002
+}
+
+/// The camera's height for the view of that sheet's edge, meters: low,
+/// so that half a quad of the finest tiles is several pixels wide.
+const EDGE_HEIGHT: f64 = 30.0;
 
 /// The direction from the body's center toward the light.
 fn up() -> [f64; 3] {
@@ -122,9 +138,19 @@ struct Material {
     refractive_index: f32,
 }
 
-/// The sheet tile of `key` with a level top at [`TOP`], present
-/// everywhere, of material `m`.
-fn sheet_tile(key: &SurfaceKey, m: Material) -> Vec<u8> {
+/// The sheet tile of `key` with a level top at [`TOP`], of material `m`,
+/// present everywhere, or where [`covers`] says when `part`.
+fn sheet_tile(key: &SurfaceKey, m: Material, part: bool) -> Vec<u8> {
+    let at = |i: usize, j: usize| -> u8 {
+        let p = gx_core::surface::vertex_position(key, i as i64, j as i64, 0.0, RADIUS, RADIUS);
+        if !part || covers(unit(p)) {
+            255
+        } else {
+            0
+        }
+    };
+    let side = TILE_QUADS + 1;
+    let half = TILE_QUADS / 2 + 1;
     let tile = SheetTile {
         key: *key,
         state: State::Fluid,
@@ -133,8 +159,10 @@ fn sheet_tile(key: &SurfaceKey, m: Material) -> Vec<u8> {
         rhythm_rates: Vec::new(),
         top: vec![TOP; sheet::TOP_COUNT],
         parent_top: vec![TOP; sheet::PARENT_TOP_COUNT],
-        presence: vec![255; VERTEX_COUNT],
-        parent_presence: vec![255; (TILE_QUADS / 2 + 1) * (TILE_QUADS / 2 + 1)],
+        presence: (0..VERTEX_COUNT).map(|v| at(v % side, v / side)).collect(),
+        parent_presence: (0..half * half)
+            .map(|p| at(2 * (p % half), 2 * (p / half)))
+            .collect(),
         albedo: vec![m.albedo.map(sheet::albedo_from_u8); VERTEX_COUNT],
         clarity: vec![m.clarity; VERTEX_COUNT],
         roughness: vec![m.roughness; VERTEX_COUNT],
@@ -154,12 +182,13 @@ fn empty_cell(key: &CellKey) -> Vec<u8> {
     gx_core::matter::encode(&s, Compression::None)
 }
 
-/// A stored sheet layer on the body of material `m`.
-fn sheet_layer(id: &str, m: Material) -> MockLayer {
+/// A stored sheet layer on the body of material `m`, present everywhere,
+/// or where [`covers`] says when `part`.
+fn sheet_layer(id: &str, m: Material, part: bool) -> MockLayer {
     let mut l = stored_layer(id, 4, SectionMaker(Arc::new(empty_cell)));
     l.sheet = true;
     l.attachment = Attachment::Frames(vec![BODY]);
-    l.stored_surfaces = Some(SurfaceMaker(Arc::new(move |k| sheet_tile(k, m))));
+    l.stored_surfaces = Some(SurfaceMaker(Arc::new(move |k| sheet_tile(k, m, part))));
     l
 }
 
@@ -173,12 +202,13 @@ fn start() -> Universe {
     Universe::start_with(
         bodies(),
         vec![
-            sheet_layer("sheet-a", m(CLEAR, [0; 3], 140, 1.0)),
-            sheet_layer("sheet-b", m([0; 3], [0; 3], 140, 1.0)),
-            sheet_layer("sheet-c", m(CLEAR, [200, 120, 60], 140, 1.0)),
-            sheet_layer("sheet-d", m(OPAQUE, [200, 120, 60], 140, 1.0)),
-            sheet_layer("sheet-e", m(OPAQUE, [0; 3], 50, 1.5)),
-            sheet_layer("sheet-f", m(OPAQUE, [0; 3], 50, 2.0)),
+            sheet_layer("sheet-a", m(CLEAR, [0; 3], 140, 1.0), false),
+            sheet_layer("sheet-b", m([0; 3], [0; 3], 140, 1.0), false),
+            sheet_layer("sheet-c", m(CLEAR, [200, 120, 60], 140, 1.0), false),
+            sheet_layer("sheet-d", m(OPAQUE, [200, 120, 60], 140, 1.0), false),
+            sheet_layer("sheet-e", m(OPAQUE, [0; 3], 50, 1.5), false),
+            sheet_layer("sheet-f", m(OPAQUE, [0; 3], 50, 2.0), false),
+            sheet_layer("sheet-g", m(OPAQUE, [200, 120, 60], 140, 1.0), true),
         ],
     )
 }
@@ -190,11 +220,11 @@ fn show(u: &mut Universe, shown: Option<usize>) {
     u.fetcher.set_hidden_layers(hidden);
 }
 
-/// Puts the camera [`HEIGHT`] m above the reference ellipsoid along `d`,
+/// Puts the camera `height` m above the reference ellipsoid along `d`,
 /// looking straight down.
-fn over(u: &mut Universe, d: [f64; 3]) {
+fn over(u: &mut Universe, d: [f64; 3], height: f64) {
     let n = normal_at(unit(d), RADIUS, RADIUS);
-    let pos: [f64; 3] = std::array::from_fn(|k| (RADIUS + HEIGHT) * n[k]);
+    let pos: [f64; 3] = std::array::from_fn(|k| (RADIUS + height) * n[k]);
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     u.tick();
     let root = u.sim.system().tree().root().frame_id;
@@ -219,9 +249,19 @@ fn picture(
     d: [f64; 3],
     shown: Option<usize>,
 ) -> (RadianceImage, Universe) {
+    picture_from(headless, d, shown, HEIGHT)
+}
+
+/// [`picture`] from `height` m above the reference ellipsoid.
+fn picture_from(
+    headless: &mut Headless,
+    d: [f64; 3],
+    shown: Option<usize>,
+    height: f64,
+) -> (RadianceImage, Universe) {
     let mut u = start();
     show(&mut u, shown);
-    over(&mut u, d);
+    over(&mut u, d, height);
     u.settle();
     let (_, _, scene) = u.drawn();
     assert!(!scene.tiles.is_empty(), "tiles are drawn");
@@ -489,4 +529,49 @@ fn the_mirror_reflection_follows_the_half_vector_and_the_index() {
         at.x,
         at.y
     );
+}
+
+/// A place a sheet does not cover is not darkened by it (`rendering.md`
+/// section 7 item 10: the light on what is below is dimmed along the
+/// line through the sheet; item 9: a sheet is drawn only where it is
+/// present). An opaque sheet present over a part of the body: every
+/// pixel shows either the sheet, as where it is present everywhere, or
+/// the base exactly as without any sheet, up to the sheet's very edge.
+#[test]
+fn beside_the_edge_of_a_sheet_the_base_is_lit_as_without_it() {
+    let mut headless = Headless::new(VIEW.0, VIEW.1, None).expect("a wgpu adapter");
+    let (base, _) = picture_from(&mut headless, up(), None, EDGE_HEIGHT);
+    let whole = picture_from(&mut headless, up(), Some(OPAQUE_BRIGHT), EDGE_HEIGHT).0;
+    let part = picture_from(&mut headless, up(), Some(OPAQUE_PART), EDGE_HEIGHT).0;
+    let near = |p: [f32; 4], q: [f32; 4], rel: f64| {
+        (0..3).all(|n| {
+            let (p, q) = (f64::from(p[n]), f64::from(q[n]));
+            (p - q).abs() <= rel * q.abs() + 1.0e-6
+        })
+    };
+    let (mut bare, mut covered) = (0usize, 0usize);
+    for y in VIEW.1 / 4..3 * VIEW.1 / 4 {
+        for x in VIEW.0 / 4..3 * VIEW.0 / 4 {
+            let (p, b, w) = (part.pixel(x, y), base.pixel(x, y), whole.pixel(x, y));
+            if b[3] == 0.0 {
+                continue;
+            }
+            // Where the base rises above the level top the whole sheet's
+            // picture shows the base too: counted as bare.
+            if near(p, b, 0.02) {
+                bare += 1;
+            } else if near(p, w, 0.02) {
+                covered += 1;
+            }
+            // No pixel is darker than both: a pixel the edge crosses
+            // shows one or the other (or between them), never the base
+            // lit through a sheet that is not over it.
+            for n in 0..3 {
+                let (p, lo) = (f64::from(p[n]), f64::from(b[n].min(w[n])));
+                assert!(p >= 0.97 * lo, "({x}, {y}) band {n}: {p} below {lo}");
+            }
+        }
+    }
+    println!("bare {bare}, covered {covered}");
+    assert!(bare > 300 && covered > 300, "both sides are in view");
 }

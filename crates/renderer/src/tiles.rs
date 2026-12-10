@@ -953,7 +953,7 @@ pub fn shown_along_normal(g: &TileGeometry, v: usize) -> [f64; 3] {
     let mut out = g.albedo[v].map(f64::from);
     // A sheet that cannot show has no thickness anywhere.
     for s in g.sheets.iter().filter(|s| s.can_show) {
-        let d = s.thickness[v][0];
+        let d = s.thickness_at(v)[0];
         for (b, o) in out.iter_mut().enumerate() {
             let t = f64::from(sheet::transmittance(s.extinction[v][b], d));
             *o = (1.0 - t) * f64::from(s.albedo[v][b]) + t * *o;

@@ -57,6 +57,10 @@ fn agit_normal_probe(@builtin(global_invocation_id) id: vec3<u32>) {
 /// anchor, radii, agit.
 const HEAD: usize = 84 + 28 + 12;
 
+/// Floats in the `Rhythm` uniform after the bands: the own and parent
+/// grids of the sheet the mesh lies on, 84 and 28.
+const TAIL: usize = 84 + 28;
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -120,6 +124,8 @@ fn run(
     for v in bands.flat() {
         uniform.extend_from_slice(&v);
     }
+    // After the bands: the grids of the sheet it lies on, none here.
+    uniform.resize(uniform.len() + TAIL, 0.0);
     let probes: Vec<f32> = (samples.iter())
         .flat_map(|(r, p, j)| [r[0], r[1], r[2], *j as f32, p[0], p[1], p[2], p[3]])
         .collect();
