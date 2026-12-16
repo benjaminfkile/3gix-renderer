@@ -1174,6 +1174,9 @@ impl App {
             &input,
             self.controls.attached,
         );
+        if self.spawner.pending.is_none() {
+            self.api.keep_clearance(&mut self.camera);
+        }
         self.api.end_tick(&self.sim, &self.camera, &self.world);
 
         let Some(gfx) = self.gfx.as_mut() else {

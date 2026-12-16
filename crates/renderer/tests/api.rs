@@ -172,6 +172,10 @@ impl Loop {
             &input,
             self.keys.attached,
         );
+        // As the window applies it (`crate::app`).
+        if self.spawner.pending.is_none() {
+            self.api.keep_clearance(&mut self.camera);
+        }
         if self.world.toggle_layers(&self.keys.take_layer_toggles()) {
             (self.fetcher).set_hidden_layers(self.world.hidden_layers().clone());
         }

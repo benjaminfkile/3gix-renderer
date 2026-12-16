@@ -264,6 +264,17 @@ impl Renderer {
         Ok(())
     }
 
+    /// `setSurfaceClearance(meters | null, { hold })`: the clearance the
+    /// camera keeps above the drawn base surface of its frame; null
+    /// keeps none. With `hold` the camera is held at exactly that height.
+    #[wasm_bindgen(js_name = setSurfaceClearance)]
+    pub fn set_surface_clearance(&self, meters: JsValue, options: JsValue) -> Result<(), JsValue> {
+        let clearance = value::surface_clearance(&meters, &options)?;
+        self.api()
+            .set_surface_clearance(clearance)
+            .map_err(api_error)
+    }
+
     /// `setSpeed(mps)`: the set flight speed.
     #[wasm_bindgen(js_name = setSpeed)]
     pub fn set_speed(&self, mps: f64) -> Result<(), JsValue> {

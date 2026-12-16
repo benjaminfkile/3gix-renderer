@@ -459,7 +459,84 @@ pub fn ellipsoid_height(p: [f64; 3], a: f64, c: f64) -> f64 {
     h
 }
 
+/// The unit normal of the ellipsoid of radii `a` (in the x-y plane) and `c`
+/// (along z) through `p` (frame coordinates): the direction
+/// [`ellipsoid_height`] is measured along. `None` at the origin.
+pub fn ellipsoid_normal(p: [f64; 3], a: f64, c: f64) -> Option<[f64; 3]> {
+    let l = length(p);
+    if !(l.is_finite() && l > 0.0) {
+        return None;
+    }
+    if a == c {
+        return Some(p.map(|x| x / l));
+    }
+    // The point `h` below `p` along the normal is on the ellipsoid, where
+    // the normal is the gradient of x^2/a^2 + y^2/a^2 + z^2/c^2.
+    let h = ellipsoid_height(p, a, c);
+    let rho = (p[0] * p[0] + p[1] * p[1]).sqrt();
+    let e2 = 1.0 - (c * c) / (a * a);
+    let mut phi = p[2].atan2(rho * (1.0 - e2));
+    for _ in 0..16 {
+        let s = phi.sin();
+        let n = a / (1.0 - e2 * s * s).sqrt();
+        let next = p[2].atan2(rho * (1.0 - e2 * n / (n + h)));
+        if next == phi {
+            break;
+        }
+        phi = next;
+    }
+    let (sin, cos) = phi.sin_cos();
+    if rho == 0.0 {
+        return Some([0.0, 0.0, sin.signum()]);
+    }
+    Some([cos * p[0] / rho, cos * p[1] / rho, sin])
+}
+
+/// How a point stands over the drawn base surface of its frame
+/// ([`Picture::over_surface`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct OverSurface {
+    /// The point's height above the frame's reference shape, along the
+    /// shape's normal through it, meters.
+    pub height: f64,
+    /// That unit normal, frame axes.
+    pub normal: [f64; 3],
+    /// The drawn base surface's height above the reference shape where
+    /// that normal meets the shape ([`Picture::surface_height`] along the
+    /// direction to that point), meters.
+    pub surface: f64,
+}
+
 impl Picture {
+    /// The height of `position` (frame coordinates) above the reference
+    /// shape of `frame_id` along the shape's normal through it, and that
+    /// unit normal: `None` when no surface tile of the frame is drawn.
+    pub fn over_shape(&self, frame_id: u64, position: [f64; 3]) -> Option<(f64, [f64; 3])> {
+        let shape = (self.tiles.iter())
+            .find(|t| t.geometry.key.frame_id == frame_id)?
+            .geometry
+            .shape;
+        let (a, c) = (shape.radius_xy, shape.radius_z);
+        Some((
+            ellipsoid_height(position, a, c),
+            ellipsoid_normal(position, a, c)?,
+        ))
+    }
+
+    /// How `position` (frame coordinates) stands over the drawn base
+    /// surface of `frame_id`: `None` when the frame has no surface tile
+    /// drawn under it.
+    pub fn over_surface(&self, frame_id: u64, position: [f64; 3]) -> Option<OverSurface> {
+        let (height, normal) = self.over_shape(frame_id, position)?;
+        let foot: [f64; 3] = std::array::from_fn(|k| position[k] - height * normal[k]);
+        let surface = self.surface_height(frame_id, foot)?.height;
+        Some(OverSurface {
+            height,
+            normal,
+            surface,
+        })
+    }
+
     /// The picture of a tick: the tiles and meshes of `draw` as `camera`
     /// saw them in `system`, in a view of `size` pixels.
     pub fn new(
@@ -1040,6 +1117,124 @@ mod tests {
                 "surface height",
             );
         }
+    }
+
+    #[test]
+    fn a_point_is_placed_over_the_drawn_base_along_the_shape_normal() {
+        // The base steps from 0 m to 100 m at column 40, under a sheet.
+        let t = draw(sheet_tile(key(), SheetShape::Level(40.0)), 40, 100.0);
+        for (i, base) in [(20, 0.0), (55, 100.0)] {
+            let (_, n, camera) = over(&t, i, 32);
+            let p = picture(vec![t.clone()], camera);
+            let o = p.over_surface(FRAME, camera).expect("a tile under it");
+            close(o.height, 1000.0, 1e-6, "height over the shape");
+            close(o.surface, base, 1e-3, "the base, not the sheet");
+            for k in 0..3 {
+                close(o.normal[k], n[k], 1e-9, "normal");
+            }
+        }
+        let (_, _, camera) = over(&t, 20, 32);
+        let p = picture(vec![t], camera);
+        assert_eq!(p.over_surface(FRAME, camera.map(|x| -x)), None);
+        assert_eq!(p.over_surface(FRAME + 1, camera), None);
+    }
+
+    /// `setSurfaceClearance`: a camera lower than the clearance over the
+    /// drawn base is lifted to it along the shape's normal; a higher one
+    /// is left alone, or brought down with `hold`; and for a while the
+    /// height last read stands in where no tile is drawn under it.
+    #[test]
+    fn the_clearance_stops_the_camera_and_holds_it_when_asked() {
+        use crate::api::{Api, SurfaceClearance};
+        use crate::camera::Camera;
+        use gx_core::units::{Seconds, Vec3};
+        let t = draw(sheet_tile(key(), SheetShape::Level(40.0)), 40, 100.0);
+        let s = t.geometry.shape;
+        let (_, n, at_1000) = over(&t, 55, 32);
+        let sim = crate::sim::Simulation::at_now(
+            crate::sim::tests::system(),
+            Seconds::new(crate::sim::tests::EPOCH + 1.0e6),
+        );
+        let mut camera = Camera::home(sim.system());
+        camera.frame_id = FRAME;
+        let mut api = Api::new(sim.system().tree(), &camera);
+        api.set_picture(picture(vec![t], at_1000));
+        // The camera `h` over the reference shape on the normal at column 55.
+        let place = |camera: &mut Camera, h: f64| {
+            let p: [f64; 3] = std::array::from_fn(|k| at_1000[k] + (h - 1000.0) * n[k]);
+            camera.position = Vec3::new(p[0], p[1], p[2]);
+        };
+        let height = |camera: &Camera| {
+            let p = camera.position;
+            ellipsoid_height([p.x, p.y, p.z], s.radius_xy, s.radius_z)
+        };
+        // None set: nothing moves.
+        place(&mut camera, 50.0);
+        api.keep_clearance(&mut camera);
+        close(height(&camera), 50.0, 1e-6, "no clearance set");
+        // A stop 2 m over the base (100 m here): lifted from below, left above.
+        let stop = SurfaceClearance {
+            meters: 2.0,
+            hold: false,
+        };
+        api.set_surface_clearance(Some(stop)).unwrap();
+        for (from, to) in [
+            (50.0, 102.0),
+            (101.5, 102.0),
+            (102.0, 102.0),
+            (500.0, 500.0),
+        ] {
+            place(&mut camera, from);
+            api.keep_clearance(&mut camera);
+            close(height(&camera), to, 1e-3, "stopped");
+        }
+        // Held: brought down too.
+        let hold = SurfaceClearance { hold: true, ..stop };
+        api.set_surface_clearance(Some(hold)).unwrap();
+        for from in [50.0, 500.0, 102.0] {
+            place(&mut camera, from);
+            api.keep_clearance(&mut camera);
+            close(height(&camera), 102.0, 1e-3, "held");
+        }
+        // No tile drawn under the camera any more: the height last read
+        // stands in for a while, then the camera is left alone.
+        api.set_picture(Picture::default());
+        place(&mut camera, 50.0);
+        api.keep_clearance(&mut camera);
+        close(height(&camera), 50.0, 1e-6, "nothing drawn in the frame");
+        let (_, _, elsewhere) = over(
+            &draw(sheet_tile(key(), SheetShape::Level(40.0)), 40, 100.0),
+            55,
+            32,
+        );
+        let far = draw(sheet_tile(key(), SheetShape::Level(40.0)), 40, 100.0);
+        let mut part = far.clone();
+        // Only the tile's first block is drawn: nothing under column 55.
+        part.indices = 0..(crate::tiles::WHOLE_INDICES.end / 64);
+        api.set_surface_clearance(Some(hold)).unwrap();
+        api.set_picture(picture(vec![far], elsewhere));
+        place(&mut camera, 500.0);
+        api.keep_clearance(&mut camera);
+        close(height(&camera), 102.0, 1e-3, "read");
+        api.set_picture(picture(vec![part], elsewhere));
+        for _ in 0..30 {
+            place(&mut camera, 500.0);
+            api.keep_clearance(&mut camera);
+            close(height(&camera), 102.0, 1e-3, "remembered");
+        }
+        place(&mut camera, 500.0);
+        api.keep_clearance(&mut camera);
+        close(height(&camera), 500.0, 1e-6, "forgotten");
+        // Not a height.
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let c = SurfaceClearance {
+                meters: bad,
+                ..stop
+            };
+            assert!(api.set_surface_clearance(Some(c)).is_err());
+        }
+        api.set_surface_clearance(None).unwrap();
+        assert_eq!(api.surface_clearance(), None);
     }
 
     #[test]

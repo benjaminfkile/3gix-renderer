@@ -14,6 +14,12 @@ export interface SetCameraOptions {
     ride?: boolean;
 }
 
+/** Options of `setSurfaceClearance`. */
+export interface SurfaceClearanceOptions {
+    /** The camera is held at exactly the clearance, brought down to it as well as lifted (default false: only stopped there). */
+    hold?: boolean;
+}
+
 export interface Pose {
     /** The frame the camera is in. */
     frameId: FrameId;

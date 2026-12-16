@@ -377,6 +377,9 @@ impl WebApp {
             &input,
             self.controls.attached,
         );
+        if self.spawner.pending.is_none() {
+            api.keep_clearance(&mut self.camera);
+        }
         api.end_tick(&self.sim, &self.camera, &self.world);
 
         let mut slot = self.gfx.borrow_mut();

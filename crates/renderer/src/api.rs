@@ -90,6 +90,23 @@ impl Pose {
     }
 }
 
+/// The clearance the camera keeps above the drawn base surface of its
+/// frame (`setSurfaceClearance`, `docs/api.md` section 4).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SurfaceClearance {
+    /// Meters above the drawn base surface, along the normal of the
+    /// frame's reference shape.
+    pub meters: f64,
+    /// The camera is held at exactly that height: brought down to it as
+    /// well as lifted to it. Without it the camera is only stopped there.
+    pub hold: bool,
+}
+
+/// Ticks a clearance keeps the last surface height it read while no
+/// surface tile is drawn under the camera (a tile the camera just moved
+/// over that the view does not hold yet).
+const CLEARANCE_MEMORY_TICKS: u32 = 30;
+
 /// Who flies the camera from the keyboard and mouse (`setControls`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Controls {
@@ -425,6 +442,10 @@ pub struct Api {
     ready: bool,
     controls: Controls,
     flight: Option<FlightInput>,
+    clearance: Option<SurfaceClearance>,
+    /// The frame and surface height the clearance last read, and the
+    /// ticks since ([`CLEARANCE_MEMORY_TICKS`]).
+    clearance_read: Option<(u64, f64, u32)>,
     fov_deg: f64,
     time: Option<Time>,
     system: Option<FrameSystem>,
@@ -456,6 +477,8 @@ impl Api {
             ready: false,
             controls: Controls::Builtin,
             flight: None,
+            clearance: None,
+            clearance_read: None,
             fov_deg: FIELD_OF_VIEW_Y.to_degrees(),
             time: None,
             system: None,
@@ -634,6 +657,72 @@ impl Api {
     /// replaced; `None` clears it. Works in both control modes.
     pub fn set_flight_input(&mut self, input: Option<FlightInput>) {
         self.flight = input;
+    }
+
+    /// `setSurfaceClearance`: the clearance the camera keeps above the
+    /// drawn base surface of its frame from the next tick on; `None` (the
+    /// default) keeps none. Fails for a height that is not finite or is
+    /// negative.
+    pub fn set_surface_clearance(&mut self, clearance: Option<SurfaceClearance>) -> ApiResult<()> {
+        self.live()?;
+        if let Some(c) = clearance {
+            if !c.meters.is_finite() || c.meters < 0.0 {
+                return error(format!(
+                    "the clearance {} is not a height of 0 m or more",
+                    c.meters
+                ));
+            }
+        }
+        self.clearance = clearance;
+        self.clearance_read = None;
+        Ok(())
+    }
+
+    /// The clearance set (`setSurfaceClearance`).
+    pub fn surface_clearance(&self) -> Option<SurfaceClearance> {
+        self.clearance
+    }
+
+    /// The loop's side of `setSurfaceClearance`: after the camera has
+    /// flown this tick and before the tick is drawn, moves `camera` along
+    /// the normal of its frame's reference shape to the clearance above
+    /// the drawn base surface under it: up when it is lower, and down too
+    /// with `hold`. So no picture shows the camera closer to the surface,
+    /// whatever its speed. The surface is the last tick's picture; where
+    /// that holds no tile under the camera, the height last read in the
+    /// frame stands in for [`CLEARANCE_MEMORY_TICKS`] ticks, and after
+    /// that the camera is left alone.
+    pub fn keep_clearance(&mut self, camera: &mut Camera) {
+        let Some(c) = self.clearance else {
+            return;
+        };
+        let p = camera.position;
+        let p = [p.x, p.y, p.z];
+        let over = self.picture.over_surface(camera.frame_id, p);
+        let (height, normal, surface) = match (over, self.clearance_read) {
+            (Some(o), _) => {
+                self.clearance_read = Some((camera.frame_id, o.surface, 0));
+                (o.height, o.normal, o.surface)
+            }
+            (None, Some((frame, surface, ticks)))
+                if frame == camera.frame_id && ticks < CLEARANCE_MEMORY_TICKS =>
+            {
+                self.clearance_read = Some((frame, surface, ticks + 1));
+                let Some((height, normal)) = self.picture.over_shape(frame, p) else {
+                    return;
+                };
+                (height, normal, surface)
+            }
+            _ => {
+                self.clearance_read = None;
+                return;
+            }
+        };
+        let lift = surface + c.meters - height;
+        if lift > 0.0 || (c.hold && lift < 0.0) {
+            camera.position =
+                camera.position + Vec3::new(normal[0], normal[1], normal[2]).scale(lift);
+        }
     }
 
     /// `setSpeed`: the set flight speed, clamped to [`SPEED_LIMITS`].

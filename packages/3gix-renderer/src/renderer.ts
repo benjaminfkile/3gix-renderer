@@ -16,6 +16,7 @@ import type {
     MeshMode,
     Pose,
     SetCameraOptions,
+    SurfaceClearanceOptions,
     SheetTop,
     Projection,
     RaycastHit,
@@ -124,6 +125,17 @@ export class Renderer {
     /** `setFlightInput(input | null)`: the free camera's held input; null clears it. */
     setFlightInput(input: FlightInput | null): void {
         this.inner.setFlightInput(input);
+    }
+
+    /**
+     * `setSurfaceClearance(meters | null, { hold })`: the clearance the
+     * camera keeps above the drawn base surface of its frame, applied in the
+     * tick that moves it, so no picture shows it closer. Without `hold` the
+     * camera is only stopped there; with it the camera is held at exactly
+     * that height. Null (the default) keeps none.
+     */
+    setSurfaceClearance(meters: number | null, options: SurfaceClearanceOptions = {}): void {
+        this.inner.setSurfaceClearance(meters, options);
     }
 
     /** `setSpeed(mps)`: the set flight speed. */
