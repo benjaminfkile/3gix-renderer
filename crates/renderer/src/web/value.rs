@@ -119,9 +119,9 @@ pub fn ride(options: &JsValue) -> Result<bool, JsValue> {
     Ok(get(options, "ride")?.is_truthy())
 }
 
-/// The clearance of `setSurfaceClearance(meters, { hold })`: `None` for a
-/// null or undefined `meters`; `hold` false for null, undefined, or a
-/// missing field.
+/// The clearance of `setSurfaceClearance(meters, { hold, solidSheets })`:
+/// `None` for a null or undefined `meters`; `hold` and `solidSheets`
+/// false for null, undefined, or a missing field.
 pub fn surface_clearance(
     meters: &JsValue,
     options: &JsValue,
@@ -132,8 +132,12 @@ pub fn surface_clearance(
     let Some(meters) = meters.as_f64() else {
         return Err(JsValue::from_str("the clearance is not a number"));
     };
-    let hold = !(options.is_null() || options.is_undefined()) && get(options, "hold")?.is_truthy();
-    Ok(Some(crate::api::SurfaceClearance { meters, hold }))
+    let given = !(options.is_null() || options.is_undefined());
+    Ok(Some(crate::api::SurfaceClearance {
+        meters,
+        hold: given && get(options, "hold")?.is_truthy(),
+        solid_sheets: given && get(options, "solidSheets")?.is_truthy(),
+    }))
 }
 
 /// An exposure from `{ mode: "auto", biasStops }` or `{ mode: "fixed",

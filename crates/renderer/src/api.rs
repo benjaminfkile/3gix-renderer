@@ -100,6 +100,10 @@ pub struct SurfaceClearance {
     /// The camera is held at exactly that height: brought down to it as
     /// well as lifted to it. Without it the camera is only stopped there.
     pub hold: bool,
+    /// A shown sheet in the solid state counts as the surface where its
+    /// top lies over the base: the clearance is kept above that top. A
+    /// sheet in the fluid state never counts.
+    pub solid_sheets: bool,
 }
 
 /// Ticks a clearance keeps the last surface height it read while no
@@ -698,7 +702,9 @@ impl Api {
         };
         let p = camera.position;
         let p = [p.x, p.y, p.z];
-        let over = self.picture.over_surface(camera.frame_id, p);
+        let over = self
+            .picture
+            .over_surface(camera.frame_id, p, c.solid_sheets);
         let (height, normal, surface) = match (over, self.clearance_read) {
             (Some(o), _) => {
                 self.clearance_read = Some((camera.frame_id, o.surface, 0));

@@ -503,7 +503,8 @@ pub struct OverSurface {
     pub normal: [f64; 3],
     /// The drawn base surface's height above the reference shape where
     /// that normal meets the shape ([`Picture::surface_height`] along the
-    /// direction to that point), meters.
+    /// direction to that point), meters; with solid sheets counted, the
+    /// top of the highest solid sheet drawn there when it is higher.
     pub surface: f64,
 }
 
@@ -525,11 +526,28 @@ impl Picture {
 
     /// How `position` (frame coordinates) stands over the drawn base
     /// surface of `frame_id`: `None` when the frame has no surface tile
-    /// drawn under it.
-    pub fn over_surface(&self, frame_id: u64, position: [f64; 3]) -> Option<OverSurface> {
+    /// drawn under it. With `solid_sheets` the surface is the top of the
+    /// highest shown sheet in the solid state drawn there
+    /// ([`Picture::sheet_top`]) where one lies over the base; a sheet in
+    /// the fluid state never counts.
+    pub fn over_surface(
+        &self,
+        frame_id: u64,
+        position: [f64; 3],
+        solid_sheets: bool,
+    ) -> Option<OverSurface> {
         let (height, normal) = self.over_shape(frame_id, position)?;
         let foot: [f64; 3] = std::array::from_fn(|k| position[k] - height * normal[k]);
-        let surface = self.surface_height(frame_id, foot)?.height;
+        let mut surface = self.surface_height(frame_id, foot)?.height;
+        if solid_sheets {
+            for layer in &self.layers {
+                if let Some(top) = self.sheet_top(frame_id, layer, foot) {
+                    if top.state == State::Solid {
+                        surface = surface.max(top.height);
+                    }
+                }
+            }
+        }
         Some(OverSurface {
             height,
             normal,
@@ -1121,22 +1139,37 @@ mod tests {
 
     #[test]
     fn a_point_is_placed_over_the_drawn_base_along_the_shape_normal() {
-        // The base steps from 0 m to 100 m at column 40, under a sheet.
-        let t = draw(sheet_tile(key(), SheetShape::Level(40.0)), 40, 100.0);
+        // The base steps from 0 m to 100 m at column 40, under a sheet
+        // whose top is at 40 m.
+        let under = |state: State| {
+            let mut st = sheet_tile(key(), SheetShape::Level(40.0));
+            st.state = state;
+            draw(st, 40, 100.0)
+        };
+        let t = under(State::Solid);
         for (i, base) in [(20, 0.0), (55, 100.0)] {
             let (_, n, camera) = over(&t, i, 32);
             let p = picture(vec![t.clone()], camera);
-            let o = p.over_surface(FRAME, camera).expect("a tile under it");
+            let o = p
+                .over_surface(FRAME, camera, false)
+                .expect("a tile under it");
             close(o.height, 1000.0, 1e-6, "height over the shape");
             close(o.surface, base, 1e-3, "the base, not the sheet");
             for (got, want) in o.normal.iter().zip(n) {
                 close(*got, want, 1e-9, "normal");
             }
+            // With solid sheets counted: the sheet's top where it lies
+            // over the base, in the solid state only.
+            let o = p.over_surface(FRAME, camera, true).unwrap();
+            close(o.surface, base.max(40.0), 1e-3, "the solid sheet's top");
+            let fluid = picture(vec![under(State::Fluid)], camera);
+            let o = fluid.over_surface(FRAME, camera, true).unwrap();
+            close(o.surface, base, 1e-3, "a fluid sheet never counts");
         }
         let (_, _, camera) = over(&t, 20, 32);
         let p = picture(vec![t], camera);
-        assert_eq!(p.over_surface(FRAME, camera.map(|x| -x)), None);
-        assert_eq!(p.over_surface(FRAME + 1, camera), None);
+        assert_eq!(p.over_surface(FRAME, camera.map(|x| -x), false), None);
+        assert_eq!(p.over_surface(FRAME + 1, camera, true), None);
     }
 
     /// `setSurfaceClearance`: a camera lower than the clearance over the
@@ -1176,6 +1209,7 @@ mod tests {
         let stop = SurfaceClearance {
             meters: 2.0,
             hold: false,
+            solid_sheets: false,
         };
         api.set_surface_clearance(Some(stop)).unwrap();
         for (from, to) in [

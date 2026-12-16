@@ -18,6 +18,8 @@ export interface SetCameraOptions {
 export interface SurfaceClearanceOptions {
     /** The camera is held at exactly the clearance, brought down to it as well as lifted (default false: only stopped there). */
     hold?: boolean;
+    /** The top of a shown sheet in the solid state counts as the surface where it lies over the base (default false: the base only). A fluid sheet never counts. */
+    solidSheets?: boolean;
 }
 
 export interface Pose {

@@ -128,11 +128,13 @@ export class Renderer {
     }
 
     /**
-     * `setSurfaceClearance(meters | null, { hold })`: the clearance the
-     * camera keeps above the drawn base surface of its frame, applied in the
-     * tick that moves it, so no picture shows it closer. Without `hold` the
-     * camera is only stopped there; with it the camera is held at exactly
-     * that height. Null (the default) keeps none.
+     * `setSurfaceClearance(meters | null, { hold, solidSheets })`: the
+     * clearance the camera keeps above the drawn base surface of its frame,
+     * applied in the tick that moves it, so no picture shows it closer.
+     * Without `hold` the camera is only stopped there; with it the camera is
+     * held at exactly that height. With `solidSheets` the top of a shown
+     * sheet in the solid state counts as the surface where it lies over the
+     * base; a fluid sheet never does. Null (the default) keeps none.
      */
     setSurfaceClearance(meters: number | null, options: SurfaceClearanceOptions = {}): void {
         this.inner.setSurfaceClearance(meters, options);
