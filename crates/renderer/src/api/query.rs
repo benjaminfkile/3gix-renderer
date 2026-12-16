@@ -1129,8 +1129,8 @@ mod tests {
             let o = p.over_surface(FRAME, camera).expect("a tile under it");
             close(o.height, 1000.0, 1e-6, "height over the shape");
             close(o.surface, base, 1e-3, "the base, not the sheet");
-            for k in 0..3 {
-                close(o.normal[k], n[k], 1e-9, "normal");
+            for (got, want) in o.normal.iter().zip(n) {
+                close(*got, want, 1e-9, "normal");
             }
         }
         let (_, _, camera) = over(&t, 20, 32);
