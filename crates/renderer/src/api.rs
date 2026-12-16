@@ -994,6 +994,16 @@ impl Api {
             match command {
                 Command::SetCamera(p, ride) => {
                     let [x, y, z, w] = p.orientation;
+                    // The current flight speed is not part of the pose: it
+                    // keeps its ratio to the set speed, so a boost that is
+                    // building up or held is not cut back to the set speed
+                    // by a pose written every tick (a look, a clearance).
+                    let glide = if camera.speed > 0.0 && camera.cruise > 0.0 {
+                        camera.cruise / camera.speed
+                    } else {
+                        1.0
+                    };
+                    let (lo, hi) = SPEED_LIMITS;
                     *camera = Camera {
                         frame_id: p.frame_id,
                         position: Vec3::new(p.position[0], p.position[1], p.position[2]),
@@ -1001,7 +1011,7 @@ impl Api {
                             .normalized()
                             .unwrap_or(Quat::identity()),
                         speed: p.speed,
-                        cruise: p.speed,
+                        cruise: (p.speed * glide).clamp(lo, hi),
                         fov_y: camera.fov_y,
                     };
                     *spawner = Spawner::default();
@@ -1201,5 +1211,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `setCamera` every tick (an application that looks by writing the
+    /// pose) leaves a held boost alone: the current flight speed keeps its
+    /// ratio to the set speed, and follows the set speed when the pose
+    /// changes it.
+    #[test]
+    fn set_camera_keeps_the_boost_of_the_current_flight_speed() {
+        let now = EPOCH + 1.0e6;
+        let mut sim = Simulation::at_now(system(), Seconds::new(now));
+        let mut camera = Camera::home(sim.system());
+        let mut api = Api::new(sim.system().tree(), &camera);
+        let mut spawner = Spawner::default();
+        let mut keys = Keys::new(None);
+        let boost = crate::camera::FlightInput {
+            boost: true,
+            ..Default::default()
+        };
+        let pose = |speed: f64| Pose {
+            frame_id: 2,
+            position: [7.0e6, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            speed,
+        };
+        for _ in 0..300 {
+            api.set_camera(pose(100.0), true).unwrap();
+            api.begin_tick(Target {
+                sim: &mut sim,
+                camera: &mut camera,
+                spawner: &mut spawner,
+                keys: &mut keys,
+            });
+            camera.fly(&boost, 1.0 / 60.0);
+        }
+        let full = 100.0 * crate::camera::BOOST_FACTOR;
+        assert!(
+            (camera.cruise / full - 1.0).abs() < 1e-2,
+            "boost reached under a pose every tick: {}",
+            camera.cruise
+        );
+        assert_eq!(camera.speed, 100.0);
+        // A pose with another set speed: the same ratio of it.
+        api.set_camera(pose(5.0), true).unwrap();
+        api.begin_tick(Target {
+            sim: &mut sim,
+            camera: &mut camera,
+            spawner: &mut spawner,
+            keys: &mut keys,
+        });
+        assert_eq!(camera.speed, 5.0);
+        let full = 5.0 * crate::camera::BOOST_FACTOR;
+        assert!(
+            (camera.cruise / full - 1.0).abs() < 1e-2,
+            "{}",
+            camera.cruise
+        );
     }
 }
