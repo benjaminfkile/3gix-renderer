@@ -1209,10 +1209,14 @@ impl World {
         self.enforce_budget(true);
     }
 
-    /// For every frame with a drawn mesh, the distance from `camera` to
-    /// the nearest of their bounding boxes, meters: how far the light from
-    /// that frame's nearest matter travels ([`crate::seen::Seen::retarded_near`]).
-    /// A camera inside a box is at 0.
+    /// For every frame with a drawn mesh or a drawn surface tile, the
+    /// distance from `camera` to the nearest of their bounding boxes,
+    /// meters: how far the light from that frame's nearest matter travels
+    /// ([`crate::seen::Seen::retarded_near`]). A camera inside a box is at
+    /// 0. The tiles are those of the latest selection: a frame whose first
+    /// tiles are not drawn yet has no distance for a tick, and a tile's
+    /// distance changes the frame's seen place by that distance times the
+    /// frame's speed over the speed of light.
     pub fn matter_distances(&self, system: &FrameSystem, camera: &Camera) -> BTreeMap<u64, f64> {
         let mut out: BTreeMap<u64, f64> = BTreeMap::new();
         let mut cams: BTreeMap<u64, Vec3> = BTreeMap::new();
@@ -1232,6 +1236,21 @@ impl World {
             )
             .length();
             let v = out.entry(key.frame_id).or_insert(d);
+            *v = v.min(d);
+        }
+        // A frame drawn from surface tiles: without these a camera
+        // standing on it would see it with the light time of its origin,
+        // drawn where it was that long ago.
+        for t in self.surfaces.drawn() {
+            let frame = t.geometry.key.frame_id;
+            if system.tree().get(frame).is_none() {
+                continue;
+            }
+            let cam = *cams
+                .entry(frame)
+                .or_insert_with(|| crate::stream::camera_in_frame(system, camera, frame));
+            let d = crate::tiles::box_distance([cam.x, cam.y, cam.z], t.geometry.drawn_bounds());
+            let v = out.entry(frame).or_insert(d);
             *v = v.min(d);
         }
         out
@@ -2253,6 +2272,34 @@ mod tests {
             world.complete_surface_build(req.key, outcome);
         }
         keys
+    }
+
+    /// A frame drawn from surface tiles has a matter distance: the camera
+    /// to its nearest drawn tile, not to the frame origin. Without it the
+    /// frame is seen with the light time of its origin, and a frame that
+    /// moves is drawn that long behind where a camera standing on it is.
+    #[test]
+    fn a_frame_drawn_from_surface_tiles_has_a_matter_distance() {
+        let rig = surface_rig();
+        let mut world = World::new(0);
+        assert!(world.matter_distances(&rig.system, &rig.camera).is_empty());
+        let mut now = 0.0;
+        for _ in 0..200 {
+            now += 1.0 / 60.0;
+            surface_frame(&mut world, &rig, now);
+        }
+        let drawn = world.surfaces().drawn();
+        assert!(!drawn.is_empty());
+        let nearest = (drawn.iter())
+            .map(|t| crate::tiles::box_distance(rig.cam, t.geometry.drawn_bounds()))
+            .fold(f64::INFINITY, f64::min);
+        let near = world.matter_distances(&rig.system, &rig.camera);
+        assert_eq!(near.get(&rig.camera.frame_id).copied(), Some(nearest));
+        let to_origin = rig.camera.position.length();
+        assert!(
+            nearest < 1e-2 * to_origin,
+            "{nearest} m to the tiles, {to_origin} m to the origin"
+        );
     }
 
     #[test]
