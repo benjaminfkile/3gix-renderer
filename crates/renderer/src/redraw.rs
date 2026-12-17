@@ -26,6 +26,10 @@
 //! - a light seen from a drawn item turned by [`LIGHT_TURN`] radians or
 //!   more, or any intensity, radiance, or weight changed by
 //!   [`RELATIVE_CHANGE`] or more of itself;
+//! - the share `V` of a light's disc that matter leaves seen
+//!   (`rendering.md` section 9 item 3) can have changed by
+//!   [`RELATIVE_CHANGE`] at what it lights, as a change of the light's
+//!   intensity by that share would be drawn ([`shade_changed`]);
 //! - the overlay text changed and [`OVERLAY_SECONDS`] passed since the last
 //!   draw (it shows clocks and counters that tick all the time);
 //! - the automatic exposure is still adapting: after a draw for a change,
@@ -307,6 +311,47 @@ fn light_turned(
     cos.clamp(-1.0, 1.0).acos() >= LIGHT_TURN
 }
 
+/// Whether what blocks light changed enough to change some `V` by
+/// [`RELATIVE_CHANGE`] (module docs): another set of frames or matter, other
+/// tests per lit frame, another disc radius, or a turn that moves an edge
+/// across a disc by that share. At an edge, `V` changes with the offset
+/// `x` of the edge across the disc (in disc radii) at most as
+/// `dV/dx = 2 / pi`, and a turn of `t` radians of the light against the
+/// lit frame's own axes, or of the angle at the lit frame between the
+/// light and a frame between, moves `x` by at most `t / alpha`, `alpha` the
+/// disc's angular radius. So a turn of `(pi / 2) alpha RELATIVE_CHANGE` or
+/// more is drawn.
+fn shade_changed(a: &crate::blockers::SceneShade, b: &crate::blockers::SceneShade) -> bool {
+    if a.blockers.len() != b.blockers.len()
+        || (a.blockers.iter().zip(&b.blockers)).any(|(x, y)| !Arc::ptr_eq(&x.matter, &y.matter))
+        || (a.radii.iter().zip(&b.radii)).any(|(&x, &y)| relative_change(x, y))
+        || a.frames.len() != b.frames.len()
+    {
+        return true;
+    }
+    for ((fa, sa), (fb, sb)) in a.frames.iter().zip(&b.frames) {
+        if fa != fb || sa.masks != sb.masks {
+            return true;
+        }
+        for l in 0..sa.masks.len() {
+            if sb.masks[l] == 0 {
+                continue;
+            }
+            let alpha = sa.alpha[l].min(sb.alpha[l]);
+            let turn = std::f64::consts::FRAC_PI_2 * alpha * RELATIVE_CHANGE;
+            let (u, w) = (sa.own[l], sb.own[l]);
+            let cos = (u[0] * w[0] + u[1] * w[1] + u[2] * w[2]).clamp(-1.0, 1.0);
+            if cos.acos() >= turn {
+                return true;
+            }
+            if (sa.between[l].iter().zip(&sb.between[l])).any(|(x, y)| (x - y).abs() >= turn) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether `next` differs visibly from `prev` (module docs).
 pub fn scene_changed(prev: &Scene, next: &Scene, focal: f64) -> bool {
     change_reason(prev, next, focal).is_some()
@@ -326,6 +371,9 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
         || prev.lines.len() != next.lines.len()
     {
         return Some("set");
+    }
+    if shade_changed(&prev.shade, &next.shade) {
+        return Some("shade");
     }
     let (ma, mb) = (&prev.view_rotation, &next.view_rotation);
     let near = f64::from(next.near.min(prev.near)).max(1e-3);
@@ -505,6 +553,7 @@ mod tests {
             near: 1.0,
             fov_y: 1.0,
             inside: None,
+            shade: Default::default(),
         }
     }
 

@@ -46,6 +46,7 @@
 
 use super::overlay::{MARGIN_PX, TEXT_COLOR, TEXT_PX};
 use super::scene::Scene;
+use crate::blockers::{CoarseShape, SceneShade, MAX_BLOCKERS};
 use crate::extract::SurfaceMesh;
 use crate::light::{EmissionTable, EMISSION_TABLE_WIDTH, MAX_LIGHTS};
 use crate::render::scene::MeshMode;
@@ -329,6 +330,22 @@ struct SurfaceGlobals {
     /// x: the pre-exposure.
     params: [f32; 4],
     lights: [LightGpu; MAX_LIGHTS],
+    blockers: [BlockerGpu; MAX_BLOCKERS],
+}
+
+/// One frame's coarse matter placed for the shadow test, as
+/// `shaders/surface.wgsl` reads it (`Blocker` there, [`crate::blockers`]).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct BlockerGpu {
+    origin: [f32; 4],
+    ax: [f32; 4],
+    ay: [f32; 4],
+    az: [f32; 4],
+    ball: [f32; 4],
+    shape: [f32; 4],
+    spacing: [f32; 4],
+    at: [u32; 4],
 }
 
 #[repr(C)]
@@ -340,6 +357,9 @@ struct ModelGpu {
     lights: [[f32; 4]; MAX_LIGHTS],
     /// Surface tiles: morph start and end distances, meters.
     morph: [f32; 4],
+    /// Per light, the bits of [`SurfaceGlobals::blockers`] its points
+    /// test against.
+    shade: [[u32; 4]; 2],
 }
 
 /// One vertex of a surface tile as the GPU reads it (`crate::tiles`).
@@ -600,6 +620,12 @@ pub struct Renderer {
     surface_globals: wgpu::Buffer,
     surface_layout: wgpu::BindGroupLayout,
     surface_bind: wgpu::BindGroup,
+    /// The frames' coarse matter one after another ([`crate::blockers`]),
+    /// at least 16 bytes.
+    blocker_data: wgpu::Buffer,
+    /// What [`Gpu::blocker_data`] holds: each frame's matter (the
+    /// allocation) and its first value.
+    blocker_held: Vec<(usize, u32)>,
     model_layout: wgpu::BindGroupLayout,
     models: wgpu::Buffer,
     model_bind: wgpu::BindGroup,
@@ -766,6 +792,18 @@ fn texture_2d(
         usage,
         view_formats: &[],
     })
+}
+
+/// The bits of the blockers each light's points of `frame` test against,
+/// four lights to a vector ([`ModelGpu::shade`]).
+fn shade_masks(shade: &SceneShade, frame: u64) -> [[u32; 4]; 2] {
+    let mut out = [[0; 4]; 2];
+    if let Some(f) = shade.frames.get(&frame) {
+        for (i, m) in f.masks.iter().enumerate() {
+            out[i / 4][i % 4] = *m;
+        }
+    }
+    out
 }
 
 fn uniform_entry(
@@ -993,6 +1031,16 @@ impl Renderer {
                     false,
                 ),
                 float_texture_entry(1, wgpu::ShaderStages::VERTEX),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1004,8 +1052,14 @@ impl Renderer {
             )],
         });
         let emission_tex = emission_texture(device, 1);
-        let surface_bind =
-            Self::surface_bind_group(device, &surface_layout, &surface_globals, &emission_tex);
+        let blocker_data = Self::blocker_buffer(device, &[0.0; 4]);
+        let surface_bind = Self::surface_bind_group(
+            device,
+            &surface_layout,
+            &surface_globals,
+            &emission_tex,
+            &blocker_data,
+        );
         let models = Self::model_buffer(device, 64);
         let model_bind = Self::model_bind_group(device, &model_layout, &models);
         let surface_pipeline_layout =
@@ -1715,6 +1769,8 @@ impl Renderer {
             surface_globals,
             surface_layout,
             surface_bind,
+            blocker_data,
+            blocker_held: Vec::new(),
             model_layout,
             models,
             model_bind,
@@ -1782,6 +1838,7 @@ impl Renderer {
         layout: &wgpu::BindGroupLayout,
         globals: &wgpu::Buffer,
         emission: &wgpu::Texture,
+        blockers: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let view = emission.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1796,8 +1853,84 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: blockers.as_entire_binding(),
+                },
             ],
         })
+    }
+
+    /// A storage buffer holding `values`.
+    fn blocker_buffer(device: &wgpu::Device, values: &[f32]) -> wgpu::Buffer {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("blockers"),
+            contents: bytemuck::cast_slice(values),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
+
+    /// Puts the coarse matter of `shade`'s blockers in the storage buffer
+    /// when it is not what the buffer holds, and returns the blockers as
+    /// the shader reads them.
+    fn sync_blockers(&mut self, shade: &SceneShade) -> [BlockerGpu; MAX_BLOCKERS] {
+        let mut held = Vec::with_capacity(shade.blockers.len());
+        let mut first = 0u32;
+        for b in &shade.blockers {
+            held.push((std::sync::Arc::as_ptr(&b.matter) as usize, first));
+            first += b.matter.data.len() as u32;
+        }
+        if held != self.blocker_held {
+            let mut values = Vec::with_capacity(first as usize + 4);
+            for b in &shade.blockers {
+                values.extend_from_slice(&b.matter.data);
+            }
+            values.resize(values.len().max(4), 0.0);
+            self.blocker_data = Self::blocker_buffer(&self.device, &values);
+            self.surface_bind = Self::surface_bind_group(
+                &self.device,
+                &self.surface_layout,
+                &self.surface_globals,
+                &self.emission_texture,
+                &self.blocker_data,
+            );
+            self.blocker_held = held.clone();
+        }
+        let mut out = [BlockerGpu::zeroed(); MAX_BLOCKERS];
+        for ((slot, b), (_, first)) in out.iter_mut().zip(&shade.blockers).zip(&held) {
+            let r = b.rotation;
+            let (center, radius) = b.ball();
+            let f = |v: f64| v as f32;
+            let (kind, shape, skip, per_edge) = match &b.matter.shape {
+                CoarseShape::Tops {
+                    radius_xy,
+                    radius_z,
+                    ..
+                } => (1.0, [f(*radius_xy), f(*radius_z), 0.0, 0.0], 0.0, 0),
+                CoarseShape::Cell {
+                    origin, edge, n, ..
+                } => {
+                    let step = edge / *n as f64;
+                    (
+                        2.0,
+                        [f(origin[0]), f(origin[1]), f(origin[2]), f(0.5 * step)],
+                        f(step),
+                        2 * *n as u32 + 3,
+                    )
+                }
+            };
+            *slot = BlockerGpu {
+                origin: [f(b.origin[0]), f(b.origin[1]), f(b.origin[2]), kind],
+                ax: [f(r[0][0]), f(r[0][1]), f(r[0][2]), 0.0],
+                ay: [f(r[1][0]), f(r[1][1]), f(r[1][2]), 0.0],
+                az: [f(r[2][0]), f(r[2][1]), f(r[2][2]), 0.0],
+                ball: [f(center[0]), f(center[1]), f(center[2]), f(radius)],
+                shape,
+                spacing: [f(b.matter.spacing()), skip, f(b.matter.resolution()), 0.0],
+                at: [*first, per_edge, 0, 0],
+            };
+        }
+        out
     }
 
     fn model_buffer(device: &wgpu::Device, draws: u64) -> wgpu::Buffer {
@@ -2498,6 +2631,7 @@ impl Renderer {
                 &self.surface_layout,
                 &self.surface_globals,
                 &self.emission_texture,
+                &self.blocker_data,
             );
         }
         let mut texels = self.emission.texels().to_vec();
@@ -2553,15 +2687,17 @@ impl Renderer {
         // Surfaces: lights, meshes, model transforms.
         let mut lights = [LightGpu::zeroed(); MAX_LIGHTS];
         let light_count = scene.lights.len().min(MAX_LIGHTS);
-        for (slot, l) in lights.iter_mut().zip(&scene.lights) {
-            slot.position = [l.position[0], l.position[1], l.position[2], 0.0];
+        for ((slot, l), radius) in lights.iter_mut().zip(&scene.lights).zip(scene.shade.radii) {
+            slot.position = [l.position[0], l.position[1], l.position[2], radius as f32];
             slot.intensity = [l.intensity[0], l.intensity[1], l.intensity[2], 0.0];
         }
+        let blockers = self.sync_blockers(&scene.shade);
         let surface_globals = SurfaceGlobals {
             view_proj,
             counts: [light_count as u32, 0, 0, 0],
             params: [pre, 0.0, 0.0, 0.0],
             lights,
+            blockers,
         };
         self.queue.write_buffer(
             &self.surface_globals,
@@ -2668,6 +2804,7 @@ impl Renderer {
                 offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
                 lights: draw.lights.map(|p| [p[0], p[1], p[2], 0.0]),
                 morph: [0.0; 4],
+                shade: shade_masks(&scene.shade, draw.mesh.key.frame_id),
             };
             let at = i * MODEL_STRIDE as usize;
             model_bytes[at..at + std::mem::size_of::<ModelGpu>()]
@@ -2690,6 +2827,7 @@ impl Renderer {
                 offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
                 lights: draw.lights.map(|p| [p[0], p[1], p[2], 0.0]),
                 morph: [morph[0], morph[1], 0.0, 0.0],
+                shade: shade_masks(&scene.shade, draw.tile.geometry.key.frame_id),
             };
             let at = (first_tile + i) * MODEL_STRIDE as usize;
             model_bytes[at..at + std::mem::size_of::<ModelGpu>()]

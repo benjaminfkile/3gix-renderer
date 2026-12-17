@@ -128,6 +128,7 @@ static ALLOCATOR: ProgramAllocator = PROGRAM_ALLOCATOR;
 pub mod agitation;
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]
 pub mod api;
+pub mod blockers;
 pub mod budget;
 pub mod camera;
 pub mod check_tasks;

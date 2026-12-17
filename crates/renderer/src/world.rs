@@ -100,6 +100,9 @@ pub struct DrawList {
     /// by frame id ([`crate::farfield::FarFrame::tile_weight`]); frames not
     /// listed draw their tiles at weight 1.
     pub tile_weights: BTreeMap<u64, f32>,
+    /// Every frame's coarse matter, the balls around the frames' depth-0
+    /// cubes, and the lights' disc radii ([`crate::blockers`]).
+    pub coarse: crate::blockers::Coarse,
 }
 
 impl DrawList {
@@ -208,6 +211,10 @@ pub const PACE_LIMIT_SECONDS: f64 = 1.0;
 pub struct World {
     /// Surface tiles of frames that have them (`crate::tiles`).
     surfaces: crate::tiles::Surfaces,
+    /// Each frame's coarse matter ([`crate::blockers`]) with what it was
+    /// built from (the addresses of the depth-0 cell, or of the level-0
+    /// tiles and sheets), built again only when that changes.
+    coarse: BTreeMap<u64, (Vec<usize>, Option<Arc<crate::blockers::CoarseMatter>>)>,
     /// The set drawn now ([`Shown`]); `None` until the first selection
     /// whose cells are all extracted.
     shown: Option<Shown>,
@@ -281,6 +288,7 @@ impl World {
     pub fn new(threads: usize) -> World {
         World {
             surfaces: crate::tiles::Surfaces::new(),
+            coarse: BTreeMap::new(),
             shown: None,
             shown_switches: 0,
             layer_view: crate::layers::LayerView::default(),
@@ -1519,6 +1527,7 @@ impl World {
         }
         let merged = merge_frame_emitters(emitters.iter().map(|(f, e)| (*f, *e)));
         let lights = strongest_lights(&merged, system, camera);
+        let coarse = self.coarse_matter(system, &lights);
         let mut frame_lights = BTreeMap::new();
         // Taken for the draw: the closures below borrow the world.
         let shifts = std::mem::take(&mut self.emitter_shifts);
@@ -1637,7 +1646,79 @@ impl World {
             sprites,
             cell_weights,
             tile_weights,
+            coarse,
         }
+    }
+
+    /// Every frame's coarse matter, the balls around the frames' depth-0
+    /// cubes, and the disc radius of each of `lights`
+    /// ([`crate::farfield::matter_radius`] of its frame's depth-0 cell),
+    /// each frame's matter built again only when what it is made of
+    /// changed.
+    fn coarse_matter(
+        &mut self,
+        system: &gx_core::frames::FrameSystem,
+        lights: &[PointLight],
+    ) -> crate::blockers::Coarse {
+        use crate::blockers::CoarseMatter;
+        let mut out = crate::blockers::Coarse::default();
+        let mut seen_frames = Vec::new();
+        for f in system.tree().frames() {
+            let frame = f.frame_id;
+            let section = match self.cache.state(&depth_zero_key(frame)) {
+                Some(CellState::Ready(cell)) => Some(Arc::clone(&cell.section)),
+                _ => None,
+            };
+            if let Some(s) = &section {
+                let o = s.origin();
+                let half = 0.5 * s.edge().value();
+                out.balls.insert(
+                    frame,
+                    ([o.x + half, o.y + half, o.z + half], half * 3f64.sqrt()),
+                );
+            }
+            let surface = self.surfaces.has_surface(frame);
+            let signature = if surface {
+                self.surfaces.coarse_signature(frame)
+            } else {
+                section.iter().map(|s| Arc::as_ptr(s) as usize).collect()
+            };
+            if signature.is_empty() {
+                continue;
+            }
+            seen_frames.push(frame);
+            let held = self.coarse.get(&frame).filter(|(k, _)| *k == signature);
+            let matter = match held {
+                Some((_, m)) => m.clone(),
+                None => {
+                    let built = if surface {
+                        self.surfaces.shape(frame).and_then(|shape| {
+                            CoarseMatter::tops(
+                                frame,
+                                shape.radius_xy,
+                                shape.radius_z,
+                                &self.surfaces.coarse_tops(frame),
+                            )
+                        })
+                    } else {
+                        section.and_then(|s| CoarseMatter::cell(frame, s))
+                    }
+                    .map(Arc::new);
+                    self.coarse.insert(frame, (signature, built.clone()));
+                    built
+                }
+            };
+            out.matter.extend(matter);
+        }
+        self.coarse.retain(|f, _| seen_frames.contains(f));
+        out.matter.sort_by_key(|m| m.frame_id);
+        out.radii = (lights.iter())
+            .map(|l| match self.cache.state(&depth_zero_key(l.frame_id)) {
+                Some(CellState::Ready(cell)) => crate::farfield::matter_radius(&cell.section),
+                _ => 0.0,
+            })
+            .collect();
+        out
     }
 
     /// Whether the drawn selection's cells are all extracted for exactly
