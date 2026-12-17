@@ -294,22 +294,45 @@ is automatic:
    the exposure; counting either would drag the average toward black.
    It reads every second pixel in each direction, a quarter of the target:
    the average does not need every pixel.
+   Beside it, over the same pixels, it sums `ln(L)` of the photopic
+   luminance in candela per square meter (`rendering.md` section 10),
+   `L = 683 (0.1866761 R + 0.807495 G + 0.0737528 B)`: 683 lumens per watt
+   times each band's radiance times the mean of the CIE 1924 photopic
+   luminosity function over the band (`render::gpu::PHOTOPIC_BAND_MEANS`,
+   averaged by the trapezoid rule from the table at 10 nm steps).
 2. A second pass adds the block sums in a fixed order:
-   `Y_avg = exp(sum / count)`, the log-average luminance.
+   `Y_avg = exp(sum / count)`, the log-average luminance, and `L_avg` the
+   same way.
 3. The adapted luminance moves toward `Y_avg` in log space by
    `alpha = 1 - exp(-dt / 0.5 s)` each frame (`dt` is the wall-clock frame
-   time), so it settles with a 0.5 s time constant. Headless renders jump
-   straight to `Y_avg`, so one state always gives one image.
-4. The exposure is `0.18 * 2^bias / Y_adapted`: the log-average maps to
-   middle grey, and the user bias (`+` and `-`, half a stop per press,
-   between -16 and +16 stops) shifts it.
+   time), so it settles with a 0.5 s time constant; the adapted photopic
+   luminance `L_v` moves toward `L_avg` in the same way. Headless renders
+   jump straight to `Y_avg` and `L_avg`, so one state always gives one
+   image.
+4. The key is `0.18 K(L_v) / K(L_p)` for `L_v` below `L_p = 5 cd m^-2` and
+   `0.18` at and above it, with `K(L) = 1.03 - 2 / (2 + log10(L + 1))`
+   (Krawczyk, Myszkowski, and Seidel, 2005; `render::gpu::exposure_key`).
+   The picture is made for human viewers: a dark scene is shown darker, as
+   a person would see it, the darkest about 3.4 stops below a bright one
+   (the key is 0.0174 at `L_v = 0`, 0.0235 at 0.05, 0.0934 at 1). A scene
+   at or above `L_p` is exposed exactly as before.
+5. The exposure is `key * 2^bias / Y_adapted`: the log-average maps to the
+   key, and the user bias (`+` and `-`, half a stop per press, between -16
+   and +16 stops) shifts it.
+
+`tests/exposure.rs` checks the key the GPU used against the formula, that a
+scene a million times weaker is shown darker by the ratio of the keys, that
+a bright scene's exposure is the one of before to the last float step, the
+adaptation over time, and that one picture gives one exposure.
 
 ### Fixed exposure
 
 `--exposure-stops <s>` fixes the exposure and turns adaptation off. The
 number is in stops relative to a reference: the automatic exposure (bias 0)
 of a scene whose log-average luminance is exactly `Y_ref = 1 W m^-2 sr^-1`
-(`render::gpu::REFERENCE_LUMINANCE`). The exposure is then
+(`render::gpu::REFERENCE_LUMINANCE`; such a scene is far above `L_p`
+whatever its color, so its key is 0.18). A fixed exposure does not use the
+key of dark scenes. The exposure is then
 
 ```
 exposure = 0.18 * 2^s / Y_ref    (m^2 sr W^-1)

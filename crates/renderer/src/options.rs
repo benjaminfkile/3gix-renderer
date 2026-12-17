@@ -65,7 +65,8 @@ pub struct ViewOptions {
     /// origin.
     pub view_distance_scale: f64,
     /// `exposure-stops`: a fixed exposure, stops
-    /// ([`crate::render::gpu::fixed_exposure`]); `None` adapts.
+    /// ([`crate::render::gpu::fixed_exposure`]); `None` adapts, a dark
+    /// scene shown darker ([`crate::render::gpu::exposure_key`]).
     pub exposure_stops: Option<f64>,
     /// `mesh-mode`: how surface meshes are drawn at start.
     pub mesh_mode: MeshMode,

@@ -74,7 +74,7 @@ The renderer draws no text for consumers. Labels are the application's own eleme
 |---|---|
 | `layers()` | `[{ id, overlay, exclusive, kind, target, shown }]` for the build, `kind` `"plain"`, `"overlay"`, or `"sheet"` (`client-compute.md` section 2.2), `target` an overlay's sheet layer id or null (an overlay of the base surface, or any other layer), `shown` as currently applied. |
 | `setShown(layerId, bool)` | As the `L` chooser does now (`rendering.md` section 7 item 7). |
-| `setExposure({ mode: "auto", biasStops } \| { mode: "fixed", stops })` | As the exposure keys and `--exposure-stops`. |
+| `setExposure({ mode: "auto", biasStops } \| { mode: "fixed", stops })` | As the exposure keys and `--exposure-stops`. The automatic exposure shows a dark scene darker, as a person would see it (`docs/shading.md`, Exposure); a fixed one does not. |
 | `setHud(bool)` | The built-in text overlay on (default) or off. |
 | `setMeshMode("surfaces" \| "vertices" \| "edges")`, `setMaxFps(n \| null)` | As the options of the same names. |
 | `setComputeBudget(workers)` / `getComputeBudget()` | Module workers this client may run: 0 to the default (`cores - 2`, 3/4 workers, as now). 0 turns computing and uploading off: the client only streams what is already stored, and what is missing stays missing (drawn as the contract draws missing data). Takes effect without restarting; work in flight finishes or is dropped, never half uploaded. |
