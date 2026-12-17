@@ -26,7 +26,8 @@
 //!    (`fs_sheet_beneath`), and the full-screen pass of
 //!    `shaders/inside.wgsl` over the target;
 //! 4. the exposure compute passes of `shaders/exposure.wgsl`: log-average
-//!    luminance and adaptation;
+//!    luminance and adaptation, and the key of dark scenes
+//!    (`rendering.md` section 10, [`exposure_key`]);
 //! 5. the display pass into the color target (a window surface or the
 //!    offscreen texture of [`crate::render::headless`]): the tone-mapped
 //!    float target, then markers and lines tested against the surface
@@ -145,8 +146,9 @@ pub const ADAPTATION_SECONDS: f64 = 0.5;
 /// changes a fixed exposure.
 pub const EXPOSURE_STEP_STOPS: f64 = 0.5;
 
-/// Middle grey: the luminance the exposure maps the log-average (automatic)
-/// or the reference luminance (fixed) to, before the tone curve.
+/// Middle grey: the luminance the exposure maps the log-average (automatic,
+/// at and above [`PHOTOPIC_LUMINANCE`]; below it see [`exposure_key`]) or
+/// the reference luminance (fixed) to, before the tone curve.
 pub const EXPOSURE_KEY: f64 = 0.18;
 
 /// The luminance of the reference scene a fixed exposure is relative to,
@@ -162,6 +164,85 @@ pub const REFERENCE_LUMINANCE: f64 = 1.0;
 pub fn fixed_exposure(stops: f64) -> f64 {
     EXPOSURE_KEY * stops.exp2() / REFERENCE_LUMINANCE
 }
+
+/// Mean of the CIE photopic luminosity function `V` over each band of
+/// [`gx_core::radiance::BAND_EDGES`] (band 0 first: 600 to 700 nm, 500 to
+/// 600 nm, 400 to 500 nm), averaged by the trapezoid rule from the CIE
+/// 1924 table at 10 nm steps ([`CIE_1924_PHOTOPIC`]). `shaders/exposure.wgsl`
+/// holds the same values (`PHOTOPIC`).
+pub const PHOTOPIC_BAND_MEANS: [f64; 3] = [0.1866761, 0.807495, 0.0737528];
+
+/// The CIE 1924 photopic luminosity function `V` from 400 nm to 700 nm in
+/// 10 nm steps, the table [`PHOTOPIC_BAND_MEANS`] is averaged from.
+pub const CIE_1924_PHOTOPIC: [f64; 31] = [
+    0.000396, 0.00121, 0.004, 0.0116, 0.023, 0.038, 0.06, 0.09098, 0.13902, 0.20802, 0.323, 0.503,
+    0.71, 0.862, 0.954, 0.99495, 0.995, 0.952, 0.87, 0.757, 0.631, 0.503, 0.381, 0.265, 0.175,
+    0.107, 0.061, 0.032, 0.017, 0.00821, 0.004102,
+];
+
+/// Lumens per watt at the peak of the photopic luminosity function.
+pub const LUMENS_PER_WATT: f64 = 683.0;
+
+/// `L_p` of `rendering.md` section 10, candela per square meter: the
+/// luminance above which vision is fully photopic. At and above it the
+/// automatic exposure's key is [`EXPOSURE_KEY`].
+pub const PHOTOPIC_LUMINANCE: f64 = 5.0;
+
+/// Luminance in candela per square meter of radiance per band, W m^-2
+/// sr^-1 (`rendering.md` section 10): [`LUMENS_PER_WATT`] times the sum
+/// of each band's radiance times its [`PHOTOPIC_BAND_MEANS`].
+pub fn photopic_luminance(radiance: [f64; 3]) -> f64 {
+    LUMENS_PER_WATT
+        * (radiance[0] * PHOTOPIC_BAND_MEANS[0]
+            + radiance[1] * PHOTOPIC_BAND_MEANS[1]
+            + radiance[2] * PHOTOPIC_BAND_MEANS[2])
+}
+
+/// `K(L) = 1.03 - 2 / (2 + log10(L + 1))` (Krawczyk, Myszkowski, and
+/// Seidel, 2005), `L` in candela per square meter.
+pub fn key_curve(luminance: f64) -> f64 {
+    1.03 - 2.0 / (2.0 + (luminance + 1.0).log10())
+}
+
+/// The key of the automatic exposure (`rendering.md` section 10) at an
+/// adapted luminance `l_v`, candela per square meter: [`EXPOSURE_KEY`]
+/// times `K(l_v) / K(L_p)` below [`PHOTOPIC_LUMINANCE`], and
+/// [`EXPOSURE_KEY`] at and above it. `shaders/exposure.wgsl` computes the
+/// same in `f32`.
+pub fn exposure_key(l_v: f64) -> f64 {
+    if l_v < PHOTOPIC_LUMINANCE {
+        EXPOSURE_KEY * key_curve(l_v) / key_curve(PHOTOPIC_LUMINANCE)
+    } else {
+        EXPOSURE_KEY
+    }
+}
+
+/// The exposure state of one frame as `shaders/exposure.wgsl` leaves it
+/// (`State` there), read back from the GPU.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ExposureState {
+    /// Adapted luminance (Rec. 709 weights on the bands), W m^-2 sr^-1;
+    /// 0 until the first lit frame.
+    pub adapted: f32,
+    /// The multiplier applied to radiance before the tone curve.
+    pub exposure: f32,
+    /// Lit pixels counted (every second pixel each way).
+    pub pixels: f32,
+    /// The pre-exposure the frame was written with.
+    pub pre: f32,
+    /// Adapted photopic luminance `L_v`, candela per square meter.
+    pub adapted_v: f32,
+    /// The key the frame was exposed with ([`exposure_key`] of
+    /// `adapted_v`; [`EXPOSURE_KEY`] for a fixed exposure).
+    pub key: f32,
+}
+
+/// Bytes of the exposure state on the GPU (`State` in
+/// `shaders/exposure.wgsl`).
+const EXPOSURE_STATE_BYTES: u64 = 32;
+
+/// Bytes of the part of the state the tone curve reads (`Applied`).
+const EXPOSURE_APPLIED_BYTES: u64 = 16;
 
 /// Pixels per side of one block of the luminance reduction.
 const LUMINANCE_BLOCK: u32 = 16;
@@ -732,8 +813,10 @@ pub struct Renderer {
     exposure_readback: wgpu::Buffer,
     /// The state read back, once the map has finished; `None` while a map
     /// is in flight or none was started.
-    readback_result: std::sync::Arc<std::sync::Mutex<Option<f32>>>,
+    readback_result: std::sync::Arc<std::sync::Mutex<Option<ExposureState>>>,
     readback_in_flight: bool,
+    /// The last exposure state read back.
+    last_exposure: Option<ExposureState>,
     /// Per-frame GPU time ([`super::gpu_timer`]).
     gpu_timer: super::gpu_timer::GpuTimer,
     /// Gas tiles drawn ([`super::gas_pass`]).
@@ -1647,7 +1730,7 @@ impl Renderer {
         let adapt_pipeline = compute("adaptation", "cs_adapt");
         let exposure_state = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("exposure state"),
-            size: 16,
+            size: EXPOSURE_STATE_BYTES,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -1659,7 +1742,7 @@ impl Renderer {
         });
         let exposure_applied = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("exposure applied"),
-            size: 16,
+            size: EXPOSURE_APPLIED_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1853,12 +1936,13 @@ impl Renderer {
             pre_used: 1.0,
             exposure_readback: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("exposure readback"),
-                size: 16,
+                size: EXPOSURE_STATE_BYTES,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
             readback_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             readback_in_flight: false,
+            last_exposure: None,
             gpu_timer: super::gpu_timer::GpuTimer::new(device, queue),
             gas: super::gas_pass::GasPass::new(device),
             record_times: crate::clock::StepTimes::new(),
@@ -2060,7 +2144,7 @@ impl Renderer {
         let partial_count = groups.0 * groups.1;
         let partials = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("luminance partials"),
-            size: u64::from(partial_count) * 8,
+            size: u64::from(partial_count) * 16,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -3248,10 +3332,22 @@ impl Renderer {
             pass.set_pipeline(&self.adapt_pipeline);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &self.exposure_applied, 0, 16);
+        encoder.copy_buffer_to_buffer(
+            &self.exposure_state,
+            0,
+            &self.exposure_applied,
+            0,
+            EXPOSURE_APPLIED_BYTES,
+        );
         let start_readback = !self.readback_in_flight;
         if start_readback {
-            encoder.copy_buffer_to_buffer(&self.exposure_state, 0, &self.exposure_readback, 0, 16);
+            encoder.copy_buffer_to_buffer(
+                &self.exposure_state,
+                0,
+                &self.exposure_readback,
+                0,
+                EXPOSURE_STATE_BYTES,
+            );
         }
         // The frame's GPU time ends with its last pass.
         let mut timed_end = self.gpu_timer.finish();
@@ -3355,12 +3451,31 @@ impl Renderer {
                     let mut value = None;
                     if r.is_ok() {
                         if let Ok(data) = buffer.get_mapped_range(..) {
-                            // State: adapted, exposure, pixels, pre.
-                            value = Some(f32::from_le_bytes([data[4], data[5], data[6], data[7]]));
+                            // State: adapted, exposure, pixels, pre,
+                            // adapted_v, key, two pads.
+                            let f = |i: usize| {
+                                f32::from_le_bytes([
+                                    data[4 * i],
+                                    data[4 * i + 1],
+                                    data[4 * i + 2],
+                                    data[4 * i + 3],
+                                ])
+                            };
+                            value = Some(ExposureState {
+                                adapted: f(0),
+                                exposure: f(1),
+                                pixels: f(2),
+                                pre: f(3),
+                                adapted_v: f(4),
+                                key: f(5),
+                            });
                         }
                         buffer.unmap();
                     }
-                    *result.lock().expect("readback") = Some(value.unwrap_or(f32::NAN));
+                    *result.lock().expect("readback") = Some(value.unwrap_or(ExposureState {
+                        exposure: f32::NAN,
+                        ..ExposureState::default()
+                    }));
                 });
         }
     }
@@ -3432,10 +3547,12 @@ impl Renderer {
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.gpu_timer.collect();
         let done = self.readback_result.lock().expect("readback").take();
-        if let Some(e) = done {
+        if let Some(state) = done {
             self.readback_in_flight = false;
+            let e = state.exposure;
             if e.is_finite() && e > 0.0 {
                 self.pre = e;
+                self.last_exposure = Some(state);
             }
         }
     }
@@ -3457,6 +3574,13 @@ impl Renderer {
     pub fn reset_pre_exposure(&mut self) {
         self.settle_pre_exposure();
         self.pre = 1.0;
+    }
+
+    /// The exposure state read back most recently (without waiting; see
+    /// [`Self::settle_pre_exposure`] to wait for the frame in flight), or
+    /// `None` before the first.
+    pub fn exposure_state(&self) -> Option<ExposureState> {
+        self.last_exposure
     }
 
     /// The pre-exposure the last frame's radiance target was written with
@@ -3677,5 +3801,78 @@ mod budget_tests {
         assert!(evictions(idle.clone(), 1400 * mb, 1000 * mb).is_empty());
         let out = evictions(idle, 1700 * mb, 1000 * mb);
         assert_eq!(out, vec![(true, 0), (false, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod exposure_key_tests {
+    use super::*;
+
+    #[test]
+    fn band_means_are_the_cie_table_averaged_over_each_band() {
+        // Band i runs from BAND_EDGES[i + 1] to BAND_EDGES[i]; the table
+        // starts at 400 nm in 10 nm steps.
+        let edges = gx_core::radiance::BAND_EDGES;
+        for (band, want) in PHOTOPIC_BAND_MEANS.iter().enumerate() {
+            let lo = ((edges[band + 1] * 1e9 - 400.0) / 10.0).round() as usize;
+            let hi = ((edges[band] * 1e9 - 400.0) / 10.0).round() as usize;
+            let v = &CIE_1924_PHOTOPIC[lo..=hi];
+            let inner: f64 = v.iter().sum::<f64>() - 0.5 * (v[0] + v[v.len() - 1]);
+            let mean = inner / (hi - lo) as f64;
+            assert!((mean - want).abs() < 1e-12, "band {band}: {mean} {want}");
+        }
+    }
+
+    #[test]
+    fn shader_holds_the_same_constants() {
+        let wgsl = include_str!("../shaders/exposure.wgsl");
+        assert!(
+            wgsl.contains("const PHOTOPIC: vec3<f32> = vec3<f32>(0.1866761, 0.807495, 0.0737528);")
+        );
+        assert_eq!(PHOTOPIC_BAND_MEANS, [0.1866761, 0.807495, 0.0737528]);
+        assert!(wgsl.contains("const LUMENS_PER_WATT: f32 = 683.0;"));
+        assert!(wgsl.contains("const L_P: f32 = 5.0;"));
+        assert!(wgsl.contains("const KEY: f32 = 0.18;"));
+        assert_eq!(LUMENS_PER_WATT, 683.0);
+        assert_eq!(PHOTOPIC_LUMINANCE, 5.0);
+    }
+
+    #[test]
+    fn key_at_the_ends_and_in_the_middle() {
+        // K(L) = 1.03 - 2 / (2 + log10(L + 1)), worked out here.
+        // K(0) = 1.03 - 1 = 0.03.
+        // K(5) = 1.03 - 2 / (2 + log10 6) = 1.03 - 2 / 2.7781512503836434.
+        let k5 = 1.03 - 2.0 / 2.778_151_250_383_643_4;
+        // K(1) = 1.03 - 2 / (2 + log10 2) = 1.03 - 2 / 2.3010299956639813.
+        let k1 = 1.03 - 2.0 / 2.301_029_995_663_981_3;
+        // K(0.05) = 1.03 - 2 / (2 + log10 1.05).
+        let k005 = 1.03 - 2.0 / (2.0 + 0.021_189_299_069_938_07);
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+        assert!(close(exposure_key(0.0), 0.18 * 0.03 / k5));
+        assert!(close(exposure_key(0.05), 0.18 * k005 / k5));
+        assert!(close(exposure_key(1.0), 0.18 * k1 / k5));
+        assert_eq!(exposure_key(5.0), 0.18);
+        assert_eq!(exposure_key(1000.0), 0.18);
+        assert_eq!(exposure_key(1.0e30), 0.18);
+        // The darkest scene sits about 3.4 stops below a bright one.
+        let stops = (exposure_key(0.0) / 0.18).log2();
+        assert!((stops + 3.37).abs() < 0.01, "{stops}");
+        // The key rises with the luminance up to L_p.
+        let mut last = exposure_key(0.0);
+        for i in 1..=500 {
+            let k = exposure_key(f64::from(i) * 0.01);
+            assert!(k > last);
+            last = k;
+        }
+        // Just below L_p it meets 0.18.
+        assert!((exposure_key(5.0 - 1e-9) - 0.18).abs() < 1e-9);
+    }
+
+    #[test]
+    fn photopic_luminance_weights_the_bands_by_their_means() {
+        assert_eq!(photopic_luminance([0.0; 3]), 0.0);
+        let one = photopic_luminance([1.0, 1.0, 1.0]);
+        assert!((one - 683.0 * (0.1866761 + 0.807495 + 0.0737528)).abs() < 1e-9);
+        assert!((photopic_luminance([0.0, 2.0, 0.0]) - 2.0 * 683.0 * 0.807495).abs() < 1e-9);
     }
 }
