@@ -14,7 +14,9 @@ use gx_core::units::{Attenuation, Density, Kelvin, Kilograms, Meters, Quat, Rati
 use renderer::app::matter_scene;
 use renderer::camera::{look_rotation, Camera};
 use renderer::farfield::{depth_zero_key, far_frames};
-use renderer::render::gpu::{fixed_exposure, Exposure, REFERENCE_LUMINANCE};
+use renderer::render::gpu::{
+    exposure_key, fixed_exposure, photopic_luminance, Exposure, EXPOSURE_KEY, REFERENCE_LUMINANCE,
+};
 use renderer::render::headless::Headless;
 use renderer::render::scene::Scene;
 use renderer::seen::Seen;
@@ -219,21 +221,36 @@ fn fixed_exposure_is_relative_to_the_reference_scene() {
         ..Exposure::default()
     };
     for radiance in [1.0f32, 1.0e-4] {
-        // A grey sprite is the only covered thing, so the automatic
-        // exposure maps its radiance to middle grey. A fixed exposure of
-        // log2(1 W m^-2 sr^-1 / radiance) stops does the same: 0.18 before
-        // the curve, 0.267 after it, 141 in sRGB.
+        // A fixed exposure of log2(1 W m^-2 sr^-1 / radiance) stops maps
+        // the grey sprite's radiance to middle grey: 0.18 before the
+        // curve, 0.267 after it, 141 in sRGB. The sprite is the only
+        // covered thing, so the automatic exposure maps it to the key of
+        // its photopic luminance (rendering.md section 10): middle grey at
+        // and above L_p, darker by log2(key / 0.18) stops below it.
         scene.sprites[0].radiance = [radiance; 3];
         let stops = (REFERENCE_LUMINANCE / f64::from(radiance)).log2();
+        let l_v = photopic_luminance([f64::from(radiance); 3]);
+        let key_stops = (exposure_key(l_v) / EXPOSURE_KEY).log2();
         let auto = headless.render(&scene, None).unwrap().pixel(px, py);
         let same = headless
             .render_with(&scene, None, fixed(stops))
             .unwrap()
             .pixel(px, py);
-        println!("radiance {radiance}: stops {stops:.3}, auto {auto:?}, fixed {same:?}");
+        let as_auto = headless
+            .render_with(&scene, None, fixed(stops + key_stops))
+            .unwrap()
+            .pixel(px, py);
+        println!(
+            "radiance {radiance}: stops {stops:.3}, key stops {key_stops:.3}, auto {auto:?}, fixed {same:?}"
+        );
         for c in 0..3 {
-            assert!((139..=143).contains(&auto[c]), "{auto:?}");
-            assert!(auto[c].abs_diff(same[c]) <= 1, "{auto:?} {same:?}");
+            assert!((139..=143).contains(&same[c]), "{same:?}");
+            assert!(auto[c].abs_diff(as_auto[c]) <= 1, "{auto:?} {as_auto:?}");
+        }
+        if key_stops < 0.0 {
+            assert!(auto[1] + 20 < same[1], "a dark sprite is shown darker");
+        } else {
+            assert_eq!(key_stops, 0.0);
         }
         // One stop up is brighter, twenty down is black: nothing adapts.
         let up = headless

@@ -178,7 +178,8 @@ left it, so that is how far in the past that frame is seen.
 | `-` / numpad `-` | Darken: exposure down half a stop |
 
 By default exposure follows the log-average luminance of the lit pixels on
-screen with a 0.5 s adaptation, and the keys move a bias, between -16 and
+screen with a 0.5 s adaptation, a dark scene shown darker as a person
+would see it (up to about 3.4 stops), and the keys move a bias, between -16 and
 +16 stops, that applies on top. With `--exposure-stops <s>` the exposure is
 fixed instead (no adaptation) and the keys move that fixed value, between
 -64 and +64 stops. The overlay shows `exposure auto` or `exposure fixed <s>`.

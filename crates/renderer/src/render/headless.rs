@@ -6,7 +6,9 @@
 //! window or display. `WGPU_BACKEND` and the other wgpu environment
 //! variables select the adapter as usual.
 
-use super::gpu::{describe_adapter, pick_adapter, wanted_features, Exposure, FrameStats, Renderer};
+use super::gpu::{
+    describe_adapter, pick_adapter, wanted_features, Exposure, ExposureState, FrameStats, Renderer,
+};
 use super::scene::Scene;
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
@@ -202,6 +204,13 @@ impl Headless {
     /// it is half float.
     pub fn float_blending(&self) -> bool {
         true
+    }
+
+    /// The exposure state of the last frame: waits for its readback.
+    /// The next frame is then pre-exposed with this frame's exposure.
+    pub fn exposure_state(&mut self) -> Option<ExposureState> {
+        self.renderer.settle_pre_exposure();
+        self.renderer.exposure_state()
     }
 
     /// Reads back the float radiance target of the last frame: radiance

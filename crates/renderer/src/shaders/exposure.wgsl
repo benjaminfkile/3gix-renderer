@@ -6,13 +6,20 @@
 // 1. cs_partial: every 16 x 16 block of every second pixel each way (a
 //    quarter of the target; the average does not need every pixel) sums
 //    the natural log of the luminance of its covered, lit pixels (alpha 1
-//    and luminance above MIN_LUMINANCE) and counts them. Uncovered pixels are empty space,
+//    and luminance above MIN_LUMINANCE) and counts them, and beside it the natural log of their
+//    photopic luminance (below). Uncovered pixels are empty space,
 //    which is not drawn, and unlit ones carry no information about the
 //    exposure; both would only drag the average toward black.
 // 2. cs_adapt: one workgroup adds the partial sums in a fixed order. The
 //    log-average luminance is exp(sum / count). The adapted luminance moves
 //    toward it in log space by params.alpha (1 - exp(-dt / 0.5 s), or 1 to
-//    jump straight there), and the exposure is KEY * 2^bias / adapted.
+//    jump straight there), and the exposure is key * 2^bias / adapted.
+//    The photopic luminance is averaged and adapted beside it in the same
+//    way (state.adapted_v, L_v of rendering.md section 10), and the key is
+//    KEY * K(L_v) / K(L_P) for L_v below L_P and KEY at and above it, with
+//    K(L) = 1.03 - 2 / (2 + log10(L + 1)) (Krawczyk, Myszkowski, and
+//    Seidel, 2005). A dark scene is shown darker, as a person would see it;
+//    a scene at or above L_P is exposed exactly as before.
 //    A fixed exposure (params.fixed = 1) skips the adaptation: the exposure
 //    is KEY * 2^stops / REFERENCE_LUMINANCE, the automatic exposure of a
 //    scene whose log-average luminance is REFERENCE_LUMINANCE, shifted by
@@ -21,6 +28,10 @@
 //    filmic curve. The output target encodes sRGB.
 //
 // Luminance uses the Rec. 709 weights on the three bands (red = band 0).
+// The photopic luminance of a pixel, candela per square meter, is
+// LUMENS_PER_WATT times the sum over the bands of the band radiance times
+// the mean of the CIE photopic luminosity function over the band
+// (PHOTOPIC_BAND_MEANS in render::gpu, which holds the same values).
 // Every reduction runs in a fixed order, so the same image always gives
 // the same exposure on one device.
 
@@ -33,6 +44,13 @@ const MIN_LUMINANCE: f32 = 1.0e-12;
 const KEY: f32 = 0.18;
 // W m^-2 sr^-1. The reference scene of a fixed exposure (render::gpu).
 const REFERENCE_LUMINANCE: f32 = 1.0;
+// Mean of the CIE 1924 photopic luminosity function over each band
+// (render::gpu::PHOTOPIC_BAND_MEANS).
+const PHOTOPIC: vec3<f32> = vec3<f32>(0.1866761, 0.807495, 0.0737528);
+// Lumens per watt at the peak of the photopic luminosity function.
+const LUMENS_PER_WATT: f32 = 683.0;
+// cd m^-2. Above this the key is KEY (render::gpu::PHOTOPIC_LUMINANCE).
+const L_P: f32 = 5.0;
 
 struct State {
     // Adapted luminance, W m^-2 sr^-1; 0 until the first lit frame.
@@ -42,6 +60,20 @@ struct State {
     // Lit pixels counted this frame (every second pixel each way).
     pixels: f32,
     // The pre-exposure this frame's target was written with.
+    pre: f32,
+    // Adapted photopic luminance, cd m^-2; 0 until the first lit frame.
+    adapted_v: f32,
+    // The key this frame was exposed with (KEY for a fixed exposure).
+    key: f32,
+    pad0: f32,
+    pad1: f32,
+};
+
+// The first four values of State, as the tone curve reads them.
+struct Applied {
+    adapted: f32,
+    exposure: f32,
+    pixels: f32,
     pre: f32,
 };
 
@@ -59,13 +91,19 @@ struct Params {
 };
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read_write> partials: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> partials: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> state: State;
 @group(0) @binding(3) var<uniform> params: Params;
-@group(0) @binding(4) var<uniform> applied: State;
+@group(0) @binding(4) var<uniform> applied: Applied;
 
 var<workgroup> sums: array<f32, 256>;
 var<workgroup> counts: array<f32, 256>;
+var<workgroup> sums_v: array<f32, 256>;
+
+// K(L) of rendering.md section 10.
+fn k_of(l: f32) -> f32 {
+    return 1.03 - 2.0 / (2.0 + log(l + 1.0) / log(10.0));
+}
 
 @compute @workgroup_size(16, 16)
 fn cs_partial(
@@ -77,6 +115,7 @@ fn cs_partial(
     let dims = textureDimensions(hdr);
     var s = 0.0;
     var c = 0.0;
+    var sv = 0.0;
     let at = gid.xy * 2u;
     if at.x < dims.x && at.y < dims.y {
         let p = textureLoad(hdr, vec2<i32>(at), 0);
@@ -84,20 +123,23 @@ fn cs_partial(
         if p.a > 0.0 && lum > MIN_LUMINANCE {
             s = log(lum);
             c = 1.0;
+            sv = log(LUMENS_PER_WATT * dot(p.rgb, PHOTOPIC) / params.pre);
         }
     }
     sums[li] = s;
     counts[li] = c;
+    sums_v[li] = sv;
     workgroupBarrier();
     for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
         if li < stride {
             sums[li] += sums[li + stride];
             counts[li] += counts[li + stride];
+            sums_v[li] += sums_v[li + stride];
         }
         workgroupBarrier();
     }
     if li == 0u {
-        partials[wid.x + wid.y * groups.x] = vec2<f32>(sums[0], counts[0]);
+        partials[wid.x + wid.y * groups.x] = vec4<f32>(sums[0], counts[0], sums_v[0], 0.0);
     }
 }
 
@@ -105,36 +147,55 @@ fn cs_partial(
 fn cs_adapt(@builtin(local_invocation_index) li: u32) {
     var s = 0.0;
     var c = 0.0;
+    var sv = 0.0;
     for (var i = li; i < params.partial_count; i += 64u) {
         s += partials[i].x;
         c += partials[i].y;
+        sv += partials[i].z;
     }
     sums[li] = s;
     counts[li] = c;
+    sums_v[li] = sv;
     workgroupBarrier();
     for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
         if li < stride {
             sums[li] += sums[li + stride];
             counts[li] += counts[li + stride];
+            sums_v[li] += sums_v[li + stride];
         }
         workgroupBarrier();
     }
     if li == 0u {
         var adapted = state.adapted;
+        var adapted_v = state.adapted_v;
         let total = counts[0];
         if total > 0.0 {
             let mean_log = sums[0] / total;
+            let mean_log_v = sums_v[0] / total;
             if adapted > 0.0 && params.alpha < 1.0 {
                 adapted = exp(mix(log(adapted), mean_log, params.alpha));
             } else {
                 adapted = exp(mean_log);
             }
+            if adapted_v > 0.0 && params.alpha < 1.0 {
+                adapted_v = exp(mix(log(adapted_v), mean_log_v, params.alpha));
+            } else {
+                adapted_v = exp(mean_log_v);
+            }
         }
         state.adapted = adapted;
+        state.adapted_v = adapted_v;
+        // Without a lit pixel yet adapted_v is 0: the key of the darkest
+        // scene, which no exposure below uses (adapted is 0 too).
+        var key = KEY;
+        if params.fixed == 0u && adapted_v < L_P {
+            key = KEY * k_of(adapted_v) / k_of(L_P);
+        }
+        state.key = key;
         if params.fixed != 0u {
             state.exposure = KEY * exp2(params.stops) / REFERENCE_LUMINANCE;
         } else if adapted > 0.0 {
-            state.exposure = KEY * exp2(params.stops) / adapted;
+            state.exposure = key * exp2(params.stops) / adapted;
         } else {
             state.exposure = exp2(params.stops);
         }

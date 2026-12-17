@@ -88,8 +88,8 @@ pub struct DrawList {
     /// The strongest lights, strongest first, where the observer sees
     /// their emitters.
     pub lights: Vec<PointLight>,
-    /// The same lights as the matter of each frame with meshes or a sprite
-    /// receives them ([`lights_for`]), by frame id.
+    /// The same lights as the matter of each frame with meshes, volumes,
+    /// or a sprite receives them ([`lights_for`]), by frame id.
     pub frame_lights: BTreeMap<u64, Vec<PointLight>>,
     /// Point sprites of far frames, in ascending frame id order.
     pub sprites: Vec<Sprite>,
@@ -1551,6 +1551,9 @@ impl World {
         for m in &meshes {
             lit(m.key.frame_id);
         }
+        for v in &volumes {
+            lit(v.key.frame_id);
+        }
         let mut tiles: Vec<crate::tiles::TileDrawInfo> = self
             .surfaces
             .drawn()
@@ -1699,7 +1702,8 @@ impl World {
     }
 
     /// Every frame's coarse matter, the balls around the frames' depth-0
-    /// cubes, and the disc radius of each of `lights`
+    /// cubes, the gas of the depth-0 cells that hold some, and the disc
+    /// radius of each of `lights`
     /// ([`crate::farfield::matter_radius`] of its frame's depth-0 cell),
     /// each frame's matter built again only when what it is made of
     /// changed.
@@ -1717,6 +1721,11 @@ impl World {
                 Some(CellState::Ready(cell)) => Some(Arc::clone(&cell.section)),
                 _ => None,
             };
+            if let Some(CellState::Ready(cell)) = self.cache.state(&depth_zero_key(frame)) {
+                if let Some(v) = &cell.volume {
+                    out.cells.insert(frame, Arc::clone(v));
+                }
+            }
             if let Some(s) = &section {
                 let o = s.origin();
                 let half = 0.5 * s.edge().value();

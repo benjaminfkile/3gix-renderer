@@ -97,6 +97,11 @@ with the extinction exactly as in `gx-core`'s `extinction.rs`:
 - Emission `E = band_radiance(T) * (1 - albedo)`, with `band_radiance` from
   the same emission table as surfaces (1 K buckets) and the albedo of the
   sample.
+- Scattering: of the extinction, the share `albedo` (per band) is
+  scattering, sent on by the law of `matter-format.md` 14.4 at `g = 0`,
+  `p(theta) = (3 / (16 pi)) (1 + cos^2 theta)` (`matter-format.md` 3.3).
+  `E k` is exactly the emission term `k_a B` of `rendering.md` 9.1, since
+  `k_a = (1 - albedo) k`.
 
 Each cell with gas or plasma uploads its density, attenuation, emission
 table index (from the temperature), temperature, and albedo as two
@@ -110,8 +115,29 @@ sampling at the middle of each step:
 
 ```
 L += T * E * k * ds
+L += T * albedo * S * k * ds
 T *= exp(-k * ds)
 ```
+
+with `S = sum over the frame's lights of p(theta_l) (I_l / d^2) V_l T_l`
+(`rendering.md` 9.1 and 9.3, light scattered once), `theta_l` the angle
+between the light's direction of travel and the line toward the camera.
+The lights are exactly those the frame's surfaces receive
+(`light::lights_for`). `V_l T_l` is read, nearest, from the frame's shares:
+`V T` per light at the sample centers of the frame's depth-0 cell, made by
+a compute pass (`src/render/volume_light.rs`, `src/shaders/volume_light.wgsl`
+with `shade.wgsl`) into an `Rgba16Float` 3D texture of `n x n x 2n` texels
+(four lights a texel), only when the depth-0 cell, the lights, or the
+blockers change or a light turns by more than 1/512 rad as seen from the
+frame. `V` is the shadow test of `shade.wgsl`; `T` is `exp(-sum k ds)` along
+the line from the sample center toward the light through the depth-0 cell's
+gas in 128 steps. The precision of `V T` is therefore the depth-0 cell's.
+Without lights, or for a frame whose depth-0 cell holds no gas, the shader
+runs the emission-only loop; with albedo 0 the second line adds exactly 0.
+`tests/volume_light.rs` checks a cold ball of gas beside a light against the
+mirror (`VolumeGrid::march_lit`, `LightShares::compute`) within 5 percent,
+a thin slab against the closed form of single scattering, and that albedo
+0 and a frame without lights draw exactly as without the term.
 
 The fragment is `(w L, w (1 - T))` with `w` the far field weight (1 unless
 the frame is fading in, below), blended as `dst = src + (1 - src.a) dst`:
@@ -294,22 +320,45 @@ is automatic:
    the exposure; counting either would drag the average toward black.
    It reads every second pixel in each direction, a quarter of the target:
    the average does not need every pixel.
+   Beside it, over the same pixels, it sums `ln(L)` of the photopic
+   luminance in candela per square meter (`rendering.md` section 10),
+   `L = 683 (0.1866761 R + 0.807495 G + 0.0737528 B)`: 683 lumens per watt
+   times each band's radiance times the mean of the CIE 1924 photopic
+   luminosity function over the band (`render::gpu::PHOTOPIC_BAND_MEANS`,
+   averaged by the trapezoid rule from the table at 10 nm steps).
 2. A second pass adds the block sums in a fixed order:
-   `Y_avg = exp(sum / count)`, the log-average luminance.
+   `Y_avg = exp(sum / count)`, the log-average luminance, and `L_avg` the
+   same way.
 3. The adapted luminance moves toward `Y_avg` in log space by
    `alpha = 1 - exp(-dt / 0.5 s)` each frame (`dt` is the wall-clock frame
-   time), so it settles with a 0.5 s time constant. Headless renders jump
-   straight to `Y_avg`, so one state always gives one image.
-4. The exposure is `0.18 * 2^bias / Y_adapted`: the log-average maps to
-   middle grey, and the user bias (`+` and `-`, half a stop per press,
-   between -16 and +16 stops) shifts it.
+   time), so it settles with a 0.5 s time constant; the adapted photopic
+   luminance `L_v` moves toward `L_avg` in the same way. Headless renders
+   jump straight to `Y_avg` and `L_avg`, so one state always gives one
+   image.
+4. The key is `0.18 K(L_v) / K(L_p)` for `L_v` below `L_p = 5 cd m^-2` and
+   `0.18` at and above it, with `K(L) = 1.03 - 2 / (2 + log10(L + 1))`
+   (Krawczyk, Myszkowski, and Seidel, 2005; `render::gpu::exposure_key`).
+   The picture is made for human viewers: a dark scene is shown darker, as
+   a person would see it, the darkest about 3.4 stops below a bright one
+   (the key is 0.0174 at `L_v = 0`, 0.0235 at 0.05, 0.0934 at 1). A scene
+   at or above `L_p` is exposed exactly as before.
+5. The exposure is `key * 2^bias / Y_adapted`: the log-average maps to the
+   key, and the user bias (`+` and `-`, half a stop per press, between -16
+   and +16 stops) shifts it.
+
+`tests/exposure.rs` checks the key the GPU used against the formula, that a
+scene a million times weaker is shown darker by the ratio of the keys, that
+a bright scene's exposure is the one of before to the last float step, the
+adaptation over time, and that one picture gives one exposure.
 
 ### Fixed exposure
 
 `--exposure-stops <s>` fixes the exposure and turns adaptation off. The
 number is in stops relative to a reference: the automatic exposure (bias 0)
 of a scene whose log-average luminance is exactly `Y_ref = 1 W m^-2 sr^-1`
-(`render::gpu::REFERENCE_LUMINANCE`). The exposure is then
+(`render::gpu::REFERENCE_LUMINANCE`; such a scene is far above `L_p`
+whatever its color, so its key is 0.18). A fixed exposure does not use the
+key of dark scenes. The exposure is then
 
 ```
 exposure = 0.18 * 2^s / Y_ref    (m^2 sr W^-1)

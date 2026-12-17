@@ -80,7 +80,8 @@ Shaders: `src/shaders/surface.wgsl` (lit surfaces), `src/shaders/shade.wgsl`
 (the lights, the coarse matter, and the shadow test `V`, put after the
 text of `surface.wgsl` and of `gas.wgsl`: one source for both passes),
 `src/shaders/gas.wgsl` (gas tiles), `src/shaders/volume.wgsl`
-(the ray march), `src/shaders/sprite.wgsl` (far field sprites),
+(the ray march), `src/shaders/volume_light.wgsl` (the shares of the lights
+cells scatter, with `shade.wgsl` after it), `src/shaders/sprite.wgsl` (far field sprites),
 `src/shaders/exposure.wgsl` (luminance, adaptation, tone curve),
 `src/render/markers.wgsl` (markers and lines).
 
