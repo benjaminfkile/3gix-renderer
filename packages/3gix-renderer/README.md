@@ -93,6 +93,10 @@ worker files), and `scripts/api-surface-check.mjs` over the package's types.
 The package's versions and what each changed. Nothing in the API was
 removed or renamed.
 
+- **0.7.1**: the gas pass's shader compiles in browsers. In 0.7.0 a
+  browser's WGSL compiler refused two lines of it (a comparison beside
+  `|` without parentheses, which the native compiler takes), so no gas
+  was drawn there.
 - **0.7.0**: gas and light (`3GIXHub/docs/architecture/rendering.md`
   sections 9 and 10). The gas tiles of a frame's shown gas layers are
   drawn over its surface and sheets, and surfaces under gas are lit

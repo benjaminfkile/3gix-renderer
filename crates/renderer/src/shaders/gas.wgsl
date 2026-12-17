@@ -873,8 +873,8 @@ fn log_mean(ka: vec3<f32>, ja: vec3<f32>, kb: vec3<f32>, jb: vec3<f32>, len: f32
     let lo = min(ka, kb);
     let hi = max(ka, kb);
     let ratio = hi / max(lo, vec3<f32>(1.0e-30));
-    let k = select((hi - lo) / log(max(ratio, vec3<f32>(1.0))), 0.5 * (ka + kb), ratio < vec3<f32>(1.001) | lo <= vec3<f32>(0.0));
-    let j = select(0.5 * (ja + jb), ja + jb, ka <= vec3<f32>(0.0) | kb <= vec3<f32>(0.0));
+    let k = select((hi - lo) / log(max(ratio, vec3<f32>(1.0))), 0.5 * (ka + kb), (ratio < vec3<f32>(1.001)) | (lo <= vec3<f32>(0.0)));
+    let j = select(0.5 * (ja + jb), ja + jb, (ka <= vec3<f32>(0.0)) | (kb <= vec3<f32>(0.0)));
     return Step(k, j, max(len, 0.0));
 }
 
