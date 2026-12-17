@@ -1076,7 +1076,14 @@ type Pick = fn(&UnderGas) -> ([f64; BANDS], [f64; BANDS]);
 /// surface). Within 5 percent: the whole, the lights' light alone (`T_l`
 /// times what is drawn without gas), and the gas's light alone
 /// (`(albedo / pi) E_g`), each on its own group's scale.
+///
+/// Its reference takes about 8 minutes optimized and hours unoptimized:
+/// it runs in release alone (`scripts/ci.sh` step 4c).
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the reference takes hours unoptimized; scripts/ci.sh runs this file in release"
+)]
 fn surfaces_under_the_gas_match_the_reference() {
     let s = stream(&[SHEET]);
     let deg = std::f64::consts::PI / 180.0;
@@ -1508,7 +1515,14 @@ fn the_table_of_m_matches_the_cpu_over_uneven_tops() {
 /// `reference::gas_irradiance_with` (24 x 48 directions) given the GPU's
 /// own table of `M` (checked against the CPU's in
 /// `the_table_of_m_matches_the_cpu_over_uneven_tops`): within 5 percent.
+///
+/// Its reference takes a quarter of an hour and more unoptimized: it runs
+/// in release alone (`scripts/ci.sh` step 4c).
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the reference is too slow unoptimized; scripts/ci.sh runs this file in release"
+)]
 fn the_gas_light_with_m_matches_the_reference() {
     use renderer::multiple::{Table, GPU_SIZE};
     let s = stream(&[SHEET]);

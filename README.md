@@ -294,7 +294,10 @@ files. The browser build is not run in CI; it is verified by hand
 4096 cells, refinement rounds, and no shape model, on synthetic worlds,
 and the same limits with the two example gas modules as layers over a
 frame with surface tiles, no gas tile finer than level 0 computed
-(`3GIXHub/docs/architecture/rendering.md` section 5.3).
+(`3GIXHub/docs/architecture/rendering.md` section 5.3). The gas tests
+over streamed tiles run in release too
+(`cargo test --release -p renderer --test gas_tiles_drawn`): two of their
+CPU references are too slow unoptimized and are ignored in debug builds.
 
 ### Performance budget on a real stack
 

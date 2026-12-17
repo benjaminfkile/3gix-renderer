@@ -48,6 +48,9 @@ cargo clippy -p renderer --target wasm32-unknown-unknown --features web,memory-r
 step "4b. budget test (release, rendering.md section 5.3)"
 cargo test --release -p renderer --test budget
 
+step "4c. gas over streamed tiles (release: two references are too slow unoptimized)"
+cargo test --release -p renderer --test gas_tiles_drawn
+
 step "5. vocab-lint, banned words and banned numbers"
 sh scripts/vocab-lint.sh
 
