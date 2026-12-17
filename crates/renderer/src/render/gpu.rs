@@ -578,6 +578,9 @@ pub struct FrameStats {
     /// Light grids the gas pass has made since the renderer was built
     /// ([`super::gas_pass`]: one only when a grid is not up to date).
     pub gas_grids: u64,
+    /// The count of this frame's gas work: its lattice, the step samples
+    /// run, and the reads of one step sample ([`super::gas_pass::GasWork`]).
+    pub gas_work: super::gas_pass::GasWork,
 }
 
 /// The size-dependent targets: depth, the float radiance target, and the
@@ -3229,6 +3232,7 @@ impl Renderer {
                 pre,
             );
             stats.gas_grids = self.gas.grids_made;
+            stats.gas_work = self.gas.work;
         }
         if let (Some(inside), MeshMode::Surfaces) = (&scene.inside, scene.mesh_mode) {
             self.draw_inside(&mut encoder, scene, inside, &rhythm_at, pre);
