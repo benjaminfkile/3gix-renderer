@@ -663,6 +663,10 @@ pub struct FrameStats {
     /// Light grids the gas pass has made since the renderer was built
     /// ([`super::gas_pass`]: one only when a grid is not up to date).
     pub gas_grids: u64,
+    /// Surface lookups the gas pass has made since the renderer was built
+    /// ([`super::gas_pass`], "Surfaces under gas": one only when a frame's
+    /// optical depth table or clearance map is made new).
+    pub gas_lookups: u64,
     /// Share textures of the lights scattered by volumes made since the
     /// renderer was built ([`super::volume_light`]: one only when a frame's
     /// shares are not up to date).
@@ -1166,6 +1170,18 @@ impl Renderer {
                     },
                     count: None,
                 },
+                // The surface lookup of the frames with gas
+                // (`render::gas_pass`, "Surfaces under gas").
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1178,12 +1194,14 @@ impl Renderer {
         });
         let emission_tex = emission_texture(device, 1);
         let blocker_data = Self::blocker_buffer(device, &[0.0; 4]);
+        let gas = super::gas_pass::GasPass::new(device);
         let surface_bind = Self::surface_bind_group(
             device,
             &surface_layout,
             &surface_globals,
             &emission_tex,
             &blocker_data,
+            gas.surface_light(),
         );
         let models = Self::model_buffer(device, 64);
         let model_bind = Self::model_bind_group(device, &model_layout, &models);
@@ -1961,7 +1979,7 @@ impl Renderer {
             readback_in_flight: false,
             last_exposure: None,
             gpu_timer: super::gpu_timer::GpuTimer::new(device, queue),
-            gas: super::gas_pass::GasPass::new(device),
+            gas,
             record_times: crate::clock::StepTimes::new(),
         }
     }
@@ -1972,6 +1990,7 @@ impl Renderer {
         globals: &wgpu::Buffer,
         emission: &wgpu::Texture,
         blockers: &wgpu::Buffer,
+        surface_light: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let view = emission.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1990,8 +2009,24 @@ impl Renderer {
                     binding: 2,
                     resource: blockers.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: surface_light.as_entire_binding(),
+                },
             ],
         })
+    }
+
+    /// Makes the surface pass's bind group again from what it reads now.
+    fn rebind_surface(&mut self) {
+        self.surface_bind = Self::surface_bind_group(
+            &self.device,
+            &self.surface_layout,
+            &self.surface_globals,
+            &self.emission_texture,
+            &self.blocker_data,
+            self.gas.surface_light(),
+        );
     }
 
     /// A storage buffer holding `values`.
@@ -2020,13 +2055,7 @@ impl Renderer {
             }
             values.resize(values.len().max(4), 0.0);
             self.blocker_data = Self::blocker_buffer(&self.device, &values);
-            self.surface_bind = Self::surface_bind_group(
-                &self.device,
-                &self.surface_layout,
-                &self.surface_globals,
-                &self.emission_texture,
-                &self.blocker_data,
-            );
+            self.rebind_surface();
             self.blocker_held = held.clone();
         }
         let mut out = [BlockerGpu::zeroed(); MAX_BLOCKERS];
@@ -2762,13 +2791,7 @@ impl Renderer {
         let rows = len.div_ceil(width) as u32;
         if rows > self.emission_texture.height() {
             self.emission_texture = emission_texture(&self.device, rows.next_power_of_two());
-            self.surface_bind = Self::surface_bind_group(
-                &self.device,
-                &self.surface_layout,
-                &self.surface_globals,
-                &self.emission_texture,
-                &self.blocker_data,
-            );
+            self.rebind_surface();
         }
         let mut texels = self.emission.texels().to_vec();
         texels.resize(rows as usize * width, [0.0; 4]);
@@ -2966,7 +2989,12 @@ impl Renderer {
                 ],
                 offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
                 lights: draw.lights.map(|p| [p[0], p[1], p[2], 0.0]),
-                morph: [morph[0], morph[1], 0.0, 0.0],
+                morph: [
+                    morph[0],
+                    morph[1],
+                    super::gas_pass::surface_lookup_of(scene, draw.tile.geometry.key.frame_id),
+                    0.0,
+                ],
                 shade: shade_masks(&scene.shade, draw.tile.geometry.key.frame_id),
             };
             let at = (first_tile + i) * MODEL_STRIDE as usize;
@@ -3090,6 +3118,23 @@ impl Renderer {
             lights: light_count,
             ..FrameStats::default()
         };
+        if scene.mesh_mode == MeshMode::Surfaces {
+            // The gas's tables, maps, and surface lookup, before the
+            // surface pass reads the lookup (`render::gas_pass`).
+            let remade = self.gas.prepare(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                scene,
+                &self.surface_globals,
+                &self.blocker_data,
+                (self.width, self.height),
+                pre,
+            );
+            if remade {
+                self.rebind_surface();
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("surface pass"),
@@ -3340,7 +3385,6 @@ impl Renderer {
         if scene.mesh_mode == MeshMode::Surfaces {
             stats.gas = self.gas.draw(
                 &self.device,
-                &self.queue,
                 &mut encoder,
                 scene,
                 &self.surface_globals,
@@ -3349,9 +3393,9 @@ impl Renderer {
                 &self.targets.radiance,
                 &self.targets.depth,
                 (self.width, self.height),
-                pre,
             );
             stats.gas_grids = self.gas.grids_made;
+            stats.gas_lookups = self.gas.lookups_made;
             stats.gas_work = self.gas.work;
         }
         if let (Some(inside), MeshMode::Surfaces) = (&scene.inside, scene.mesh_mode) {
