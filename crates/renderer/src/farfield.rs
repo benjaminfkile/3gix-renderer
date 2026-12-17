@@ -359,16 +359,33 @@ pub fn reflected_irradiance(
         let Some(n) = to_light.normalized() else {
             continue;
         };
-        let phase = lambert_ball_phase(n.dot(to_camera));
-        if phase <= 0.0 {
-            continue;
-        }
+        let e_l = l.intensity.map(|i| f64::from(i) / dl2);
+        let i = reflected_intensity(albedo, radius, e_l, n.dot(to_camera));
         for b in 0..3 {
-            let e_l = f64::from(l.intensity[b]) / dl2;
-            out[b] += 2.0 / 3.0 * albedo[b] * e_l * radius * radius * phase / d2;
+            out[b] += i[b] / d2;
         }
     }
     out
+}
+
+/// Radiant intensity per band, W sr^-1, that a Lambertian ball of `radius`
+/// meters and `albedo` sends toward a direction at phase angle `alpha`
+/// (cosine `cos_alpha`) from the light it receives, `irradiance` W m^-2
+/// per band: `(2/3) a E R^2 phi(alpha)`, [`lambert_ball_phase`] for `phi`.
+/// The far view's sprites ([`reflected_irradiance`]) and a reflected light
+/// (`rendering.md` section 9 item 5, [`crate::light::choose_frame_lights`])
+/// both use it.
+pub fn reflected_intensity(
+    albedo: [f64; 3],
+    radius: f64,
+    irradiance: [f64; 3],
+    cos_alpha: f64,
+) -> [f64; 3] {
+    let phase = lambert_ball_phase(cos_alpha);
+    if phase <= 0.0 {
+        return [0.0; 3];
+    }
+    core::array::from_fn(|b| 2.0 / 3.0 * albedo[b] * irradiance[b] * radius * radius * phase)
 }
 
 /// Luminance-weighted irradiance, W m^-2.

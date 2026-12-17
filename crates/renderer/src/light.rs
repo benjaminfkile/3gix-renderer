@@ -21,13 +21,26 @@
 //! 2. The emitters of one frame are merged ([`merge_frame_emitters`]): the
 //!    band powers add, and the position is the centroid weighted by total
 //!    power.
-//! 3. The eight strongest merged emitters in the scene become point lights
-//!    ([`strongest_lights`]) with radiant intensity `band_power / (4 pi)` per
-//!    band, in watts per steradian.
-//! 4. Each lit frame receives every light from where its emitter was one
-//!    light-travel time before the lit frame is seen ([`lights_for`],
-//!    `space-model.md` section 6.4), so each surface draw carries its own
-//!    light positions.
+//! 3. Each lit frame receives the eight lights that deliver the most to its
+//!    origin ([`choose_frame_lights`], `rendering.md` section 9 item 5):
+//!    among the emitters, with radiant intensity `band_power / (4 pi)` per
+//!    band in watts per steradian, and the light every other frame reflects
+//!    of every emitter but itself, with the far view's intensity
+//!    `(2/3) a E R^2 phi(alpha)` ([`crate::farfield::reflected_intensity`]).
+//!    Reflected light is not reflected again.
+//! 4. Each light reaches the lit frame from where its matter was when the
+//!    light left it (`space-model.md` section 6.4): an emitter one light
+//!    time before the lit frame is seen; a reflecting frame one light time
+//!    before that, and the emitter it reflects one light time before that
+//!    again ([`crate::seen::Seen::reflected_shift`]). Each surface draw
+//!    carries its own light positions.
+//! 5. The GPU holds each light's intensity and disc once per scene, in at
+//!    most [`MAX_LIGHTS`] slots ([`scene_lights`]), and each draw scales a
+//!    slot's intensity by the share its frame receives ([`slot_share`]): 1
+//!    for an emitter, 0 for a light the frame does not receive.
+//! 6. The far sprites reflect emitted light only: the eight strongest
+//!    emitters by power ([`strongest_lights`]), each moved for the sprite's
+//!    frame ([`lights_for`]).
 //!
 //! A surface point at distance `d` with unit normal `n` and unit direction
 //! `l` toward a light of intensity `I` receives the irradiance
@@ -212,6 +225,281 @@ pub fn lights_for(
             }
         })
         .collect()
+}
+
+/// The matter a light comes from (`rendering.md` section 9 item 5): an
+/// emitting frame (`frame_id == emitter`), or a frame reflecting an
+/// emitting frame's light.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LightSource {
+    /// The frame whose matter sends the light toward the lit frame.
+    pub frame_id: u64,
+    /// The frame whose matter emitted it.
+    pub emitter: u64,
+}
+
+impl LightSource {
+    /// Whether the light is reflected, not emitted.
+    pub fn reflected(&self) -> bool {
+        self.frame_id != self.emitter
+    }
+}
+
+/// A frame that reflects the light falling on it, as the far view sees it
+/// (`rendering.md` section 7 item 15, [`crate::farfield::FarFieldCell`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Reflector {
+    /// The frame.
+    pub frame_id: u64,
+    /// The far view's albedo per band.
+    pub albedo: [f64; 3],
+    /// Radius of the ball of its matter, meters
+    /// ([`crate::farfield::matter_radius`]).
+    pub radius: f64,
+}
+
+/// Where the lights of one lit frame are, camera-relative, root axes,
+/// meters ([`choose_frame_lights`]).
+pub trait LightPlaces {
+    /// Where the emitter's light leaves from as the observer sees it.
+    fn emitter(&self, emitter: &FrameEmitter) -> Vec3;
+    /// Where a frame's origin is as the observer sees it.
+    fn origin(&self, frame_id: u64) -> Vec3;
+    /// How far `from` moves for the light reaching `lit`: the first leg
+    /// ([`crate::seen::Seen::emitter_shift`]).
+    fn shift(&self, lit: u64, from: u64) -> Vec3;
+    /// How far `emitter` moves for the light it sends to `via` that `via`
+    /// reflects to `lit`: the second leg
+    /// ([`crate::seen::Seen::reflected_shift`]).
+    fn second_shift(&self, lit: u64, via: u64, emitter: u64) -> Vec3;
+}
+
+/// One light chosen for a lit frame.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ChosenLight {
+    /// Its matter.
+    pub source: LightSource,
+    /// Where it is and its radiant intensity toward the lit frame.
+    pub light: PointLight,
+    /// Irradiance, summed over the bands, W m^-2, it delivers to the lit
+    /// frame's origin (facing it).
+    pub delivered: f64,
+}
+
+/// The lights of frame `lit` (`rendering.md` section 9 item 5,
+/// `space-model.md` section 6.4): among every emitter and every other
+/// reflecting frame's reflection of every emitter but itself, the
+/// [`MAX_LIGHTS`] that deliver the most to the lit frame's origin, most
+/// first, equal amounts in source order.
+///
+/// - An emitter's light comes from where it was one light time before the
+///   lit frame is seen, with intensity `band_power / (4 pi)`.
+/// - A reflector `R` sends emitter `E`'s light from where `R` was one light
+///   time before the lit frame is seen, and `E`'s light left `E` one light
+///   time before that. Its intensity is the far view's
+///   ([`crate::farfield::reflected_intensity`]), `E` the emitter's
+///   irradiance at `R` and `alpha` the angle at `R` between `E` and the lit
+///   frame. Reflected light is not reflected again, and a frame is not lit
+///   by its own reflection. A reflection that could not light a white
+///   surface at the reflector's own radius to [`MIN_LIGHT_RADIANCE`] in any
+///   band is no light, as for an emitter ([`cell_emitter`]).
+pub fn choose_frame_lights(
+    lit: u64,
+    emitters: &[FrameEmitter],
+    reflectors: &[Reflector],
+    places: &impl LightPlaces,
+) -> Vec<ChosenLight> {
+    let target = places.origin(lit);
+    let delivered = |position: Vec3, intensity: [f64; 3]| {
+        let d2 = (position - target).length_squared();
+        let total = intensity[0] + intensity[1] + intensity[2];
+        if d2 > 0.0 {
+            total / d2
+        } else if total > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    };
+    let light = |frame_id: u64, p: Vec3, intensity: [f64; 3]| PointLight {
+        frame_id,
+        position: [p.x as f32, p.y as f32, p.z as f32],
+        intensity: intensity.map(|v| v as f32),
+    };
+    let mut out = Vec::new();
+    for e in emitters {
+        let p = places.emitter(e) + places.shift(lit, e.frame_id);
+        let i = radiant_intensity(e.band_power);
+        out.push(ChosenLight {
+            source: LightSource {
+                frame_id: e.frame_id,
+                emitter: e.frame_id,
+            },
+            light: light(e.frame_id, p, i),
+            delivered: delivered(p, i),
+        });
+    }
+    for r in reflectors {
+        if r.frame_id == lit || r.radius.is_nan() || r.radius <= 0.0 {
+            continue;
+        }
+        let at = places.origin(r.frame_id) + places.shift(lit, r.frame_id);
+        let Some(to_lit) = (target - at).normalized() else {
+            continue;
+        };
+        for e in emitters.iter().filter(|e| e.frame_id != r.frame_id) {
+            let from = places.emitter(e) + places.second_shift(lit, r.frame_id, e.frame_id);
+            let to_emitter = from - at;
+            let d2 = to_emitter.length_squared();
+            let Some(n) = to_emitter.normalized() else {
+                continue;
+            };
+            let e_at = radiant_intensity(e.band_power).map(|i| i / d2);
+            let i = crate::farfield::reflected_intensity(r.albedo, r.radius, e_at, n.dot(to_lit));
+            let peak =
+                i.into_iter().fold(0.0, f64::max) / (core::f64::consts::PI * r.radius * r.radius);
+            if peak.is_nan() || peak < MIN_LIGHT_RADIANCE {
+                continue;
+            }
+            out.push(ChosenLight {
+                source: LightSource {
+                    frame_id: r.frame_id,
+                    emitter: e.frame_id,
+                },
+                light: light(r.frame_id, at, i),
+                delivered: delivered(at, i),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.delivered
+            .total_cmp(&a.delivered)
+            .then(a.source.cmp(&b.source))
+    });
+    out.truncate(MAX_LIGHTS);
+    out
+}
+
+/// The scene's light slots and every lit frame's lights in them
+/// ([`SceneLights`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneLights {
+    /// The source of each slot.
+    pub sources: Vec<LightSource>,
+    /// Each slot as the observer sees its matter, with the largest
+    /// intensity per band any lit frame receives from it.
+    pub slots: Vec<PointLight>,
+    /// Per lit frame, one entry per slot: where the slot's light is for the
+    /// frame and its intensity toward it, 0 for a slot it does not receive.
+    pub frames: BTreeMap<u64, Vec<PointLight>>,
+}
+
+/// Puts the lights chosen per lit frame ([`choose_frame_lights`]) into at
+/// most [`MAX_LIGHTS`] slots shared by the scene: the GPU holds each slot's
+/// intensity and disc once, and each draw scales it by its frame's share
+/// ([`slot_share`]).
+///
+/// When the lit frames choose more than [`MAX_LIGHTS`] sources between
+/// them, the slots go to those that deliver the most to any lit frame, and
+/// a frame loses the light of a source left out. The emitted lights come
+/// first, strongest by power first as [`strongest_lights`] orders them,
+/// then the reflected ones, most delivered first. Slots left over take the
+/// remaining emitters of `emitters` in that order, which no lit frame
+/// receives, so that a scene without reflected light has the slots it had
+/// before reflected light. `seen_at` gives a slot's position as the
+/// observer sees its matter.
+pub fn scene_lights(
+    chosen: &BTreeMap<u64, Vec<ChosenLight>>,
+    emitters: &[FrameEmitter],
+    seen_at: impl Fn(LightSource) -> [f32; 3],
+) -> SceneLights {
+    let mut best: BTreeMap<LightSource, (f64, [f32; 3])> = BTreeMap::new();
+    for c in chosen.values().flatten() {
+        let entry = best.entry(c.source).or_insert((0.0, [0.0; 3]));
+        entry.0 = entry.0.max(c.delivered);
+        for b in 0..3 {
+            entry.1[b] = entry.1[b].max(c.light.intensity[b]);
+        }
+    }
+    let mut order: Vec<(LightSource, (f64, [f32; 3]))> = best.into_iter().collect();
+    order.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then(a.0.cmp(&b.0)));
+    order.truncate(MAX_LIGHTS);
+    let mut by_power: Vec<&FrameEmitter> = emitters.iter().collect();
+    by_power.sort_by(|a, b| {
+        b.total_power()
+            .total_cmp(&a.total_power())
+            .then(a.frame_id.cmp(&b.frame_id))
+    });
+    let rank = |s: &LightSource| {
+        (by_power.iter())
+            .position(|e| e.frame_id == s.emitter)
+            .unwrap_or(usize::MAX)
+    };
+    // Emitted by power, then reflected as chosen (a stable sort).
+    order.sort_by_key(|(s, _)| if s.reflected() { usize::MAX } else { rank(s) });
+    for e in &by_power {
+        if order.len() >= MAX_LIGHTS {
+            break;
+        }
+        let s = LightSource {
+            frame_id: e.frame_id,
+            emitter: e.frame_id,
+        };
+        if order.iter().all(|(o, _)| *o != s) {
+            let i = radiant_intensity(e.band_power).map(|v| v as f32);
+            order.push((s, (0.0, i)));
+        }
+    }
+    let sources: Vec<LightSource> = order.iter().map(|(s, _)| *s).collect();
+    let slots: Vec<PointLight> = order
+        .iter()
+        .map(|(s, (_, intensity))| PointLight {
+            frame_id: s.frame_id,
+            position: seen_at(*s),
+            intensity: *intensity,
+        })
+        .collect();
+    let frames = chosen
+        .iter()
+        .map(|(&frame, lights)| {
+            let row = (sources.iter().zip(&slots))
+                .map(|(s, slot)| {
+                    lights.iter().find(|c| c.source == *s).map_or(
+                        PointLight {
+                            intensity: [0.0; 3],
+                            ..*slot
+                        },
+                        |c| c.light,
+                    )
+                })
+                .collect();
+            (frame, row)
+        })
+        .collect();
+    SceneLights {
+        sources,
+        slots,
+        frames,
+    }
+}
+
+/// The share of a slot's intensity (`slot`, [`SceneLights::slots`]) a lit
+/// frame receives (`frame`, its entry in [`SceneLights::frames`]): the
+/// ratio of the two in the slot's strongest band. A reflected light's
+/// intensity toward every frame has the same ratio between the bands, so
+/// one number scales all three; 0 for a slot with no intensity.
+pub fn slot_share(slot: &PointLight, frame: &PointLight) -> f32 {
+    let mut b = 0;
+    for k in 1..3 {
+        if slot.intensity[k] > slot.intensity[b] {
+            b = k;
+        }
+    }
+    if slot.intensity[b] > 0.0 {
+        frame.intensity[b] / slot.intensity[b]
+    } else {
+        0.0
+    }
 }
 
 /// Irradiance per band, watts per square meter, at a surface point with

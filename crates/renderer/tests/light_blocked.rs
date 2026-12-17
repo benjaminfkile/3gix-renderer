@@ -118,6 +118,7 @@ fn scene(light: [f64; 3], radius: f64, blockers: &[Placed]) -> Scene {
     };
     let shade: SceneShade = choose(blockers, &[lit], &[LIGHT_FRAME], &[radius]);
     Scene {
+        light_shares: Default::default(),
         mesh_mode: MeshMode::Surfaces,
         markers: Vec::new(),
         lines: Vec::new(),

@@ -417,7 +417,16 @@ fn three_lights_add_on_a_surface() {
     away(&mut u, 2, unit([1.0, 1.0, 0.6]), 4000.0);
     check(&mut u, 2, "three lights");
     let (_, _, scene) = u.drawn();
-    assert_eq!(scene.lights.len(), 3, "three lights: {:?}", scene.lights);
+    // Three emitted lights, and the body's reflection of each onto the
+    // others' cells (`rendering.md` 9.5), which the body itself does not
+    // receive: its surface is lit by the three alone.
+    assert_eq!(scene.lights.len(), 6, "three lights: {:?}", scene.lights);
+    let emitted: Vec<u64> = scene.lights[..3].iter().map(|l| l.frame_id).collect();
+    for l in [31, 17, 52] {
+        assert!(emitted.contains(&l), "{emitted:?}");
+    }
+    assert!(scene.lights[3..].iter().all(|l| l.frame_id == 2));
+    assert_eq!(scene.shares_of(2), [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     // The lights draw only as cells.
     for t in &scene.tiles {
         assert_eq!(t.tile.geometry.key.frame_id, 2, "only the body has tiles");

@@ -400,6 +400,7 @@ fn build(s: &Streamed, mesh: &Arc<SurfaceMesh>, view: &View, with_gas: bool) -> 
         }],
     };
     let scene = Scene {
+        light_shares: Default::default(),
         mesh_mode: MeshMode::Surfaces,
         markers: Vec::new(),
         lines: Vec::new(),

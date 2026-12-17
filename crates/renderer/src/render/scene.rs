@@ -42,6 +42,7 @@ use crate::volume::VolumeGrid;
 use crate::world::{DrawList, World};
 use gx_core::frames::FrameSystem;
 use gx_core::units::Vec3;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The near plane never moves closer than this, meters.
@@ -137,6 +138,17 @@ pub struct GasDraw {
     pub low: f64,
 }
 
+impl Scene {
+    /// The share of each of [`Scene::lights`]' intensity `frame` receives
+    /// ([`Scene::light_shares`]).
+    pub fn shares_of(&self, frame: u64) -> [f32; MAX_LIGHTS] {
+        self.light_shares
+            .get(&frame)
+            .copied()
+            .unwrap_or([1.0; MAX_LIGHTS])
+    }
+}
+
 impl GasDraw {
     /// The distance from the camera to the frame's origin, meters.
     pub fn distance(&self) -> f64 {
@@ -202,7 +214,8 @@ pub struct Scene {
     pub volumes: Vec<VolumeDraw>,
     /// Point sprites of far frames.
     pub sprites: Vec<Sprite>,
-    /// Point lights from hot matter, strongest first.
+    /// The scene's light slots, emitted and reflected
+    /// ([`crate::world::DrawList::lights`]).
     pub lights: Vec<PointLight>,
     /// Rotation from root axes into camera axes, column major.
     pub view_rotation: [[f32; 4]; 4],
@@ -214,6 +227,12 @@ pub struct Scene {
     /// outside every sheet ([`crate::inside`], `rendering.md` section 7
     /// item 14).
     pub inside: Option<crate::inside::InsideView>,
+    /// Per frame, the share of each of [`Scene::lights`]' intensity the
+    /// frame receives ([`crate::light::slot_share`]): 0 for a light it does
+    /// not receive, below 1 for a reflected light that sends it less than
+    /// the most it sends any frame. A frame not listed receives every light
+    /// whole.
+    pub light_shares: BTreeMap<u64, [f32; MAX_LIGHTS]>,
     /// What blocks light: the frames placed, the lights' disc radii, and
     /// what each lit frame's points test ([`crate::blockers`]).
     pub shade: crate::blockers::SceneShade,
@@ -366,6 +385,7 @@ pub fn build_scene(system: &FrameSystem, camera: &Camera, aspect: f64) -> Scene 
         near: near_plane(in_camera_axes, aspect, camera.fov_y) as f32,
         fov_y: camera.fov_y as f32,
         inside: None,
+        light_shares: BTreeMap::new(),
         shade: crate::blockers::SceneShade::default(),
         gas: Vec::new(),
     }
@@ -484,9 +504,18 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
     });
     scene.sprites = draw.sprites.clone();
     scene.lights = draw.lights.clone();
+    scene.light_shares = (draw.frame_lights.iter())
+        .map(|(&frame, row)| {
+            let mut shares = [0.0; MAX_LIGHTS];
+            for ((s, slot), l) in shares.iter_mut().zip(&draw.lights).zip(row) {
+                *s = crate::light::slot_share(slot, l);
+            }
+            (frame, shares)
+        })
+        .collect();
     scene.shade = place_shade(system, camera, draw, scene);
     scene.gas = place_gas(system, camera, draw);
-    scene.inside = crate::inside::view(&scene.tiles, &scene.lights, |frame| {
+    scene.inside = crate::inside::view(&scene.tiles, &scene.lights, &scene.light_shares, |frame| {
         let c = camera_in(system, camera, frame);
         [c.x, c.y, c.z]
     });

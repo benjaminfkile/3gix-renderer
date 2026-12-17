@@ -37,6 +37,26 @@ E = (I / d^2) V * max(0, n . l)
   radiant intensity `I = band_power / (4 pi)` W/sr per band. `d` and `l` come
   from the light position relative to the camera, computed in `f64` on the
   CPU and handed to the shader as `f32`. At most eight lights.
+- **Reflected light** (`rendering.md` 9.5, `light::choose_frame_lights`).
+  Each lit frame receives the eight lights that deliver the most to its
+  origin: the emitters, and every other frame's reflection of every
+  emitter but itself, of radiant intensity `(2/3) a E R^2 phi(alpha)` per
+  band, the far view's own function (`farfield::reflected_intensity`):
+  `E` the emitter's irradiance at the reflecting frame, `alpha` the angle
+  there between the emitter and the lit frame. Reflected light is not
+  reflected again. Both legs are retarded: the light left the reflecting
+  frame one light time before the lit frame is seen, and the emitter one
+  light time before that (`seen::Seen::reflected_shift`). A reflected
+  light is a light everywhere: `V`, `T_l`, sheets, gas. Its disc is the
+  ball of radius `R`.
+- **Slots and shares.** The GPU holds each light's intensity and disc once
+  per scene, in at most eight slots (`light::scene_lights`); each draw
+  carries, in the `w` of its light positions, the share of each slot's
+  intensity its frame receives (`light::slot_share`): 1 for an emitter, 0
+  for a light the frame does not receive, the ratio to the brightest for a
+  reflected light. When the drawn frames choose more than eight lights
+  between them, the slots go to those that deliver the most to any of
+  them.
 - **Matter between** (`rendering.md` 9.3, `src/blockers.rs`). `V` is the
   share of the light's disc (radius: the far view's size of its frame's
   matter) that the frames' coarse matter leaves seen: the tops of a frame's
@@ -225,8 +245,9 @@ The radius, the emission, and everything else stay the cell's. The mean
 is worked out again only when a level-0 tile's drawn geometry changes (a
 tile, overlay, or sheet arrives, or a layer is shown or hidden); per
 frame it is a look-up of the six tiles. The same value lies behind the
-sprite and behind the light the frame reflects: the renderer has no other
-path for light reflected by one frame onto another.
+sprite and behind the light the frame reflects onto other frames
+(`light::choose_frame_lights`). The sprites themselves reflect emitted
+light only.
 
 The sprite is a disc `s` pixels across, `s = 2 + log10(Y / 1e-8 W m^-2)`
 clamped to 2 to 6 (`Y` the luminance-weighted irradiance), with a flat

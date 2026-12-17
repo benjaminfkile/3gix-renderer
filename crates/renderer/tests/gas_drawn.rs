@@ -324,6 +324,7 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
         }],
     };
     let scene = Scene {
+        light_shares: Default::default(),
         mesh_mode: MeshMode::Surfaces,
         markers: Vec::new(),
         lines: Vec::new(),
