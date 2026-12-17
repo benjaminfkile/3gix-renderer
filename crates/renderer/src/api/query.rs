@@ -17,6 +17,7 @@
 
 use crate::camera::Camera;
 use crate::extract::SurfaceMesh;
+pub use crate::gas::{ellipsoid_height, ellipsoid_normal};
 use crate::tiles::TileDrawInfo;
 use crate::world::DrawList;
 use gx_core::frames::FrameSystem;
@@ -430,66 +431,6 @@ fn mesh_hits(mesh: &SurfaceMesh, o: [f64; 3], d: [f64; 3], out: &mut Vec<f64>) {
         let p = |k: usize| mesh.positions[t[k] as usize];
         out.extend(ray_triangle(o, d, p(0), p(1), p(2)));
     }
-}
-
-/// The height of `p` (frame coordinates) above the ellipsoid of radii `a`
-/// (in the x-y plane, `radius_xy`) and `c` (along z, `radius_z`), along the
-/// ellipsoid's normal.
-pub fn ellipsoid_height(p: [f64; 3], a: f64, c: f64) -> f64 {
-    if a == c {
-        return length(p) - a;
-    }
-    let rho = (p[0] * p[0] + p[1] * p[1]).sqrt();
-    let z = p[2];
-    let e2 = 1.0 - (c * c) / (a * a);
-    // The angle of the normal from the x-y plane by fixed point
-    // iteration, then the height in the form that holds on the z axis too.
-    let mut phi = z.atan2(rho * (1.0 - e2));
-    let mut h = 0.0;
-    for _ in 0..16 {
-        let s = phi.sin();
-        let n = a / (1.0 - e2 * s * s).sqrt();
-        h = rho * phi.cos() + z * s - a * (1.0 - e2 * s * s).sqrt();
-        let next = z.atan2(rho * (1.0 - e2 * n / (n + h)));
-        if next == phi {
-            break;
-        }
-        phi = next;
-    }
-    h
-}
-
-/// The unit normal of the ellipsoid of radii `a` (in the x-y plane) and `c`
-/// (along z) through `p` (frame coordinates): the direction
-/// [`ellipsoid_height`] is measured along. `None` at the origin.
-pub fn ellipsoid_normal(p: [f64; 3], a: f64, c: f64) -> Option<[f64; 3]> {
-    let l = length(p);
-    if !(l.is_finite() && l > 0.0) {
-        return None;
-    }
-    if a == c {
-        return Some(p.map(|x| x / l));
-    }
-    // The point `h` below `p` along the normal is on the ellipsoid, where
-    // the normal is the gradient of x^2/a^2 + y^2/a^2 + z^2/c^2.
-    let h = ellipsoid_height(p, a, c);
-    let rho = (p[0] * p[0] + p[1] * p[1]).sqrt();
-    let e2 = 1.0 - (c * c) / (a * a);
-    let mut phi = p[2].atan2(rho * (1.0 - e2));
-    for _ in 0..16 {
-        let s = phi.sin();
-        let n = a / (1.0 - e2 * s * s).sqrt();
-        let next = p[2].atan2(rho * (1.0 - e2 * n / (n + h)));
-        if next == phi {
-            break;
-        }
-        phi = next;
-    }
-    let (sin, cos) = phi.sin_cos();
-    if rho == 0.0 {
-        return Some([0.0, 0.0, sin.signum()]);
-    }
-    Some([cos * p[0] / rho, cos * p[1] / rho, sin])
 }
 
 /// How a point stands over the drawn base surface of its frame

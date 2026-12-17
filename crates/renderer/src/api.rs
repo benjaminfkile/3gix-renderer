@@ -106,6 +106,12 @@ pub struct SurfaceClearance {
     pub solid_sheets: bool,
 }
 
+/// How close the ratio of the flight speed to the set speed is to 1 when
+/// the glide has arrived: far above `f64` rounding of the glide's logarithm
+/// and exponential (parts in `10^15`), far below any ratio a glide in
+/// progress shows for more than an instant.
+const GLIDE_ARRIVED: f64 = 1.0e-12;
+
 /// Ticks a clearance keeps the last surface height it read while no
 /// surface tile is drawn under the camera (a tile the camera just moved
 /// over that the view does not hold yet).
@@ -1093,8 +1099,16 @@ impl Api {
                     // keeps its ratio to the set speed, so a boost that is
                     // building up or held is not cut back to the set speed
                     // by a pose written every tick (a look, a clearance).
+                    // The glide works in logarithms, so a flight speed that
+                    // has arrived at the set speed differs from it by float
+                    // rounding; such a ratio is 1.
                     let glide = if camera.speed > 0.0 && camera.cruise > 0.0 {
-                        camera.cruise / camera.speed
+                        let ratio = camera.cruise / camera.speed;
+                        if (ratio - 1.0).abs() < GLIDE_ARRIVED {
+                            1.0
+                        } else {
+                            ratio
+                        }
                     } else {
                         1.0
                     };
