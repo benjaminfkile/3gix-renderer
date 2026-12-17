@@ -93,6 +93,10 @@ worker files), and `scripts/api-surface-check.mjs` over the package's types.
 The package's versions and what each changed. Nothing in the API was
 removed or renamed.
 
+- **0.7.2**: `sheetTop`, and with it `setSurfaceClearance` with
+  `solidSheets`, no longer panic where an earlier sheet layer of the tile
+  cannot show (its top nowhere above the base) under the sheet asked
+  for. Since 0.6.0.
 - **0.7.1**: the gas pass's shader compiles in browsers. In 0.7.0 a
   browser's WGSL compiler refused two lines of it (a comparison beside
   `|` without parentheses, which the native compiler takes), so no gas

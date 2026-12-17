@@ -339,6 +339,11 @@ fn sheet_hits(
     out: &mut Vec<GridHit>,
 ) {
     let m = &tile.geometry.sheets[n];
+    // A mesh that cannot show holds no vertices and lies nowhere above
+    // what is below it (`crate::sheet_mesh::can_show`): never hit.
+    if !m.can_show {
+        return;
+    }
     grid_hits(
         tile,
         m.bounds,
@@ -945,6 +950,49 @@ mod tests {
             1e-3,
             "rise and fall",
         );
+    }
+
+    /// The top of a sheet over an earlier sheet layer that cannot show in
+    /// the tile (its top nowhere above the base, so its mesh holds no
+    /// vertices): the earlier one counts for nothing below it.
+    #[test]
+    fn a_sheet_top_over_an_earlier_sheet_that_cannot_show() {
+        let base = Arc::new(TileGeometry::under_sheets(&tile(key())));
+        let heights = &base.tile_shape.heights;
+        let lowest = heights.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let highest = heights.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let level = |top: f32, state: State| {
+            let mut st = sheet_tile(key(), SheetShape::Level(top));
+            st.state = state;
+            Arc::new(Sheet::Tile(Box::new(st)))
+        };
+        let sheets = [
+            (1, level(lowest - 40.0, State::Fluid)),
+            (2, level(highest + 40.0, State::Solid)),
+        ];
+        let geometry = crate::sheet_mesh::with_sheets(base, &sheets, &[], &BTreeSet::new());
+        assert!(!geometry.sheets[0].can_show && geometry.sheets[0].positions.is_empty());
+        assert!(geometry.sheets[1].can_show);
+        let tiles = vec![TileDrawInfo {
+            anchor: Anchor {
+                position: geometry.positions[0],
+                generation: 0,
+            },
+            geometry,
+            morph: [f32::INFINITY; 2],
+            indices: WHOLE_INDICES,
+            rhythms: Vec::new(),
+            agitation: None,
+        }];
+        let (d, _, camera) = over(&tiles[0], 32, 32);
+        let p = picture(tiles, camera);
+        let top = p
+            .sheet_top(FRAME, LAYERS[2], d)
+            .expect("the later sheet's top");
+        close(top.height, f64::from(highest) + 40.0, 1e-2, "height");
+        assert_eq!(top.state, State::Solid);
+        assert!(top.thickness > 0.0);
+        assert_eq!(p.sheet_top(FRAME, LAYERS[1], d), None);
     }
 
     /// A sheet lying on a sheet that moves keeps its thickness: its top
