@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "01-registry": {
+      "key": "registry",
+      "sha256": "7e57bc1e3d9c540188dcebfc67d5ebc01ccde9cc629d18bfba8f8dc2aa4c3be8"
+    },
+    "02-frame": {
+      "key": "frame-7",
+      "sha256": "da78a281ad55e7be75963a093304d324aa81dfcf0dcb01bcf80b986b6d008755"
+    },
+    "03-cell": {
+      "key": "7-1-0-1-0",
+      "sha256": "477d4dc43837c9052bb00570edd1b2139ad5b539a67499c8e00cb4e20a948c1a"
+    },
+    "04-level-0": {
+      "key": "s-7-0-0-0-0",
+      "sha256": "a3665600f35d5888f0c068d6751d6e848474457de7b11175ea017bc3fa8f834a"
+    },
+    "05-level-0-face-4": {
+      "key": "s-7-4-0-0-0",
+      "sha256": "f422beec715e08827aa600a42516d5bbc56dcabb0d586152e872577ffa2a5125"
+    },
+    "06-level-1": {
+      "key": "s-7-0-1-1-0",
+      "sha256": "ec54f944ef41016ba87191628a85cd538ab4b42267bcf9bfa9a60933f1cde559"
+    },
+    "07-deep": {
+      "key": "s-7-4-6-32-32",
+      "sha256": "5287163629518a04be0c9a52f1c5c5cca2dc5144727f3132f9aea4f492d42b12"
+    },
+    "08-other-frame": {
+      "key": "s-3-5-0-0-0",
+      "sha256": "180064c0351fd362d39ab5b896a21aba7bcb9a96a189ead236c8bf76a1f77c1a"
+    }
+  }
+}

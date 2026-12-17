@@ -114,6 +114,9 @@ pub struct MatterStats {
     /// held (`rendering.md` section 7 item 9,
     /// [`crate::tiles::Surfaces::sheet_counts`]).
     pub sheets: crate::tiles::SheetCounts,
+    /// Gas tiles arrived, gas tiles failed, and bytes of the gas tiles
+    /// held ([`crate::tiles::Surfaces::gas_counts`]).
+    pub gas: crate::tiles::GasCounts,
     /// Layers of surface keys answered `empty` because a coarser tile of
     /// the layer is flagged ENDS, never asked for (`rendering.md` section
     /// 7 item 16, [`crate::directions::DirectionStats::layers_ended`]).
@@ -314,6 +317,15 @@ impl OverlayInfo {
                 m.sheets.bytes as f64 / 1e6
             ));
         }
+        // Only once a gas tile has come, likewise.
+        if m.gas.arrived + m.gas.failed > 0 {
+            lines.push(format!(
+                "gas tiles {}  failed {}  {:.1} MB",
+                m.gas.arrived,
+                m.gas.failed,
+                m.gas.bytes as f64 / 1e6
+            ));
+        }
         #[cfg(feature = "memory-report")]
         if let Some((live, tiles)) = m.memory_bytes {
             lines.push(format!(
@@ -470,6 +482,7 @@ mod tests {
                 checks_failed: 0,
                 directions_requests: 5,
                 sheets: crate::tiles::SheetCounts::default(),
+                gas: crate::tiles::GasCounts::default(),
                 layers_ended: 0,
                 frame_step_p95_ms: None,
                 #[cfg(feature = "memory-report")]
@@ -492,6 +505,21 @@ mod tests {
         let with = i.lines();
         assert_eq!(with.len(), without.len() + 1);
         assert!(with.contains(&"sheet tiles 12  failed 1  ended 7  2.5 MB".to_string()));
+    }
+
+    #[test]
+    fn the_gas_line_shows_only_once_a_gas_tile_has_come() {
+        let mut i = info();
+        let without = i.lines();
+        assert!(!without.iter().any(|l| l.starts_with("gas tiles")));
+        i.matter.gas = crate::tiles::GasCounts {
+            arrived: 6,
+            failed: 0,
+            bytes: 1_200_000,
+        };
+        let with = i.lines();
+        assert_eq!(with.len(), without.len() + 1);
+        assert!(with.contains(&"gas tiles 6  failed 0  1.2 MB".to_string()));
     }
 
     #[cfg(feature = "memory-report")]

@@ -747,6 +747,30 @@ A tile without shown sheets keeps its geometry as before. Sheet counts and bytes
 `tiles::Surfaces::sheet_counts`, shown on the overlay text once a sheet
 tile has come and written to `--stats-json`.
 
+Gas tiles (`matter-format.md` 14, `rendering.md` 9.2 and 9.7, module
+`gas`): a sheet layer's answer to a surface key may be a gas tile
+(`gx_core::gas::is_gas`). It is decoded off the frame thread with the
+other sections into `tiles::DecodedTile::gas`, apart from the sheets, so
+nothing of the stack (`sheetTop`, `raycast`, the camera limit, the
+selection's extents, the hidden-below rule, the far view's albedo) sees
+it. A layer is a gas layer once a tile of it is a gas tile
+(`tiles::Surfaces::gas_layers`); a tile of the other kind from a layer
+that already answered with one kind fails like an invalid tile. Gas tiles
+are fetched to level `gas::GAS_LEVEL` (0 for now, to be fixed by
+measurement): the coordinator answers every finer key of a gas layer
+with an empty gas tile at once, as below a tile flagged ENDS
+(`directions`, module docs, item 8), so it is never asked for and nothing
+waits for it. At level 0 the six root tiles every selection already holds
+carry the gas of the whole frame. Non-empty gas tiles are held whole,
+never compacted, and counted in the memory budget; counts and bytes are
+`tiles::Surfaces::gas_counts`, shown on the overlay text once a gas tile
+has come, written to `--stats-json` and the flight report.
+`tiles::Surfaces::gas_field` gives a frame's `gas::GasField` (none for a
+frame without surface tiles): per band the extinction and scattering at
+a point, each shown layer's absorption, `forward`, and temperature, from
+`gx_core::gas::density_at`, in `f64` and owning its tiles so it can be
+used off the frame thread. Nothing is drawn of the gas yet.
+
 Rhythms (`rendering.md` 7.12, `matter-format.md` 13.4, module
 `rhythm`): a sheet mesh keeps its tile's rhythm rates and own and parent
 terms (`SheetMesh::rhythms`, `None` without rhythms). Each tick
