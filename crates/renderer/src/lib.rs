@@ -146,6 +146,7 @@ pub mod layers;
 pub mod light;
 #[cfg(feature = "memory-report")]
 pub mod memory;
+pub mod multiple;
 pub mod options;
 pub mod plan;
 pub mod protocol;

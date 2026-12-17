@@ -62,9 +62,33 @@
 //! `E_l = (I_l / d^2) V_l T_l` ([`light_irradiance`]), `p` the law of
 //! `matter-format.md` 14.4 per layer with its own `g`
 //! ([`gx_core::gas::phase`]), `B` the band radiance of each layer's
-//! temperature ([`gx_core::radiance::band_radiance`]), and `M = 0` (light
-//! scattered more than once is a later task's). It returns the radiance
-//! added and `T_v` at the end, so the caller adds `T_v L_behind`.
+//! temperature ([`gx_core::radiance::band_radiance`]), and `M = 0`. It
+//! returns the radiance added and `T_v` at the end, so the caller adds
+//! `T_v L_behind`. [`march_line_with`] is the same integral with `M`
+//! (item 6) from the estimate's tables ([`crate::multiple::Table`]), so
+//! the GPU's `M` has a CPU result to match.
+//!
+//! # Light scattered more than once (item 6)
+//!
+//! [`scattered_more`] is the reference for `M`: the light reaching a point
+//! of the gas after two or more scatterings, as `M` stands in item 1 (it
+//! is multiplied by `k_s` there), by a random walk with a fixed seed.
+//! Each walk leaves the point in a direction drawn evenly over all
+//! directions; along it a place where the light was last scattered is
+//! drawn with probability `(1/3) sum_b k_b T_b(t)` (one band drawn evenly,
+//! then a free path in it; the walk ends when the path leaves the gas or
+//! meets matter); there the light of every light is added as item 3 gives
+//! it ([`light_irradiance`], every frame's matter hiding it, the law of
+//! each layer at the angle the light turns), weighted per band by
+//! `T_b k_s,b / ((1/3) sum k T)`; then the walk turns into a new direction
+//! drawn evenly, weighted by `4 pi` times the law at the turn, and goes on.
+//! A walk whose largest weight falls below 0.05 goes on with probability
+//! one half and twice the weight, so the estimate has no bias from
+//! stopping; no walk turns more than 64 times. Its error is statistical:
+//! [`ScatteredMore::error`] is the standard error of the mean over walks.
+//! With `toward` given, the first direction is weighted by the law at the
+//! point toward the camera; without it, `M` is the mean over every
+//! direction toward the camera (the law integrates to 1).
 //!
 //! **The step rule.** Within a gas frame's shell (the ball of the
 //! ellipsoid's larger radius plus the highest stored height), a step is
@@ -91,7 +115,8 @@
 //! directions weighted by `n . w`: `u = (a + 1/2) / N_u` (with
 //! `n . w = sqrt(u)`) and `phi = 2 pi (b + 1/2) / N_phi`, each direction
 //! weighing `pi / (N_u N_phi)`. Each `L_g(w)` is [`march_line`] up to the
-//! first matter met along `w`.
+//! first matter met along `w`; [`gas_irradiance_with`] is the same with
+//! `M` from the estimate's tables.
 
 use crate::gas::{finest, place, GasField, LayerGas, GAS_LEVEL};
 use gx_core::gas::{phase, BANDS};
@@ -844,7 +869,8 @@ pub struct Line {
 /// The light sent on per meter toward the camera at `p` (scene
 /// coordinates), per band, W m^-3 sr^-1, by the gas `g` there:
 /// `k_s sum_l p(theta_l) E_l` per layer, with `toward` the unit direction
-/// from `p` toward the camera and `E_l` by [`light_irradiance`]. `M = 0`.
+/// from `p` toward the camera and `E_l` by [`light_irradiance`]. `M = 0`
+/// ([`march_line_with`] adds it).
 pub fn sent_on(scene: &Scene, p: V3, toward: V3, g: &SceneGas, quality: Quality) -> [f64; BANDS] {
     if g.layers
         .iter()
@@ -886,9 +912,34 @@ pub fn scattered(
 
 /// Item 1 along the line from `camera` (scene coordinates) along the unit
 /// `dir` for `len` meters (`f64::INFINITY` for the whole gas): the
-/// radiance the gas adds and `T_v` at the end (module docs).
+/// radiance the gas adds and `T_v` at the end (module docs), with `M = 0`.
 pub fn march_line(scene: &Scene, camera: V3, dir: V3, len: f64, quality: Quality) -> Line {
+    march_line_with(scene, camera, dir, len, quality, &[])
+}
+
+/// [`march_line`] with `M` (item 6) from `more`, the estimate's table of
+/// each gas frame that has one ([`crate::multiple::Table`], matched by
+/// frame): at each piece, `k_s M` is added to the light sent on, with
+/// `M` the sum over the scene's lights of [`crate::multiple::Table::more`]
+/// times the light's irradiance at the point with the table's own frame
+/// taken away ([`light_irradiance`] in a scene without that frame's matter
+/// and gas, which the table holds itself). With no table, `M = 0` and the
+/// result is [`march_line`]'s to the bit.
+pub fn march_line_with(
+    scene: &Scene,
+    camera: V3,
+    dir: V3,
+    len: f64,
+    quality: Quality,
+    more: &[crate::multiple::Table],
+) -> Line {
     let toward = dir.map(|x| -x);
+    let others: Vec<(&GasFrame, &crate::multiple::Table, Scene)> = (scene.gas.iter())
+        .filter_map(|g| {
+            let t = more.iter().find(|t| t.frame_id == g.field.frame_id)?;
+            Some((g, t, scene.without(g.field.frame_id)))
+        })
+        .collect();
     let mut t_v = [1.0; BANDS];
     let mut radiance = [0.0; BANDS];
     let mut planck: Vec<(f64, [f64; BANDS])> = Vec::new();
@@ -898,6 +949,14 @@ pub fn march_line(scene: &Scene, camera: V3, dir: V3, len: f64, quality: Quality
         }
         let scattered = sent_on(scene, p, toward, g, quality);
         let mut source = scattered;
+        for (frame, table, rest) in &others {
+            let m = more_at(frame, table, rest, p, quality);
+            for l in &g.layers {
+                for b in 0..BANDS {
+                    source[b] += l.scattering[b] * m[b];
+                }
+            }
+        }
         for l in &g.layers {
             let b_t = match planck.iter().find(|(t, _)| *t == l.temperature) {
                 Some((_, b)) => *b,
@@ -929,6 +988,59 @@ pub fn march_line(scene: &Scene, camera: V3, dir: V3, len: f64, quality: Quality
     }
 }
 
+/// `M` at `p` (scene coordinates) from one frame's table: per light, the
+/// table's value for the light's direction in the frame's axes times the
+/// light's irradiance in `rest` (the scene without that frame).
+fn more_at(
+    frame: &GasFrame,
+    table: &crate::multiple::Table,
+    rest: &Scene,
+    p: V3,
+    quality: Quality,
+) -> [f64; BANDS] {
+    let q = frame.placement.to_frame(p);
+    let mut out = [0.0; BANDS];
+    for light in &rest.lights {
+        let to = sub(light.position, p);
+        if length(to) <= 0.0 {
+            continue;
+        }
+        let l = frame.placement.axes.map(|a| dot(a, unit(to)));
+        let per = table.more(q, l);
+        if per.iter().all(|&x| x <= 0.0) {
+            continue;
+        }
+        let e = light_irradiance(rest, p, light, quality);
+        for b in 0..BANDS {
+            out[b] += per[b] * e[b];
+        }
+    }
+    out
+}
+
+impl Scene {
+    /// The scene without frame `frame_id`'s matter and gas.
+    fn without(&self, frame_id: u64) -> Scene {
+        let own = |m: &Matter| match m {
+            Matter::Surface(t) => t.frame_id == frame_id,
+            // Gas tiles of a frame without surface tiles are ignored, so
+            // a frame with gas has no cell matter here.
+            Matter::Cell(_) => false,
+        };
+        Scene {
+            blockers: (self.blockers.iter())
+                .filter(|b| !own(&b.matter))
+                .cloned()
+                .collect(),
+            gas: (self.gas.iter())
+                .filter(|g| g.field.frame_id != frame_id)
+                .cloned()
+                .collect(),
+            lights: self.lights.clone(),
+        }
+    }
+}
+
 /// How far along the unit `dir` from `p` (scene coordinates) the first
 /// matter is met, meters, or `f64::INFINITY`.
 pub fn first_matter(scene: &Scene, p: V3, dir: V3, quality: Quality) -> f64 {
@@ -957,6 +1069,20 @@ pub fn gas_irradiance(
     turns: usize,
     quality: Quality,
 ) -> [f64; BANDS] {
+    gas_irradiance_with(scene, p, n, rings, turns, quality, &[])
+}
+
+/// [`gas_irradiance`] with `M` from the estimate's tables `more`: each
+/// direction's `L_g` is [`march_line_with`].
+pub fn gas_irradiance_with(
+    scene: &Scene,
+    p: V3,
+    n: V3,
+    rings: usize,
+    turns: usize,
+    quality: Quality,
+    more: &[crate::multiple::Table],
+) -> [f64; BANDS] {
     let p = scene.blockers.iter().fold(p, |p, b| b.lift(p));
     let (e1, e2) = across(n);
     let mut sum = [0.0; BANDS];
@@ -969,7 +1095,7 @@ pub fn gas_irradiance(
                 side * phi.cos() * e1[k] + side * phi.sin() * e2[k] + up * n[k]
             });
             let len = first_matter(scene, p, w, quality);
-            let line = march_line(scene, p, w, len, quality);
+            let line = march_line_with(scene, p, w, len, quality, more);
             for (s, l) in sum.iter_mut().zip(line.radiance) {
                 *s += l;
             }
@@ -977,6 +1103,181 @@ pub fn gas_irradiance(
     }
     let weight = PI / (rings * turns) as f64;
     sum.map(|s| s * weight)
+}
+
+/// What [`scattered_more`] gives at a point: `M` and its statistical
+/// error, per band.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ScatteredMore {
+    /// `M`: the light reaching the point after two or more scatterings,
+    /// W m^-2 sr^-1 per band, as it stands in item 1.
+    pub more: [f64; BANDS],
+    /// The standard error of [`ScatteredMore::more`] over the walks.
+    pub error: [f64; BANDS],
+    /// The part of [`ScatteredMore::more`] scattered exactly twice.
+    pub second: [f64; BANDS],
+}
+
+/// A random number generator with a fixed seed (SplitMix64), so the
+/// reference gives the same numbers on every run.
+struct Draws(u64);
+
+impl Draws {
+    /// A number in `[0, 1)`.
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// A unit direction drawn evenly over all directions.
+    fn direction(&mut self) -> V3 {
+        let z = 1.0 - 2.0 * self.next();
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let a = 2.0 * PI * self.next();
+        [r * a.cos(), r * a.sin(), z]
+    }
+}
+
+/// The law of the gas `g` at the cosine `c` per band, weighted by each
+/// layer's share of the scattering: `sum k_s,layer p_layer(c) / k_s`.
+fn mixed_phase(g: &SceneGas, c: f64) -> [f64; BANDS] {
+    let mut num = [0.0; BANDS];
+    let mut den = [0.0; BANDS];
+    for l in &g.layers {
+        let ph = phase(l.forward, c);
+        for b in 0..BANDS {
+            num[b] += l.scattering[b] * ph;
+            den[b] += l.scattering[b];
+        }
+    }
+    core::array::from_fn(|b| if den[b] > 0.0 { num[b] / den[b] } else { 0.0 })
+}
+
+/// The reference for `M` at `p` (scene coordinates) toward the camera
+/// along the unit `toward`, or the mean over every such direction with
+/// `None` (module docs): `walks` random walks drawn from `seed`.
+pub fn scattered_more(
+    scene: &Scene,
+    p: V3,
+    toward: Option<V3>,
+    walks: usize,
+    seed: u64,
+    quality: Quality,
+) -> ScatteredMore {
+    let mut draws = Draws(seed);
+    let at_p = scene.gas_at(p);
+    let mut sum = [0.0; BANDS];
+    let mut sum2 = [0.0; BANDS];
+    let mut second = [0.0; BANDS];
+    for _ in 0..walks {
+        let mut dir = draws.direction();
+        let mut weight = match toward {
+            Some(v) => mixed_phase(&at_p, dot(dir.map(|x| -x), v)).map(|x| 4.0 * PI * x),
+            None => [1.0; BANDS],
+        };
+        let mut from = p;
+        let mut total = [0.0; BANDS];
+        for turn in 0..64 {
+            let len = first_matter(scene, from, dir, quality);
+            let mut pieces: Vec<(f64, f64, SceneGas)> = Vec::new();
+            walk(scene, from, dir, len, quality.step_scale, |ds, mid, g| {
+                if g.largest() > 0.0 {
+                    let s = dot(sub(mid, from), dir) - 0.5 * ds;
+                    pieces.push((s, ds, g.clone()));
+                }
+            });
+            // A free path in one band drawn evenly.
+            let band = ((draws.next() * BANDS as f64) as usize).min(BANDS - 1);
+            let target = -(1.0 - draws.next()).ln();
+            let mut tau = [0.0; BANDS];
+            let mut hit: Option<(f64, SceneGas)> = None;
+            for (s, ds, g) in &pieces {
+                let k = g.extinction[band];
+                if tau[band] + k * ds >= target && k > 0.0 {
+                    let into = (target - tau[band]) / k;
+                    for (t, k) in tau.iter_mut().zip(g.extinction) {
+                        *t += k * into;
+                    }
+                    hit = Some((s + into, g.clone()));
+                    break;
+                }
+                for (t, k) in tau.iter_mut().zip(g.extinction) {
+                    *t += k * ds;
+                }
+            }
+            let Some((t, g)) = hit else {
+                break;
+            };
+            let t_b = tau.map(|x| (-x).exp());
+            let pdf: f64 = (0..BANDS).map(|b| g.extinction[b] * t_b[b]).sum::<f64>() / 3.0;
+            if pdf <= 0.0 {
+                break;
+            }
+            let y = add_scaled(from, dir, t);
+            for b in 0..BANDS {
+                weight[b] *= t_b[b] / pdf;
+            }
+            // The light of every light scattered at `y` toward `from`.
+            let back = dir.map(|x| -x);
+            for light in &scene.lights {
+                let e = light_irradiance(scene, y, light, quality);
+                if e.iter().all(|&x| x <= 0.0) {
+                    continue;
+                }
+                let travel = unit(sub(y, light.position));
+                let c = dot(travel, back);
+                for l in &g.layers {
+                    let ph = phase(l.forward, c);
+                    for b in 0..BANDS {
+                        let add = weight[b] * l.scattering[b] * ph * e[b];
+                        total[b] += add;
+                        if turn == 0 {
+                            second[b] += add;
+                        }
+                    }
+                }
+            }
+            // Turn.
+            let next = draws.direction();
+            let ks: [f64; BANDS] =
+                core::array::from_fn(|b| (g.layers.iter()).map(|l| l.scattering[b]).sum::<f64>());
+            let ph = mixed_phase(&g, dot(next, dir));
+            for b in 0..BANDS {
+                weight[b] *= 4.0 * PI * ks[b] * ph[b];
+            }
+            let largest = weight.iter().copied().fold(0.0, f64::max);
+            if largest <= 0.0 {
+                break;
+            }
+            if largest < 0.05 {
+                if draws.next() < 0.5 {
+                    break;
+                }
+                weight = weight.map(|w| 2.0 * w);
+            }
+            from = y;
+            dir = next;
+        }
+        for b in 0..BANDS {
+            sum[b] += total[b];
+            sum2[b] += total[b] * total[b];
+        }
+    }
+    let n = walks.max(1) as f64;
+    let more = sum.map(|s| s / n);
+    let error = core::array::from_fn(|b| {
+        let var = (sum2[b] / n - more[b] * more[b]).max(0.0);
+        (var / (n - 1.0).max(1.0)).sqrt()
+    });
+    ScatteredMore {
+        more,
+        error,
+        second: second.map(|s| s / n),
+    }
 }
 
 #[cfg(test)]
