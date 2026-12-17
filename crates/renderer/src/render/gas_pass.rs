@@ -210,15 +210,13 @@
 
 //! # Surfaces under gas
 //!
-//! `rendering.md` section 9 item 4 on surface tiles, sheets' tops, and
-//! what lies below a sheet (`shaders/surface.wgsl`, `under_gas`,
-//! `gas_through`, `gas_irradiance`). Per frame with gas, one segment of
+//! `rendering.md` section 9 item 4 on surface tiles, sheets' tops, what
+//! lies below a sheet, and cell meshes (`shaders/surface.wgsl`,
+//! `under_gas`, `gas_through`, `gas_irradiance`; a draw finds its frame's
+//! segment in its model's `morph.z`). Per frame with gas, one segment of
 //! the surface lookup ([`GasPass::surface_light`], [`SURFACE_SEGMENT`]
-//! values, 5.3 MB), made by `cs_surface_depth` and `cs_surface_gas` when
-//! the optical depth table is made or the clearance map is made new (so
-//! when a light has turned [`GRID_TURN`] as seen from the frame, the rule
-//! of section 4 for a change of light), its header (the frame's origin
-//! relative to the camera, its radii) written each frame:
+//! values, 6.0 MB), its header (the frame's origin relative to the camera,
+//! its radii) written each frame:
 //!
 //! - `T_l`: over the coarse tops' own grid ([`SL_T_SIDE`] per face edge),
 //!   at the coarse top `h0` and at `h1`, an eighth of the gas above it,
@@ -227,35 +225,51 @@
 //!   reads it bilinearly between the four places around it, exponential
 //!   in height between `h0` and `h1` (a point below the top taken as on
 //!   it): 4 x (2 + 6) values per light. Every light's irradiance at the
-//!   point is multiplied by it.
-//! - `E_g`: over a coarser grid ([`SL_E_SIDE`] per face edge), at the
+//!   point is multiplied by it. Read straight from the table at the pixel
+//!   instead, and from a table of 9 places per face edge, it gives the
+//!   same values to 0.3 percent near the edge of the lit side: the grid
+//!   adds nothing measurable there.
+//! - `E_g`: over the same grid ([`SL_E_SIDE`] per face edge), at the
 //!   coarse top, `F = integral over the half space above the ellipsoid's
 //!   plane of L_g(w) w dw` per band, from [`SL_DIRECTIONS`] lines marched
 //!   by the gas pass's own march (even in solid angle) out of the ball
-//!   around the gas; a point reads `E_g = max(0, n . F)`, bilinear between
-//!   the four places around it (36 values). This is exact for the
-//!   ellipsoid's normal up to the directions marched; for a tilted normal
-//!   it counts the directions below its own plane with a negative weight
-//!   and leaves out those below the ellipsoid's plane. A point above the
-//!   coarse top takes the value at the top. The surface adds
-//!   `(albedo / pi) E_g`; a sheet's top, and what is below a sheet, take
-//!   it through the sheet's `T` along the normal; the mirror term does not
-//!   reflect the gas.
+//!   around the gas; a point reads `E_g = max(0, n . F)`, with `F` between
+//!   the four places around it as its length (the logarithm bilinear:
+//!   `E_g` falls exponentially past the edge of the lit side, where read
+//!   linearly it carried light into the dark, 60 percent at 95 degrees)
+//!   and its direction (the bilinear sum of the unit directions), 36
+//!   values a place. A point above the coarse top takes the value at the
+//!   top. The surface adds `(albedo / pi) E_g`; a sheet's top, and what is
+//!   below a sheet, take it through the sheet's `T` along the normal; the
+//!   mirror term does not reflect the gas.
+//!
+//!   The vector form is exact for the ellipsoid's normal up to the
+//!   directions marched. For a tilted normal it counts the directions
+//!   below the normal's own plane (but above the ellipsoid's) with a
+//!   negative weight, and leaves out those above the normal's plane but
+//!   below the ellipsoid's; measured by the reference alone
+//!   (`tests/gas_tiles_drawn.rs`,
+//!   `the_vector_form_of_e_g_for_a_tilted_normal`, run with `--ignored`).
+//!
+//! Made whole when the optical depth table or the clearance map is made
+//! whole, or the frame's segment moved; when the clearance map is made new
+//! a part at a time (a light turned [`GRID_TURN`] as seen from the frame),
+//! the lookup is made again a part at a time too, [`SL_E_PART`] places of
+//! the gas's light grid a frame (the light grid with the first part), into
+//! a staging buffer of one segment, while the old lookup serves; copied
+//! into the segment when complete.
 //!
 //! Measured against the reference (`tests/gas_tiles_drawn.rs`,
 //! `surfaces_under_the_gas_match_the_reference`, the example gases, the
-//! surface seen from above the gas): in full light within 1.8 percent;
-//! near the edge of the lit side and past it the coarse `E_g` grid is off
-//! (15 to 36 percent at 80 to 89 degrees from the point under the light,
-//! 17 to 190 percent past the edge where only the gas lights the surface,
-//! with 33 places per face edge; 54 to 700 percent with 17): `E_g` falls
-//! faster across the edge than the grid's spacing, and bilinear reading
-//! carries light into the dark side. A finer grid near the edge, or one
-//! that follows the light, is left to do.
+//! surface seen from above the gas, the three groups the gas views are
+//! judged in): the lights' light within 1.4 percent, the gas's light
+//! within 2.8 percent near the edge of the lit side and 1.8 percent past
+//! it.
 //!
 //! Work: `cs_surface_depth` `6 x 65 x 65` invocations of `16 L` table
-//! lookups; `cs_surface_gas` `6 x 33 x 33 x 64` lines of the gas pass's
-//! march, each up to [`SLICES`] spans. Both only when a light has turned.
+//! lookups; `cs_surface_gas` `6 x 65 x 65 x 64` lines of the gas pass's
+//! march, each up to [`SLICES`] spans: about 160 ms of GPU time whole on
+//! the machine measured, so made whole only with the table or the map.
 
 use super::scene::{GasDraw, Scene};
 use crate::blockers::FrameShade;
@@ -300,8 +314,13 @@ pub const SL_T_SIDE: u32 = 65;
 /// each.
 pub const SL_T_STRIDE: u32 = 2 + 6 * crate::light::MAX_LIGHTS as u32;
 /// Places per face edge of the surface lookup's grid of the gas's light
-/// (`SL_E_SIDE`).
-pub const SL_E_SIDE: u32 = 33;
+/// (`SL_E_SIDE`): the light grid's own. 33 leaves 10 to 16 percent past
+/// the edge of the lit side, where `E_g` bends faster than its spacing.
+pub const SL_E_SIDE: u32 = 65;
+/// Places of the gas's light grid made in one frame while a surface lookup
+/// is made again (module docs, "Surfaces under gas"): about 1 ms of GPU
+/// time on the machine measured (an Apple M4; 128 measured 2 ms).
+pub const SL_E_PART: u32 = 64;
 /// Values per place of the gas's light grid (`SL_E_STRIDE`): `F` per band.
 pub const SL_E_STRIDE: u32 = 9;
 /// Values of the header of a frame's surface lookup (`SL_HEADER`).
@@ -586,6 +605,14 @@ struct FrameGas {
     /// The first value of the segment of [`GasPass::surface_light`] its
     /// surface lookup was made into, if made.
     surface_for: Option<u32>,
+    /// The surface lookup being made again a part at a time: the next
+    /// place of the gas's light grid to make, and whether to begin again
+    /// when done (the clearance map was made new meanwhile).
+    surface_next: Option<u32>,
+    surface_again: bool,
+    /// Where the surface lookup is made before it is copied into the
+    /// frame's segment (one segment's size, made with the first lookup).
+    staging: Option<wgpu::Buffer>,
 }
 
 /// A clearance map being made again a part at a time ([`MAP_PART`] rows a
@@ -751,7 +778,8 @@ impl GasPass {
                     + f.map.as_ref().map_or(0, map_bytes)
                     + f.dirs.size()
                     + f.dirs_next.size()
-                    + f.uniform.size();
+                    + f.uniform.size()
+                    + f.staging.as_ref().map_or(0, wgpu::Buffer::size);
                 f.data.size()
                     + 8 * u64::from(v.width)
                         * u64::from(v.height)
@@ -849,7 +877,7 @@ impl GasPass {
     /// ([`MAP_PART`]): frames must keep coming until it is swapped in
     /// (`crate::redraw`, the window loops), even when nothing else changes.
     pub fn pending(&self) -> bool {
-        self.frames.values().any(|f| f.next.is_some())
+        (self.frames.values()).any(|f| f.next.is_some() || f.surface_next.is_some())
     }
 
     /// Readies the gas of `scene` before the surface pass (module docs,
@@ -930,6 +958,9 @@ impl GasPass {
                         next: None,
                         last_drawn: frame,
                         surface_for: None,
+                        surface_next: None,
+                        surface_again: false,
+                        staging: None,
                     },
                 );
             }
@@ -940,7 +971,6 @@ impl GasPass {
             let mut uniform =
                 globals_for(scene, draw, &shade, own, light_count, size, pre, lattice);
             let first = surface_first_of(scene, id);
-            uniform.depth[2] = first as f32;
             let f = self.frames.get_mut(&id).expect("inserted above");
             f.last_drawn = frame;
             let lights = light_count.max(1);
@@ -1008,7 +1038,11 @@ impl GasPass {
                     ],
                 })
             };
-            let mut lookup_stale = f.table_low != Some(draw.low);
+            // The surface lookup is made whole when the table or the map is
+            // made whole; when the map is made new a part at a time, it is
+            // made again a part at a time too, the old one serving.
+            let mut lookup_whole = f.table_low != Some(draw.low);
+            let mut lookup_stale = false;
             if f.table_low != Some(draw.low) {
                 // The optical depth table: made when the gas or the frame's
                 // lowest top changes, never when a light turns.
@@ -1089,7 +1123,7 @@ impl GasPass {
                 }
                 if whole {
                     f.grid_key = Some(key);
-                    lookup_stale = true;
+                    lookup_whole = true;
                 } else if let Some(r) = f.next.as_mut() {
                     r.done = to;
                     if to >= layers {
@@ -1120,9 +1154,39 @@ impl GasPass {
                 4 * u64::from(first),
                 bytemuck::cast_slice(&header),
             );
-            if remade || lookup_stale || f.surface_for != Some(first) {
-                f.surface_for = Some(first);
-                self.lookups_made += 1;
+            let total = 6 * SL_E_SIDE * SL_E_SIDE;
+            let whole = remade || lookup_whole || f.surface_for != Some(first);
+            if whole {
+                f.surface_next = None;
+                f.surface_again = false;
+            } else if lookup_stale {
+                if f.surface_next.is_some() {
+                    f.surface_again = true;
+                } else {
+                    f.surface_next = Some(0);
+                }
+            }
+            // The places of the gas's light grid made this frame: all of
+            // them, or the next SL_E_PART while the old lookup serves. Made
+            // into the frame's staging buffer, copied into its segment when
+            // complete.
+            let part = if whole {
+                Some((0, total))
+            } else {
+                f.surface_next.map(|p| (p, (p + SL_E_PART).min(total)))
+            };
+            if let Some((from, to)) = part {
+                let staging = f.staging.get_or_insert_with(|| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gas surface lookup being made"),
+                        size: 4 * u64::from(SURFACE_SEGMENT),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    })
+                });
+                uniform.depth[2] = 0.0;
+                uniform.depth[3] = from as f32;
+                queue.write_buffer(&f.uniform, 0, bytemuck::bytes_of(&uniform));
                 let map_view = (f.map.as_ref().expect("made above"))
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 // The optical depths read the gas's uniform, the coarse
@@ -1143,10 +1207,7 @@ impl GasPass {
                 let d1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("gas surface depths"),
                     layout: &self.depth_lookup_pipeline.get_bind_group_layout(1),
-                    entries: &[
-                        texture_entry(19, &table_view),
-                        buffer_entry(23, &self.surface),
-                    ],
+                    entries: &[texture_entry(19, &table_view), buffer_entry(23, staging)],
                 });
                 let e0 = group0(self.gas_lookup_pipeline.get_bind_group_layout(0));
                 let e1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1156,21 +1217,39 @@ impl GasPass {
                         texture_entry(15, &map_view),
                         buffer_entry(16, &f.dirs),
                         texture_entry(19, &table_view),
-                        buffer_entry(23, &self.surface),
+                        buffer_entry(23, staging),
                     ],
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas surface lookup"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.depth_lookup_pipeline);
-                pass.set_bind_group(0, &d0, &[]);
-                pass.set_bind_group(1, &d1, &[]);
-                pass.dispatch_workgroups(SL_T_SIDE.div_ceil(8), (6 * SL_T_SIDE).div_ceil(8), 1);
+                if from == 0 {
+                    pass.set_pipeline(&self.depth_lookup_pipeline);
+                    pass.set_bind_group(0, &d0, &[]);
+                    pass.set_bind_group(1, &d1, &[]);
+                    pass.dispatch_workgroups(SL_T_SIDE.div_ceil(8), (6 * SL_T_SIDE).div_ceil(8), 1);
+                }
                 pass.set_pipeline(&self.gas_lookup_pipeline);
                 pass.set_bind_group(0, &e0, &[]);
                 pass.set_bind_group(1, &e1, &[]);
-                pass.dispatch_workgroups(6 * SL_E_SIDE * SL_E_SIDE, 1, 1);
+                pass.dispatch_workgroups(to - from, 1, 1);
+                drop(pass);
+                if to >= total {
+                    encoder.copy_buffer_to_buffer(
+                        staging,
+                        4 * u64::from(SL_HEADER),
+                        &self.surface,
+                        4 * u64::from(first + SL_HEADER),
+                        4 * u64::from(SURFACE_SEGMENT - SL_HEADER),
+                    );
+                    f.surface_for = Some(first);
+                    self.lookups_made += 1;
+                    f.surface_next = f.surface_again.then_some(0);
+                    f.surface_again = false;
+                } else {
+                    f.surface_next = Some(to);
+                }
             }
         }
         self.frames.retain(|_, f| f.last_drawn == frame);

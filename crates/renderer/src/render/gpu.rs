@@ -429,7 +429,9 @@ struct LightGpu {
 struct SurfaceGlobals {
     view_proj: [[f32; 4]; 4],
     counts: [u32; 4],
-    /// x: the pre-exposure.
+    /// x: the pre-exposure; y, z: the shares of the lights' light and of
+    /// the gas's light a surface under gas takes
+    /// ([`Renderer::set_surface_gas_terms`]).
     params: [f32; 4],
     lights: [LightGpu; MAX_LIGHTS],
     blockers: [BlockerGpu; MAX_BLOCKERS],
@@ -836,6 +838,12 @@ pub struct Renderer {
     gpu_timer: super::gpu_timer::GpuTimer,
     /// Gas tiles drawn ([`super::gas_pass`]).
     gas: super::gas_pass::GasPass,
+    /// Test hooks ([`Renderer::set_surface_gas_terms`],
+    /// [`Renderer::set_gas_drawn`]): the shares of a light's light and of
+    /// the gas's light a surface under gas takes, and whether the gas
+    /// itself is drawn.
+    surface_gas_terms: [f32; 2],
+    gas_drawn: bool,
     /// Per-frame CPU time of [`Renderer::render`], milliseconds.
     record_times: crate::clock::StepTimes,
 }
@@ -1980,6 +1988,8 @@ impl Renderer {
             last_exposure: None,
             gpu_timer: super::gpu_timer::GpuTimer::new(device, queue),
             gas,
+            surface_gas_terms: [1.0, 1.0],
+            gas_drawn: true,
             record_times: crate::clock::StepTimes::new(),
         }
     }
@@ -2258,6 +2268,22 @@ impl Renderer {
     /// The render scale ([`Renderer::set_render_scale`]).
     pub fn render_scale(&self) -> f64 {
         self.render_scale
+    }
+
+    /// For the tests: whether a surface under gas takes a light's light
+    /// through the gas (`light`) and the gas's own light (`gas`)
+    /// (`rendering.md` section 9 item 4), so each can be judged alone. A
+    /// surface under no gas is not affected. Both are on by default.
+    pub fn set_surface_gas_terms(&mut self, light: bool, gas: bool) {
+        self.surface_gas_terms = [f32::from(u8::from(light)), f32::from(u8::from(gas))];
+    }
+
+    /// For the tests: whether the gas itself is drawn. Its lookups are made
+    /// and the surfaces under it lit as always; off, a picture shows the
+    /// surfaces as they are lit under the gas with nothing in front, the
+    /// `L_behind` of `rendering.md` section 9 item 1. On by default.
+    pub fn set_gas_drawn(&mut self, drawn: bool) {
+        self.gas_drawn = drawn;
     }
 
     /// Sets the render scale, [`RENDER_SCALE_MIN`] to 1: matter is drawn
@@ -2854,7 +2880,12 @@ impl Renderer {
         let surface_globals = SurfaceGlobals {
             view_proj,
             counts: [light_count as u32, 0, 0, 0],
-            params: [pre, 0.0, 0.0, 0.0],
+            params: [
+                pre,
+                self.surface_gas_terms[0],
+                self.surface_gas_terms[1],
+                0.0,
+            ],
             lights,
             blockers,
         };
@@ -2966,7 +2997,13 @@ impl Renderer {
                 ],
                 offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
                 lights: draw.lights.map(|p| [p[0], p[1], p[2], 0.0]),
-                morph: [0.0; 4],
+                // Cell meshes under gas take T_l and E_g as tiles do.
+                morph: [
+                    0.0,
+                    0.0,
+                    super::gas_pass::surface_lookup_of(scene, draw.mesh.key.frame_id),
+                    0.0,
+                ],
                 shade: shade_masks(&scene.shade, draw.mesh.key.frame_id),
             };
             let at = i * MODEL_STRIDE as usize;
@@ -3382,7 +3419,7 @@ impl Renderer {
             pass.draw(0..6, 0..self.sprites.len);
             stats.sprites = self.sprites.len as usize;
         }
-        if scene.mesh_mode == MeshMode::Surfaces {
+        if scene.mesh_mode == MeshMode::Surfaces && self.gas_drawn {
             stats.gas = self.gas.draw(
                 &self.device,
                 &mut encoder,
@@ -3394,9 +3431,11 @@ impl Renderer {
                 &self.targets.depth,
                 (self.width, self.height),
             );
+            stats.gas_work = self.gas.work;
+        }
+        if scene.mesh_mode == MeshMode::Surfaces {
             stats.gas_grids = self.gas.grids_made;
             stats.gas_lookups = self.gas.lookups_made;
-            stats.gas_work = self.gas.work;
         }
         if let (Some(inside), MeshMode::Surfaces) = (&scene.inside, scene.mesh_mode) {
             self.draw_inside(&mut encoder, scene, inside, &rhythm_at, pre);

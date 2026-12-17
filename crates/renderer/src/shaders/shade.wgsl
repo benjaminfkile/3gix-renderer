@@ -18,7 +18,9 @@ struct Globals {
     view_proj: mat4x4<f32>,
     // x: number of lights in use.
     counts: vec4<u32>,
-    // x: the pre-exposure (render::gpu): what the output is multiplied by.
+    // x: the pre-exposure (render::gpu): what the output is multiplied by;
+    // y, z (the surface pass): the shares of the lights' light and of the
+    // gas's light a surface under gas takes, 1 but in the tests.
     params: vec4<f32>,
     lights: array<Light, 8>,
     // The frames whose matter can hide a light (src/blockers.rs).

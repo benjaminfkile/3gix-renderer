@@ -929,7 +929,7 @@ fn light_visible(i: u32, rel: vec3<f32>) -> f32 {
 const SL_HEADER: u32 = 8u;
 const SL_T_SIDE: u32 = 65u;
 const SL_T_STRIDE: u32 = 50u;
-const SL_E_SIDE: u32 = 33u;
+const SL_E_SIDE: u32 = 65u;
 const SL_E_STRIDE: u32 = 9u;
 
 // Where a point lies in its frame's surface lookup: ok false when the
@@ -990,19 +990,29 @@ fn gas_through(u: UnderGas, i: u32) -> vec3<f32> {
         let wy = select(1.0 - c.w, c.w, k / 2u == 1u);
         lg += (l0 + (l1 - l0) * f) * (wx * wy);
     }
-    return exp(-exp(lg));
+    // globals.params.y: the share of the lights' light the tests keep
+    // (render::gpu::Renderer::set_surface_gas_terms), 1 otherwise.
+    return exp(-exp(lg)) * globals.params.y;
 }
 
-// E_g at the point for the unit normal n (root axes): max(0, n . F) with
-// F bilinear between the four places around the point (at their coarse
-// tops: a point above the top takes the value at it).
+// The least length of F (W m^-2) the lookup's logarithm is taken of: far
+// below any light a surface shows.
+const E_FLOOR: f32 = 1.0e-20;
+
+// E_g at the point for the unit normal n (root axes): max(0, n . F),
+// with F between the four places around the point (at their coarse tops:
+// a point above the top takes the value at it) as its length and its
+// direction apart: the length's logarithm bilinear, as E_g falls
+// exponentially past the lit side's edge, and the direction as the
+// bilinear sum of the unit directions.
 fn gas_irradiance(u: UnderGas, n: vec3<f32>) -> vec3<f32> {
     if !u.ok {
         return vec3<f32>(0.0);
     }
     let nf = vec3<f32>(dot(model.c0.xyz, n), dot(model.c1.xyz, n), dot(model.c2.xyz, n));
     let c = sl_cell(u.g, SL_E_SIDE);
-    var e = vec3<f32>(0.0);
+    var lg = vec3<f32>(0.0);
+    var dir: array<vec3<f32>, 3>;
     for (var k = 0u; k < 4u; k++) {
         let ij = vec2<u32>(c.xy) + vec2<u32>(k % 2u, k / 2u);
         let base = u.first + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE
@@ -1011,8 +1021,17 @@ fn gas_irradiance(u: UnderGas, n: vec3<f32>) -> vec3<f32> {
         let wy = select(1.0 - c.w, c.w, k / 2u == 1u);
         for (var b = 0u; b < 3u; b++) {
             let f = vec3<f32>(surface_light[base + b * 3u], surface_light[base + b * 3u + 1u], surface_light[base + b * 3u + 2u]);
-            e[b] += dot(nf, f) * (wx * wy);
+            let len = length(f);
+            lg[b] += log(max(len, E_FLOOR)) * (wx * wy);
+            dir[b] += f / max(len, E_FLOOR) * (wx * wy);
         }
     }
-    return max(e, vec3<f32>(0.0));
+    var e = vec3<f32>(0.0);
+    for (var b = 0u; b < 3u; b++) {
+        let d = dir[b] / max(length(dir[b]), 1.0e-30);
+        e[b] = max(exp(lg[b]) * dot(nf, d), 0.0);
+    }
+    // globals.params.z: the share of the gas's light the tests keep, 1
+    // otherwise.
+    return e * globals.params.z;
 }

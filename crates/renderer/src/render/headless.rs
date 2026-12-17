@@ -178,6 +178,19 @@ impl Headless {
         self.renderer.set_render_scale(scale);
     }
 
+    /// For the tests: whether a surface under gas takes the lights' light
+    /// and the gas's own light
+    /// ([`crate::render::gpu::Renderer::set_surface_gas_terms`]).
+    pub fn set_surface_gas_terms(&mut self, light: bool, gas: bool) {
+        self.renderer.set_surface_gas_terms(light, gas);
+    }
+
+    /// For the tests: whether the gas itself is drawn
+    /// ([`crate::render::gpu::Renderer::set_gas_drawn`]).
+    pub fn set_gas_drawn(&mut self, drawn: bool) {
+        self.renderer.set_gas_drawn(drawn);
+    }
+
     /// What the last frame drew.
     pub fn stats(&self) -> FrameStats {
         self.renderer.stats()

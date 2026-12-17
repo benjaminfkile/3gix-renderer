@@ -6,11 +6,13 @@
 //! (`matter-format.md` 14.5), lit by one far light. Every value is made
 //! up.
 //!
-//! Each scene is drawn with and without its gas. A pixel's radiance with
-//! gas is compared with the reference's `L + T_v L_behind`, `L` and `T_v`
-//! from `march_line` along the line the pixel's center sees (up to the
-//! first matter) and `L_behind` the pixel drawn without gas, so the
-//! comparison is of what the gas pass adds and takes away.
+//! Each scene is drawn with its gas, and with the gas itself not drawn
+//! (`Headless::set_gas_drawn`; the surfaces still lit under it, section 9
+//! item 4). A pixel's radiance with gas is compared with the reference's
+//! `L + T_v L_behind`, `L` and `T_v` from `march_line` along the line the
+//! pixel's center sees (up to the first matter) and `L_behind` the pixel
+//! drawn with the gas not drawn, so the comparison is of what the gas pass
+//! adds and takes away.
 
 use gx_core::gas::{GasTile, BANDS};
 use gx_core::key::{CellKey, SurfaceKey, SURFACE_FACES};
@@ -397,7 +399,7 @@ fn on_the_edge(d: &Drawn, forward: V3, i: u32, j: u32, quality: Quality) -> bool
     hits.iter().any(|&h| h) && !hits.iter().all(|&h| h)
 }
 
-/// Draws `body` from `view` with and without gas and compares every
+/// Draws `body` from `view` with its gas drawn and not and compares every
 /// `stride`-th pixel with the reference, but for the pixels the edge of
 /// the matter crosses ([`on_the_edge`]).
 fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
@@ -414,9 +416,12 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
 fn compare_at(name: &str, body: &Body, view: &View, pixels: &[(u32, u32)]) -> Compared {
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
     let with = build(body, view, true);
-    let without = build(body, view, false);
-    gpu.render(&without.scene, None).unwrap();
+    // The picture behind: the surfaces lit under the gas as they are
+    // drawn with it (section 9 item 4), the gas itself not drawn.
+    gpu.set_gas_drawn(false);
+    gpu.render(&with.scene, None).unwrap();
     let behind = gpu.read_radiance().unwrap();
+    gpu.set_gas_drawn(true);
     gpu.render(&with.scene, None).unwrap();
     assert_eq!(gpu.stats().gas, usize::from(!body.layers.is_empty()));
     eprintln!("{name}: {:?}", gpu.stats().gas_work);
@@ -900,14 +905,17 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
         grids.push(gpu.stats().gas_grids);
     }
     assert_eq!(grids, vec![1, 1, 1, 1, 2]);
-    // The grid made again over several frames while the old one serves:
-    // frames are asked for until it is swapped in, and then no more.
+    // The grid made again over several frames while the old one serves,
+    // then the surface lookup made again from it over several more (module
+    // docs of `render::gas_pass`, "Surfaces under gas"): frames are asked
+    // for until both are swapped in, and then no more.
     assert!(gpu.gas_pending());
+    let lookups = gpu.stats().gas_lookups;
     let d = build(&ball(), &view(turned(3.0 / 512.0), center), true);
     let mut d = d;
     d.scene.gas[0].gas = Arc::clone(packed.as_ref().unwrap());
-    let parts = renderer::render::gas_pass::MAP_SIDE.div_ceil(renderer::render::gas_pass::MAP_PART)
-        as usize;
+    use renderer::render::gas_pass::{MAP_PART, MAP_SIDE, SL_E_PART, SL_E_SIDE};
+    let parts = MAP_SIDE.div_ceil(MAP_PART) + (6 * SL_E_SIDE * SL_E_SIDE).div_ceil(SL_E_PART);
     for _ in 0..parts {
         if !gpu.gas_pending() {
             break;
@@ -916,6 +924,7 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
     }
     assert!(!gpu.gas_pending());
     assert_eq!(gpu.stats().gas_grids, 2);
+    assert_eq!(gpu.stats().gas_lookups, lookups + 1);
 }
 
 /// A surface edge in front of gas: from inside the gas looking level, the

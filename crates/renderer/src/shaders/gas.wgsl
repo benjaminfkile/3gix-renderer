@@ -131,7 +131,9 @@ struct GasGlobals {
     // y the slices besides slice 0; z, w the cells across and down.
     lattice: vec4<u32>,
     // The optical depth table: x the lowest cosine it holds, y the height
-    // of its first level, meters; z, w unused.
+    // of its first level, meters; the surface lookup being made: z the
+    // first value written (0, the staging buffer's start), w the first
+    // place of the gas's light grid made this frame.
     depth: vec4<f32>,
 };
 
@@ -1184,7 +1186,7 @@ fn cs_march_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
 const SL_HEADER: u32 = 8u;
 const SL_T_SIDE: u32 = 65u;
 const SL_T_STRIDE: u32 = 50u;
-const SL_E_SIDE: u32 = 33u;
+const SL_E_SIDE: u32 = 65u;
 const SL_E_STRIDE: u32 = 9u;
 // The directions of one place's F: SL_RINGS even steps of the cosine to
 // the normal times SL_TURNS around it (one invocation each).
@@ -1264,7 +1266,11 @@ var<workgroup> sl_flux: array<mat3x3<f32>, 64>;
 // and around it, so F = (2 pi / count) sum of L_g(w) w.
 @compute @workgroup_size(64, 1, 1)
 fn cs_surface_gas(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) k: u32) {
-    let point = wg.x;
+    // gas.depth.w: the first place of the part made this frame.
+    let point = wg.x + u32(gas.depth.w);
+    if point >= 6u * SL_E_SIDE * SL_E_SIDE {
+        return;
+    }
     let face = point / (SL_E_SIDE * SL_E_SIDE);
     let ij = point % (SL_E_SIDE * SL_E_SIDE);
     let g = vec2<f32>(f32(ij % SL_E_SIDE), f32(ij / SL_E_SIDE)) * (64.0 / f32(SL_E_SIDE - 1u));
