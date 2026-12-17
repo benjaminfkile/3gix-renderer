@@ -97,6 +97,11 @@ with the extinction exactly as in `gx-core`'s `extinction.rs`:
 - Emission `E = band_radiance(T) * (1 - albedo)`, with `band_radiance` from
   the same emission table as surfaces (1 K buckets) and the albedo of the
   sample.
+- Scattering: of the extinction, the share `albedo` (per band) is
+  scattering, sent on by the law of `matter-format.md` 14.4 at `g = 0`,
+  `p(theta) = (3 / (16 pi)) (1 + cos^2 theta)` (`matter-format.md` 3.3).
+  `E k` is exactly the emission term `k_a B` of `rendering.md` 9.1, since
+  `k_a = (1 - albedo) k`.
 
 Each cell with gas or plasma uploads its density, attenuation, emission
 table index (from the temperature), temperature, and albedo as two
@@ -110,8 +115,29 @@ sampling at the middle of each step:
 
 ```
 L += T * E * k * ds
+L += T * albedo * S * k * ds
 T *= exp(-k * ds)
 ```
+
+with `S = sum over the frame's lights of p(theta_l) (I_l / d^2) V_l T_l`
+(`rendering.md` 9.1 and 9.3, light scattered once), `theta_l` the angle
+between the light's direction of travel and the line toward the camera.
+The lights are exactly those the frame's surfaces receive
+(`light::lights_for`). `V_l T_l` is read, nearest, from the frame's shares:
+`V T` per light at the sample centers of the frame's depth-0 cell, made by
+a compute pass (`src/render/volume_light.rs`, `src/shaders/volume_light.wgsl`
+with `shade.wgsl`) into an `Rgba16Float` 3D texture of `n x n x 2n` texels
+(four lights a texel), only when the depth-0 cell, the lights, or the
+blockers change or a light turns by more than 1/512 rad as seen from the
+frame. `V` is the shadow test of `shade.wgsl`; `T` is `exp(-sum k ds)` along
+the line from the sample center toward the light through the depth-0 cell's
+gas in 128 steps. The precision of `V T` is therefore the depth-0 cell's.
+Without lights, or for a frame whose depth-0 cell holds no gas, the shader
+runs the emission-only loop; with albedo 0 the second line adds exactly 0.
+`tests/volume_light.rs` checks a cold ball of gas beside a light against the
+mirror (`VolumeGrid::march_lit`, `LightShares::compute`) within 5 percent,
+a thin slab against the closed form of single scattering, and that albedo
+0 and a frame without lights draw exactly as without the term.
 
 The fragment is `(w L, w (1 - T))` with `w` the far field weight (1 unless
 the frame is fading in, below), blended as `dst = src + (1 - src.a) dst`:

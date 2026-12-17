@@ -15,6 +15,8 @@
 //!   pass. Shaders are in `src/shaders/` (`surface.wgsl`, `exposure.wgsl`)
 //!   and `src/render/markers.wgsl`.
 //! - [`gas_pass`]: gas tiles drawn (`rendering.md` section 9).
+//! - [`volume_light`]: the shares of the lights the gas in cells scatters
+//!   (`rendering.md` section 9 items 1 and 3).
 //! - [`gpu_timer`]: per-frame GPU time from timestamp queries.
 //! - [`headless`]: the offscreen target and PNG output (native only).
 
@@ -23,6 +25,7 @@ pub mod gpu;
 pub mod gpu_timer;
 pub mod overlay;
 pub mod scene;
+pub mod volume_light;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;

@@ -12,7 +12,9 @@
 //! 2. the volume pass: every drawn cell's gas and plasma with
 //!    `shaders/volume.wgsl`, back to front, blended over the surfaces, each
 //!    ray stopping at the surface depth (read as a texture; nothing writes
-//!    depth);
+//!    depth), the light its gas scatters read from its frame's shares,
+//!    made first by a compute pass where not up to date
+//!    ([`super::volume_light`]);
 //! 3. the sprite pass: far field point sprites with `shaders/sprite.wgsl`,
 //!    added to the target, tested against the surface depth;
 //!    then the gas pass ([`super::gas_pass`], `rendering.md` section 9):
@@ -579,6 +581,8 @@ struct VolumeGpu {
     offset: [f32; 4],
     box_min: [f32; 4],
     box_max: [f32; 4],
+    /// xyz: the cell's origin minus its frame's depth-0 cell's origin.
+    light_at: [f32; 4],
 }
 
 #[repr(C)]
@@ -659,6 +663,10 @@ pub struct FrameStats {
     /// Light grids the gas pass has made since the renderer was built
     /// ([`super::gas_pass`]: one only when a grid is not up to date).
     pub gas_grids: u64,
+    /// Share textures of the lights scattered by volumes made since the
+    /// renderer was built ([`super::volume_light`]: one only when a frame's
+    /// shares are not up to date).
+    pub volume_shares: u64,
     /// The count of this frame's gas work: its lattice, the step samples
     /// run, and the reads of one step sample ([`super::gas_pass::GasWork`]).
     pub gas_work: super::gas_pass::GasWork,
@@ -792,6 +800,9 @@ pub struct Renderer {
     volume_layout: wgpu::BindGroupLayout,
     cube: wgpu::Buffer,
     volumes: BTreeMap<CellKey, GpuVolume>,
+    /// The shares of the lights each frame's cells scatter
+    /// ([`super::volume_light`]).
+    volume_light: super::volume_light::VolumeLightPass,
     sprite_pipeline: wgpu::RenderPipeline,
     sprites: GrowBuffer,
     exposure_layout: wgpu::BindGroupLayout,
@@ -1573,6 +1584,7 @@ impl Renderer {
         });
         let volume_shader =
             device.create_shader_module(wgpu::include_wgsl!("../shaders/volume.wgsl"));
+        let volume_light = super::volume_light::VolumeLightPass::new(device);
         let volume_globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("volume globals"),
             size: std::mem::size_of::<VolumeGlobals>() as u64,
@@ -1619,7 +1631,11 @@ impl Renderer {
         let volume_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("volumes"),
-                bind_group_layouts: &[Some(&volume_globals_layout), Some(&volume_layout)],
+                bind_group_layouts: &[
+                    Some(&volume_globals_layout),
+                    Some(&volume_layout),
+                    Some(&volume_light.frame_layout),
+                ],
                 immediate_size: 0,
             });
         let volume_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1919,6 +1935,7 @@ impl Renderer {
             volume_layout,
             cube,
             volumes: BTreeMap::new(),
+            volume_light,
             sprite_pipeline,
             sprites: GrowBuffer::new(device, "sprites"),
             exposure_layout,
@@ -2868,6 +2885,10 @@ impl Renderer {
                     offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
                     box_min: [lo[0], lo[1], lo[2], g.edge as f32],
                     box_max: [hi[0], hi[1], hi[2], f32::from(g.resolution)],
+                    light_at: match &draw.light_cell {
+                        Some(c) => [c.local[0], c.local[1], c.local[2], 0.0],
+                        None => [0.0; 4],
+                    },
                 };
                 self.queue
                     .write_buffer(&v.uniform, 0, bytemuck::bytes_of(&gpu));
@@ -3222,6 +3243,16 @@ impl Renderer {
             }
         }
         if !scene.volumes.is_empty() {
+            self.volume_light.prepare(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                scene,
+                &self.surface_globals,
+                &self.blocker_data,
+                self.frame,
+            );
+            stats.volume_shares = self.volume_light.made;
             let depth_view = &self.targets.depth;
             let emission_view = self
                 .emission_texture
@@ -3268,6 +3299,7 @@ impl Renderer {
                     continue;
                 };
                 pass.set_bind_group(1, &v.bind, &[]);
+                pass.set_bind_group(2, self.volume_light.bind_for(draw.grid.key.frame_id), &[]);
                 pass.draw(0..CUBE_TRIANGLES.len() as u32, 0..1);
                 stats.volumes += 1;
             }

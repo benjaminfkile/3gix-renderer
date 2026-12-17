@@ -900,14 +900,21 @@ pub struct Coarse {
     pub balls: BTreeMap<u64, (V3, f64)>,
     /// Per light of the draw list, the disc radius, meters.
     pub radii: Vec<f64>,
+    /// Per frame whose depth-0 cell is held and holds gas or plasma, that
+    /// cell's gas: the coarse matter that dims the light its cells
+    /// scatter (`crate::volume`, "Light scattered once").
+    pub cells: BTreeMap<u64, Arc<crate::volume::VolumeGrid>>,
 }
 
 impl PartialEq for Coarse {
-    /// The same matter (the same allocations), balls, and radii.
+    /// The same matter (the same allocations), balls, radii, and cells.
     fn eq(&self, other: &Coarse) -> bool {
         self.matter.len() == other.matter.len()
             && (self.matter.iter().zip(&other.matter)).all(|(a, b)| Arc::ptr_eq(a, b))
             && self.balls == other.balls
             && self.radii == other.radii
+            && self.cells.len() == other.cells.len()
+            && (self.cells.iter().zip(&other.cells))
+                .all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(a.1, b.1))
     }
 }
