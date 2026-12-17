@@ -713,6 +713,35 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
     }
 }
 
+/// The first render of a frame with gas makes its optical depth table and
+/// its clearance map whole: its GPU time is reported beside a later
+/// render's (`rendering.md` section 5.2 counts a frame, whatever it makes).
+#[test]
+fn the_gpu_time_of_the_first_frame_with_gas_is_measured() {
+    let view = View {
+        center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        light: norm([0.5, 1.0, 0.3]),
+    };
+    let d = build(&ball(), &view, true);
+    let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+    // A frame's GPU time is read back a few frames later: the worst of
+    // the first renders is the first frame's.
+    for _ in 0..4 {
+        gpu.render(&d.scene, None).unwrap();
+    }
+    let first = gpu.gpu_worst_ms();
+    let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+    for _ in 0..STEADY_RENDERS {
+        gpu.render(&d.scene, None).unwrap();
+    }
+    eprintln!(
+        "1280x720 near, level: the worst of the first frames {:?} ms, a later frame's p95 {:?} ms",
+        first,
+        gpu.frame_times().gpu_p95_ms
+    );
+}
+
 /// The reference steps a line that enters the gas from outside by its
 /// step rule: its share let through equals a direct sum of the field's
 /// extinction over fine steps. (A point where a line enters a shell lies
