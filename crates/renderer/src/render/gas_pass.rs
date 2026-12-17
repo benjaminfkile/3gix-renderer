@@ -92,11 +92,20 @@
 //! after it is, the pass asks for a frame ([`GasPass::pending`]), so the
 //! change of light is drawn.
 //!
+//! The table's values for the frame's lights are resolved
+//! (`cs_more_resolve`) into a grid of [`MR_SIDE`] places per face edge and
+//! [`MR_HEIGHTS`] heights from the lowest stored height (6.3 MiB), each
+//! point the table read at its own place, height, and the light's
+//! direction there (the places' lows from a small texture written as the
+//! table is made); made when `M` is first drawn and again when a light has
+//! turned as the clearance map's rule counts it. A sample then takes one
+//! filtered read a light where it took the table's eight (whole frame and
+//! rim: `M` added 5.0 and 6.1 ms, now 1.7 and 1.9).
+//!
 //! At a step sample (`step_gas`: the lattice, the single-pixel march, and
 //! the surface lookup's lines, so `E_g` holds `M` too), per light taken
 //! (the order and skip rule below: a light skipped adds no `M` read), the
-//! table read at the sample's place, height, and the light's direction (8
-//! filtered reads and 4 of the coarse top for the places' lows), times
+//! resolved grid read at the sample's place and height (one filtered read), times
 //! `I / d^2`, times `V` against other frames only (the frame's own matter
 //! is in the table; so a light the own matter hides still adds `M`),
 //! added as `k_s M`, spread evenly over directions
@@ -197,7 +206,12 @@
 //! four columns around it give (behind times share plus radiance, per
 //! band), as read and also as read at the pixel's own distance: where
 //! they differ by more than [`FLAG`] of the largest (and more than
-//! [`FLAG_FLOOR`]) in either, the pixel
+//! [`FLAG_FLOOR`]) in either, and the difference is not an even gradient
+//! across the cell (the kink test below, made on each set apart: a
+//! slanted surface behind the gas gives an even gradient at the pixel's
+//! distance, which bilinear reading follows; judging that set by its
+//! difference alone marched most of a surface seen whole, 4.5 ms on the
+//! whole frame and on the rim), the pixel
 //! marches its own line with the same slices of its own stretch and the
 //! same steps instead (cutting it into 8 pieces, as it stores nothing per
 //! slice, was measured: 3 to 7 percent off on the streamed tiles). That is
@@ -414,6 +428,11 @@ pub const MT_COS: u32 = 16;
 pub const MT_AROUND: u32 = 4;
 /// Its values (one workgroup of 64 lines each to make).
 pub const MT_VALUES: u32 = 6 * MT_PLACES * MT_PLACES * MT_AROUND * MT_HEIGHTS * MT_COS;
+/// `M` resolved for the frame's lights (`MR_*` in the shader): places per
+/// face edge.
+pub const MR_SIDE: u32 = 32;
+/// Its heights.
+pub const MR_HEIGHTS: u32 = 16;
 /// Values of it made in one frame: about 1 ms of GPU time on the machine
 /// measured (module docs).
 pub const MORE_PART: u32 = 256;
@@ -715,6 +734,12 @@ struct FrameGas {
     /// scattered more than once"), the next value of it to make while it
     /// is made a part a frame, and whether it is complete (and drawn).
     more: wgpu::Texture,
+    /// The table's lows, one a place node (`more_lows` in the shader).
+    more_lows: wgpu::Texture,
+    /// `M` resolved for the frame's lights (`more_lit` in the shader), and
+    /// the lights it was made for.
+    more_lit: wgpu::Texture,
+    more_lit_for: Option<GridKey>,
     more_next: Option<u32>,
     more_ready: bool,
     more_shown: bool,
@@ -742,6 +767,7 @@ pub struct GasPass {
     gas_lookup_pipeline: wgpu::ComputePipeline,
     pack_pipeline: wgpu::ComputePipeline,
     more_pipeline: wgpu::ComputePipeline,
+    resolve_pipeline: wgpu::ComputePipeline,
     /// Whether `M` is drawn (on but in the tests that leave it out,
     /// `render::gpu::Renderer::set_more`).
     pub more_on: bool,
@@ -849,6 +875,7 @@ impl GasPass {
         let gas_lookup_pipeline = compute("cs_surface_gas");
         let pack_pipeline = compute("cs_surface_pack");
         let more_pipeline = compute("cs_more_table");
+        let resolve_pipeline = compute("cs_more_resolve");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gas grid"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -859,6 +886,7 @@ impl GasPass {
         GasPass {
             pack_pipeline,
             more_pipeline,
+            resolve_pipeline,
             more_on: true,
             surface_texture,
             lattice_pipeline,
@@ -905,7 +933,9 @@ impl GasPass {
                     + f.dirs_next.size()
                     + f.uniform.size()
                     + f.staging.as_ref().map_or(0, wgpu::Buffer::size)
-                    + grid_bytes(&f.more);
+                    + grid_bytes(&f.more)
+                    + grid_bytes(&f.more_lit)
+                    + 4 * u64::from(6 * MT_PLACES * MT_PLACES);
                 f.data.size()
                     + 8 * u64::from(v.width)
                         * u64::from(v.height)
@@ -1116,6 +1146,37 @@ impl GasPass {
                         surface_making: None,
                         staging: None,
                         more: more_texture(device),
+                        more_lows: device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("gas table of M, lows"),
+                            size: wgpu::Extent3d {
+                                width: MT_PLACES * MT_PLACES,
+                                height: 6,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::R32Float,
+                            usage: wgpu::TextureUsages::STORAGE_BINDING
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        }),
+                        more_lit: device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("gas M for the lights"),
+                            size: wgpu::Extent3d {
+                                width: MR_SIDE,
+                                height: MR_SIDE,
+                                depth_or_array_layers: 8 * 6 * MR_HEIGHTS,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D3,
+                            format: GAS_FORMAT,
+                            usage: wgpu::TextureUsages::STORAGE_BINDING
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        }),
+                        more_lit_for: None,
                         more_next: Some(0),
                         more_ready: false,
                         more_shown: false,
@@ -1182,6 +1243,7 @@ impl GasPass {
                 f.more_next = Some(0);
                 f.more_ready = false;
                 f.more_shown = false;
+                f.more_lit_for = None;
             }
             let more_part =
                 (f.more_next.filter(|_| self.more_on)).map(|p| (p, (p + MORE_PART).min(MT_VALUES)));
@@ -1195,7 +1257,11 @@ impl GasPass {
             }
             queue.write_buffer(&f.uniform, 0, bytemuck::bytes_of(&uniform));
             let table_view = (f.table).create_view(&wgpu::TextureViewDescriptor::default());
+            let lows_view = (f.more_lows).create_view(&wgpu::TextureViewDescriptor::default());
+            let lit_table_view = (f.more_lit).create_view(&wgpu::TextureViewDescriptor::default());
             let more_table_view = (f.more).create_view(&wgpu::TextureViewDescriptor::default());
+            let lows_table_view =
+                (f.more_lows).create_view(&wgpu::TextureViewDescriptor::default());
             let volume_view = (f.volume).create_view(&wgpu::TextureViewDescriptor::default());
             let sampler = &self.sampler;
             let group0 = |layout: wgpu::BindGroupLayout| {
@@ -1253,6 +1319,7 @@ impl GasPass {
                     entries: &[
                         texture_entry(19, &table_view),
                         texture_entry(26, &more_view),
+                        texture_entry(28, &lows_view),
                     ],
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1271,6 +1338,54 @@ impl GasPass {
                 } else {
                     f.more_next = Some(to);
                 }
+            }
+            // M resolved for the lights: made when M is first drawn and
+            // again when a light has turned as the clearance map's rule
+            // counts it (module docs).
+            let lit_stale = !f.more_lit_for.as_ref().is_some_and(|k| k.holds(&key));
+            if uniform.more[0] > 0.5 && lit_stale {
+                let more_view = f.more.create_view(&wgpu::TextureViewDescriptor::default());
+                let lows_view = f
+                    .more_lows
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let lit_view = f
+                    .more_lit
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                // It reads the gas's uniform and the filtering sampler alone.
+                let r0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas M for the lights, globals"),
+                    layout: &self.resolve_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        buffer_entry(1, &f.uniform),
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                });
+                let r1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas M for the lights"),
+                    layout: &self.resolve_pipeline.get_bind_group_layout(1),
+                    entries: &[
+                        texture_entry(25, &more_view),
+                        texture_entry(27, &lows_view),
+                        texture_entry(30, &lit_view),
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gas M for the lights"),
+                    timestamp_writes: timer.scope_compute(Scope::GasLookups),
+                });
+                pass.set_pipeline(&self.resolve_pipeline);
+                pass.set_bind_group(0, &r0, &[]);
+                pass.set_bind_group(1, &r1, &[]);
+                pass.dispatch_workgroups(
+                    MR_SIDE.div_ceil(8),
+                    MR_SIDE.div_ceil(8),
+                    8 * 6 * MR_HEIGHTS,
+                );
+                drop(pass);
+                f.more_lit_for = Some(key.clone());
             }
             if let Some((from, to)) = part {
                 // The clearance map's rows of the same part, into the map
@@ -1437,7 +1552,9 @@ impl GasPass {
                         buffer_entry(16, &f.dirs),
                         texture_entry(19, &table_view),
                         buffer_entry(23, staging),
+                        texture_entry(29, &lit_table_view),
                         texture_entry(25, &more_table_view),
+                        texture_entry(27, &lows_table_view),
                     ],
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1567,7 +1684,9 @@ impl GasPass {
                 continue;
             };
             let table_view = (f.table).create_view(&wgpu::TextureViewDescriptor::default());
+            let lit_view = (f.more_lit).create_view(&wgpu::TextureViewDescriptor::default());
             let more_view = (f.more).create_view(&wgpu::TextureViewDescriptor::default());
+            let lows_view = (f.more_lows).create_view(&wgpu::TextureViewDescriptor::default());
             let volume_view = (f.volume).create_view(&wgpu::TextureViewDescriptor::default());
             let sampler = &self.sampler;
             let group0 = |layout: wgpu::BindGroupLayout| {
@@ -1601,7 +1720,9 @@ impl GasPass {
                     texture_entry(15, &map_view),
                     buffer_entry(16, &f.dirs),
                     texture_entry(19, &table_view),
+                    texture_entry(29, &lit_view),
                     texture_entry(25, &more_view),
+                    texture_entry(27, &lows_view),
                 ],
             });
             {
@@ -1686,7 +1807,9 @@ impl GasPass {
                     texture_entry(15, &map_view),
                     buffer_entry(16, &f.dirs),
                     texture_entry(19, &table_view),
+                    texture_entry(29, &lit_view),
                     texture_entry(25, &more_view),
+                    texture_entry(27, &lows_view),
                 ],
             });
             {

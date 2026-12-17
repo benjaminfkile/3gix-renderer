@@ -1185,6 +1185,34 @@ fn the_table_of_light_scattered_more_than_once_is_timed() {
     );
 }
 
+/// The GPU time near the surface looking level at 1280 x 720 and at
+/// 1920 x 1080, with M, once everything made a part a frame is made: how
+/// the cost scales with the picture.
+#[test]
+fn the_gpu_time_at_two_picture_sizes_is_measured() {
+    let view = View {
+        center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        light: norm([0.5, 1.0, 0.3]),
+    };
+    for (w, h) in [(1280, 720), (1920, 1080)] {
+        let mut times = Vec::new();
+        for with_gas in [true, false] {
+            let d = build(&ball(), &view, with_gas);
+            let mut gpu = Headless::new(w, h, None).expect("a GPU adapter");
+            settled(&mut gpu, &d.scene);
+            for _ in 0..STEADY_RENDERS {
+                gpu.render(&d.scene, None).unwrap();
+            }
+            times.push(gpu.frame_times().gpu_p95_ms);
+        }
+        eprintln!(
+            "{w}x{h} near, level: GPU p95 with gas {:?} ms, without {:?} ms",
+            times[0], times[1]
+        );
+    }
+}
+
 /// The first render of a frame with gas makes its optical depth table and
 /// its clearance map whole: its GPU time is reported beside a later
 /// render's (`rendering.md` section 5.2 counts a frame, whatever it makes).

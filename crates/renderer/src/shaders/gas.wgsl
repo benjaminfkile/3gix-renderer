@@ -725,8 +725,14 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
         }
         let dir_l = to * inverseSqrt(d2);
         if gas.more.x > 0.5 {
-            let df = vec3<f32>(dot(gas.ax.xyz, dir_l), dot(gas.ay.xyz, dir_l), dot(gas.az.xyz, dir_l));
-            more += more_at(at, df) * bound[k] * seen.y;
+            if more_direct {
+                // The surface lookup's lines: the table at the sample
+                // itself (made a part at a time, not every frame).
+                let df = vec3<f32>(dot(gas.ax.xyz, dir_l), dot(gas.ay.xyz, dir_l), dot(gas.az.xyz, dir_l));
+                more += more_at(at, df) * bound[k] * seen.y;
+            } else {
+                more += more_resolved(at, li) * bound[k] * seen.y;
+            }
         }
         let v = min(seen.x, seen.y);
         if v <= 0.0 {
@@ -783,6 +789,11 @@ var<private> line_from: vec3<f32>;
 // How much coarser than the view's march a march's steps are (1 but for
 // the surface lookup's lines, cs_surface_gas).
 var<private> march_coarse: f32 = 1.0;
+// M read from the table at the sample itself rather than from the grid
+// resolved for the lights (true but for the surface lookup's lines,
+// cs_surface_gas, where the grid's spacing near the edge of the lit side
+// would show in E_g).
+var<private> more_direct: bool = false;
 
 struct March {
     t: f32,
@@ -1077,6 +1088,14 @@ fn read_at(cell: vec2<i32>, d: f32, surface: bool) -> GasRead {
     return cell_read(cell, read_z(column_stretch(cell), d, surface));
 }
 
+// What the lattice gives a pixel through cell's column read at the distance
+// d (behind the picture behind's back).
+fn read_d(cell: vec2<i32>, d: f32, back: vec3<f32>) -> vec3<f32> {
+    let st = column_stretch(cell);
+    let r = cell_read(cell, stretch_z(st.x, st.y, d));
+    return r.light + r.share * back;
+}
+
 // The lattice read for one cell at the slice z (fractional): between the
 // two slices around it, the share let through falling exponentially and
 // the light added as by gas of even radiance between them.
@@ -1139,6 +1158,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     var zs: array<f32, 4>;
     var lo_d = vec3<f32>(3.0e38);
     var hi_d = vec3<f32>(0.0);
+    var seen_d: array<vec3<f32>, 4>;
     for (var n = 0u; n < 4u; n++) {
         let st = column_stretch(corners[n]);
         zs[n] = read_z(st, d, depth > 0.0);
@@ -1147,9 +1167,9 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             // The four columns are also judged as read at the pixel's own
             // distance: where they disagree there the pixel marches too.
             let at_d = cell_read(corners[n], stretch_z(st.x, st.y, d));
-            let seen_d = at_d.light + at_d.share * back.rgb;
-            lo_d = min(lo_d, seen_d);
-            hi_d = max(hi_d, seen_d);
+            seen_d[n] = at_d.light + at_d.share * back.rgb;
+            lo_d = min(lo_d, seen_d[n]);
+            hi_d = max(hi_d, seen_d[n]);
         }
         seen[n] = v[n].light + v[n].share * back.rgb;
         lo = min(lo, seen[n]);
@@ -1183,8 +1203,27 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         let tb = (above.light + above.share * back.rgb) - seen[n + 2u];
         kink = max(kink, abs(seen[n + 2u] - seen[n] - 0.5 * (ta + tb)));
     }
+    // The same at the pixel's own distance: where the four differ there,
+    // the shape across the cell as read there (an even gradient, as a
+    // slanted surface behind the gas gives, is followed exactly).
     let differ_d = depth > 0.0 && any(hi_d - lo_d > FLAG * hi_d + FLAG_FLOOR);
-    if differ_d || any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
+    var kink_d = vec3<f32>(0.0);
+    for (var n = 0u; n < 2u && differ_d; n++) {
+        let row = corners[2u * n].y;
+        let before = read_d(vec2<i32>(lo_x, row), d, back.rgb);
+        let after = read_d(vec2<i32>(hi_x, row), d, back.rgb);
+        let sa = seen_d[2u * n] - before;
+        let sb = after - seen_d[2u * n + 1u];
+        kink_d = max(kink_d, abs(seen_d[2u * n + 1u] - seen_d[2u * n] - 0.5 * (sa + sb)));
+        let col = corners[n].x;
+        let below = read_d(vec2<i32>(col, lo_y), d, back.rgb);
+        let above = read_d(vec2<i32>(col, hi_y), d, back.rgb);
+        let ta = seen_d[n] - below;
+        let tb = above - seen_d[n + 2u];
+        kink_d = max(kink_d, abs(seen_d[n + 2u] - seen_d[n] - 0.5 * (ta + tb)));
+    }
+    let bent_d = differ_d && (any(kink_d > FLAG * hi_d + FLAG_FLOOR) || any(hi_d - lo_d > FLAG_WIDE * hi_d + FLAG_FLOOR));
+    if bent_d || any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
         // Marched by cs_march_pixels: listed, and left as it is meanwhile.
         let n = atomicAdd(&flagged.count, 1u);
         flagged.pixels[n] = u32(ip.x) | (u32(ip.y) << 16u);
@@ -1502,6 +1541,7 @@ fn cs_surface_gas(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let w = wf.x * gas.ax.xyz + wf.y * gas.ay.xyz + wf.z * gas.az.xyz;
     line_from = sl_rel(fp[0]);
     march_coarse = SL_COARSE;
+    more_direct = true;
     let len = min(max(ball_span(line_from, w).y, 0.0), sl_ground(fp[0], wf));
     var light = vec3<f32>(0.0);
     if len > 0.0 && k < (SL_UP + SL_DOWN) * SL_TURNS {
@@ -1613,6 +1653,11 @@ const MT_LIGHT_STEPS: u32 = 16u;
 const GOLDEN_ANGLE: f32 = 2.39996322973;
 @group(1) @binding(25) var more_table: texture_3d<f32>;
 @group(1) @binding(26) var more_out: texture_storage_3d<rgba16float, write>;
+// The table's lows (mt_low), one a place node: written as the table is
+// made (more_lows_out), read with it (more_lows).
+// x: the place node on its face (i + MT_PLACES j), y: the face.
+@group(1) @binding(27) var more_lows: texture_2d<f32>;
+@group(1) @binding(28) var more_lows_out: texture_storage_2d<r32float, write>;
 
 // (j / n)^2.
 fn mt_spaced(j: u32, n: u32) -> f32 {
@@ -1815,6 +1860,9 @@ fn cs_more_table(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
         f /= f32(MT_LINES);
         let m = select(vec3<f32>(0.0), s2 / max(vec3<f32>(1.0) - f, vec3<f32>(1.0e-30)), f < vec3<f32>(1.0));
         textureStore(more_out, vec3<u32>(a * MT_COS + c, k, place), vec4<f32>(m, 1.0));
+        if a == 0u && k == 0u && c == 0u {
+            textureStore(more_lows_out, vec2<u32>(place % (MT_PLACES * MT_PLACES), face), vec4<f32>(low, 0.0, 0.0, 0.0));
+        }
     }
 }
 
@@ -1842,11 +1890,11 @@ fn more_at(at: Place, df: vec3<f32>) -> vec3<f32> {
     var v: array<vec3<f32>, 4>;
     for (var corner = 0u; corner < 4u; corner++) {
         let ij = vec2<u32>(g0) + vec2<u32>(corner % 2u, corner / 2u);
-        let low = mt_low(at.face, ij.x, ij.y);
+        let z = f32(at.face * MT_PLACES * MT_PLACES + ij.y * MT_PLACES + ij.x);
+        let low = textureLoad(more_lows, vec2<u32>(ij.y * MT_PLACES + ij.x, at.face), 0).x;
         let span = gas.shape.z - low;
         let rise = select(0.0, clamp((at.h - low) / span, 0.0, 1.0), span > 0.0);
         let y = sqrt(rise) * f32(MT_HEIGHTS - 1u);
-        let z = f32(at.face * MT_PLACES * MT_PLACES + ij.y * MT_PLACES + ij.x);
         let u0 = vec3<f32>(f32(a0 * MT_COS) + xc + 0.5, y + 0.5, z + 0.5) / dims;
         let u1 = vec3<f32>(f32(a1 * MT_COS) + xc + 0.5, y + 0.5, z + 0.5) / dims;
         let r0 = textureSampleLevel(more_table, grid_sampler, u0, 0.0).rgb;
@@ -1854,4 +1902,49 @@ fn more_at(at: Place, df: vec3<f32>) -> vec3<f32> {
         v[corner] = mix(r0, r1, fa);
     }
     return mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y);
+}
+
+// M resolved for the frame's lights (render::gas_pass, "Light scattered
+// more than once"): per light, the table's value (more_at) at the points
+// of a grid of MR_SIDE per face edge and MR_HEIGHTS heights square-spaced
+// from the lowest stored height (gas.more.z) to the highest, each for the
+// light's own direction there; one filtered read a light at a sample.
+// x, y the grid place, z (light 6 + face) MR_HEIGHTS + height.
+const MR_SIDE: u32 = 32u;
+const MR_HEIGHTS: u32 = 16u;
+@group(1) @binding(29) var more_lit: texture_3d<f32>;
+@group(1) @binding(30) var more_lit_out: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_more_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= MR_SIDE || id.y >= MR_SIDE || id.z >= 8u * 6u * MR_HEIGHTS {
+        return;
+    }
+    let li = id.z / (6u * MR_HEIGHTS);
+    let face = (id.z / MR_HEIGHTS) % 6u;
+    let k = id.z % MR_HEIGHTS;
+    var m = vec3<f32>(0.0);
+    if li < gas.counts.x && gas.lights[li].w > 0.0 {
+        let g = vec2<f32>(id.xy) * (64.0 / f32(MR_SIDE - 1u));
+        let st = g / 32.0 - vec2<f32>(1.0);
+        let u = f32(k) / f32(MR_HEIGHTS - 1u);
+        let h = gas.more.z + (gas.shape.z - gas.more.z) * u * u;
+        let fp = face_point(face, st.x, st.y, h);
+        let to = gas.lights[li].xyz - sl_rel(fp[0]);
+        let d = to * inverseSqrt(max(dot(to, to), 1.0e-30));
+        let df = vec3<f32>(dot(gas.ax.xyz, d), dot(gas.ay.xyz, d), dot(gas.az.xyz, d));
+        m = more_at(Place(true, face, g, h, fp[1]), df);
+    }
+    textureStore(more_lit_out, id, vec4<f32>(m, 1.0));
+}
+
+// M per unit of light li's irradiance at a place, from the resolved grid.
+fn more_resolved(at: Place, li: u32) -> vec3<f32> {
+    let gp = clamp(at.g / 64.0, vec2<f32>(0.0), vec2<f32>(1.0)) * f32(MR_SIDE - 1u) + 0.5;
+    let span = gas.shape.z - gas.more.z;
+    let rise = select(0.0, clamp((at.h - gas.more.z) / span, 0.0, 1.0), span > 0.0);
+    let y = sqrt(rise) * f32(MR_HEIGHTS - 1u) + 0.5;
+    let z = f32((li * 6u + at.face) * MR_HEIGHTS) + y;
+    let dims = vec3<f32>(f32(MR_SIDE), f32(MR_SIDE), f32(8u * 6u * MR_HEIGHTS));
+    return textureSampleLevel(more_lit, grid_sampler, vec3<f32>(gp, z) / dims, 0.0).rgb;
 }

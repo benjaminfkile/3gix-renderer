@@ -1568,3 +1568,26 @@ fn the_gas_light_with_m_matches_the_reference() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The GPU time over the streamed tiles from the side turned from the
+/// light at 1280 x 720 and at 1920 x 1080, with M, once everything made a
+/// part a frame is made: how the cost scales with the picture.
+#[test]
+fn the_gpu_time_at_two_picture_sizes_is_measured() {
+    let s = stream(&[SHEET]);
+    let mesh = s.mesh.as_ref().expect("made by stream");
+    let (_, view, _) = (views(&s).into_iter())
+        .find(|(n, _, _)| n.starts_with("the side turned"))
+        .expect("the view");
+    for (w, h) in [(1280, 720), (1920, 1080)] {
+        let mut times = Vec::new();
+        for with_gas in [true, false] {
+            let d = build(&s, mesh, &view, with_gas);
+            let mut gpu = Headless::new(w, h, None).expect("a GPU adapter");
+            settled(&mut gpu, &d.scene);
+            let r = gpu.time_frames(&d.scene, Exposure::default(), 30);
+            times.push(r.frame_p95_ms);
+        }
+        eprintln!("{w}x{h} streamed the side turned from the light: GPU p95 with gas {:?} ms, without {:?} ms", times[0], times[1]);
+    }
+}
