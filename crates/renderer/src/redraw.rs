@@ -23,6 +23,9 @@
 //!   [`crate::agitation::largest_move`] over the time between the two
 //!   scenes, seen from its nearest distance ([`agitation_moved`]); a view
 //!   where no band is displaced carries no pattern and rests;
+//! - a frame's gas ([`crate::render::scene::GasDraw`]) changed (its
+//!   packed tiles), moved as a ball of its shell's radius would, or a
+//!   light seen from it turned, as for any other drawn item;
 //! - a light seen from a drawn item turned by [`LIGHT_TURN`] radians or
 //!   more, or any intensity, radiance, or weight changed by
 //!   [`RELATIVE_CHANGE`] or more of itself;
@@ -369,6 +372,7 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
         || prev.lights.len() != next.lights.len()
         || prev.markers.len() != next.markers.len()
         || prev.lines.len() != next.lines.len()
+        || prev.gas.len() != next.gas.len()
     {
         return Some("set");
     }
@@ -449,6 +453,28 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
         }
         if agitation_moved(&a.tile, &b.tile, nearest, focal) {
             return Some("agitation");
+        }
+    }
+    for (a, b) in prev.gas.iter().zip(&next.gas) {
+        if !Arc::ptr_eq(&a.gas, &b.gas) || a.low != b.low {
+            return Some("gas");
+        }
+        let g = &b.gas;
+        let rho = g.radius_xy.max(g.radius_z) + g.highest.max(0.0);
+        let f32s = |o: [f64; 3]| o.map(|x| x as f32);
+        let rot = |r: [[f64; 3]; 3]| r.map(f32s);
+        let pa = Pose {
+            t: to_camera(ma, v(f32s(a.origin))),
+            r: rotation_in_camera(ma, &rot(a.rotation)),
+            rho,
+        };
+        let pb = Pose {
+            t: to_camera(mb, v(f32s(b.origin))),
+            r: rotation_in_camera(mb, &rot(b.rotation)),
+            rho,
+        };
+        if moved(&pa, &pb, near, focal) || lit(pa.t, pb.t, &a.lights, &b.lights) {
+            return Some("gas moved");
         }
     }
     for (a, b) in prev.volumes.iter().zip(&next.volumes) {
@@ -554,6 +580,7 @@ mod tests {
             fov_y: 1.0,
             inside: None,
             shade: Default::default(),
+            gas: Vec::new(),
         }
     }
 
@@ -734,5 +761,35 @@ mod tests {
         assert!(!tile.geometry.sheets[0].displaces());
         let draws = agitated_draws(&tile, 300.0, 10);
         assert_eq!(draws, 1, "{draws} frames over 100 ticks");
+    }
+
+    #[test]
+    fn gas_changed_or_moved_is_drawn_and_still_gas_is_not() {
+        use crate::render::scene::GasDraw;
+        let still = yaw(0.0);
+        let gas = Arc::new(crate::gas::GasGpu {
+            frame_id: 3,
+            radius_xy: 1.0e5,
+            radius_z: 1.0e5,
+            highest: 1.0e4,
+            ..Default::default()
+        });
+        let draw = |origin: [f64; 3], gas: &Arc<crate::gas::GasGpu>| GasDraw {
+            gas: Arc::clone(gas),
+            origin,
+            rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            lights: [[0.0, 1.0e11, 0.0]; crate::light::MAX_LIGHTS],
+            low: 0.0,
+        };
+        let mut a = scene(still, [0.0, 0.0, -10.0]);
+        a.gas = vec![draw([0.0, 0.0, -1.0e6], &gas)];
+        let mut b = a.clone();
+        assert!(!scene_changed(&a, &b, 500.0));
+        b.gas.clear();
+        assert_eq!(change_reason(&a, &b, 500.0), Some("set"));
+        b.gas = vec![draw([0.0, 0.0, -1.0e6], &Arc::new((*gas).clone()))];
+        assert_eq!(change_reason(&a, &b, 500.0), Some("gas"));
+        b.gas = vec![draw([0.0, 2000.0, -1.0e6], &gas)];
+        assert_eq!(change_reason(&a, &b, 500.0), Some("gas moved"));
     }
 }

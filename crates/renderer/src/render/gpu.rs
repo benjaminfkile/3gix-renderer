@@ -15,7 +15,10 @@
 //!    depth);
 //! 3. the sprite pass: far field point sprites with `shaders/sprite.wgsl`,
 //!    added to the target, tested against the surface depth;
-//!    then, only while the camera is inside a sheet ([`crate::inside`],
+//!    then the gas pass ([`super::gas_pass`], `rendering.md` section 9):
+//!    every frame with shown gas, the farthest first, its lines ending at
+//!    the surface depth, what is drawn multiplied by the share its gas
+//!    lets through and the gas's radiance added; then, only while the camera is inside a sheet ([`crate::inside`],
 //!    `rendering.md` section 7 item 14), every shown sheet above it drawn
 //!    from beneath over the target, outermost first
 //!    (`fs_sheet_overhead_through`, `fs_sheet_overhead`), that sheet's top
@@ -107,6 +110,22 @@ pub const RADIANCE_MAX: f32 = 60000.0;
 
 /// The value the depth buffer clears to: the far end in reversed-z.
 pub const DEPTH_CLEAR: f32 = 0.0;
+
+/// `shaders/surface.wgsl` with `shaders/shade.wgsl` after it: the lights,
+/// the coarse matter, and the shadow test it shares with the gas pass.
+pub const SURFACE_WGSL: &str = concat!(
+    include_str!("../shaders/surface.wgsl"),
+    "\n",
+    include_str!("../shaders/shade.wgsl")
+);
+
+/// `shaders/gas.wgsl` with `shaders/shade.wgsl` after it (the same shadow
+/// test as the surface pass, one source).
+pub const GAS_WGSL: &str = concat!(
+    include_str!("../shaders/gas.wgsl"),
+    "\n",
+    include_str!("../shaders/shade.wgsl")
+);
 
 /// The color the target clears to. Space itself is not drawn
 /// (`space-model.md` section 1, rule 3), so it stays black.
@@ -554,6 +573,11 @@ pub struct FrameStats {
     /// them hides them over the whole tile (`rendering.md` section 7 item
     /// 11).
     pub hidden_below: usize,
+    /// Frames whose gas was drawn ([`super::gas_pass`]).
+    pub gas: usize,
+    /// Light grids the gas pass has made since the renderer was built
+    /// ([`super::gas_pass`]: one only when a grid is not up to date).
+    pub gas_grids: u64,
 }
 
 /// The size-dependent targets: depth, the float radiance target, and the
@@ -709,6 +733,8 @@ pub struct Renderer {
     readback_in_flight: bool,
     /// Per-frame GPU time ([`super::gpu_timer`]).
     gpu_timer: super::gpu_timer::GpuTimer,
+    /// Gas tiles drawn ([`super::gas_pass`]).
+    gas: super::gas_pass::GasPass,
     /// Per-frame CPU time of [`Renderer::render`], milliseconds.
     record_times: crate::clock::StepTimes,
 }
@@ -888,8 +914,10 @@ impl Renderer {
     ) -> Renderer {
         let (width, height) = (width.max(1), height.max(1));
         let shader = device.create_shader_module(wgpu::include_wgsl!("markers.wgsl"));
-        let surface_shader =
-            device.create_shader_module(wgpu::include_wgsl!("../shaders/surface.wgsl"));
+        let surface_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("surface.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SURFACE_WGSL.into()),
+        });
         let exposure_shader =
             device.create_shader_module(wgpu::include_wgsl!("../shaders/exposure.wgsl"));
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1829,6 +1857,7 @@ impl Renderer {
             readback_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             readback_in_flight: false,
             gpu_timer: super::gpu_timer::GpuTimer::new(device, queue),
+            gas: super::gas_pass::GasPass::new(device),
             record_times: crate::clock::StepTimes::new(),
         }
     }
@@ -3185,6 +3214,21 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.sprites.buffer.slice(..));
             pass.draw(0..6, 0..self.sprites.len);
             stats.sprites = self.sprites.len as usize;
+        }
+        if scene.mesh_mode == MeshMode::Surfaces {
+            stats.gas = self.gas.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                scene,
+                &self.surface_globals,
+                &self.blocker_data,
+                &self.targets.radiance,
+                &self.targets.depth,
+                (self.width, self.height),
+                pre,
+            );
+            stats.gas_grids = self.gas.grids_made;
         }
         if let (Some(inside), MeshMode::Surfaces) = (&scene.inside, scene.mesh_mode) {
             self.draw_inside(&mut encoder, scene, inside, &rhythm_at, pre);

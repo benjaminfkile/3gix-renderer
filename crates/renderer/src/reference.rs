@@ -662,8 +662,11 @@ impl Scene {
     fn step(&self, p: V3, dir: V3, k: f64, scale: f64) -> f64 {
         let mut step = f64::INFINITY;
         for g in &self.gas {
+            // A point where a line enters a shell lies on it up to
+            // rounding: a relative margin keeps it inside, so its step is
+            // the frame's and not unbounded.
             if g.shell()
-                .is_some_and(|r| length(sub(p, g.placement.origin)) <= r)
+                .is_some_and(|r| length(sub(p, g.placement.origin)) <= r * (1.0 + 1e-9))
             {
                 step = step.min(g.step(p, dir, k));
             }

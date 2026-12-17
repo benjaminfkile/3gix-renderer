@@ -90,7 +90,7 @@ fn gpu(entry: &str) -> Gpu {
             })
             .await
             .expect("a device");
-        let source = format!("{}\n{}", include_str!("../src/shaders/surface.wgsl"), PROBE);
+        let source = format!("{}\n{}", renderer::render::gpu::SURFACE_WGSL, PROBE);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface with probe"),
             source: wgpu::ShaderSource::Wgsl(source.into()),

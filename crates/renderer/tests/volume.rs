@@ -91,6 +91,7 @@ fn center_pixel_matches_the_cpu_integration() {
         cell_weights: BTreeMap::new(),
         tile_weights: BTreeMap::new(),
         coarse: Default::default(),
+        gas: Vec::new(),
     };
     add_matter(&mut scene, &system, &camera, &draw);
     assert_eq!(scene.volumes.len(), 1);
@@ -211,6 +212,7 @@ fn rays_stop_at_a_surface_inside_the_volume() {
         cell_weights: BTreeMap::new(),
         tile_weights: BTreeMap::new(),
         coarse: Default::default(),
+        gas: Vec::new(),
     };
     add_matter(&mut scene, &system, &camera, &draw);
     let mut headless = Headless::new(SIZE, SIZE, None).expect("a wgpu adapter, software is fine");

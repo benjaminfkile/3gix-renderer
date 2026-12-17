@@ -1,0 +1,687 @@
+//! Gas tiles drawn on the GPU (`rendering.md` section 9 items 1 to 3),
+//! headless against the reference computation
+//! (`renderer::reference::march_line`) on synthetic matter built here: a
+//! ball and a flattened body with uneven tops, each with surface matter
+//! drawn under two made-up gas layers that share the space
+//! (`matter-format.md` 14.5), lit by one far light. Every value is made
+//! up.
+//!
+//! Each scene is drawn with and without its gas. A pixel's radiance with
+//! gas is compared with the reference's `L + T_v L_behind`, `L` and `T_v`
+//! from `march_line` along the line the pixel's center sees (up to the
+//! first matter) and `L_behind` the pixel drawn without gas, so the
+//! comparison is of what the gas pass adds and takes away.
+
+use gx_core::gas::{GasTile, BANDS};
+use gx_core::key::{CellKey, SurfaceKey, SURFACE_FACES};
+use gx_core::surface::{TILE_VERTICES, VERTEX_COUNT};
+use gx_core::units::Vec3;
+use renderer::blockers::{choose, CoarseMatter, LitFrame, Placed};
+use renderer::extract::{SurfaceMesh, SurfaceVertex};
+use renderer::gas::{GasField, GasGpu};
+use renderer::light::{PointLight, MAX_LIGHTS};
+use renderer::reference::{self, GasFrame, Light, Placement, Quality, Scene as RefScene, Tops};
+use renderer::render::headless::Headless;
+use renderer::render::scene::{GasDraw, MeshMode, Scene, SurfaceDraw};
+use std::sync::Arc;
+
+/// The frame with gas.
+const BODY: u64 = 4;
+/// The light's frame.
+const LIGHT_FRAME: u64 = 9;
+/// Pixels a side.
+const SIZE: u32 = 96;
+/// Vertical field of view, radians.
+const FOV: f32 = 0.9;
+/// The body's radius in x and y, meters.
+const RADIUS: f64 = 6.0e5;
+/// The light's distance, meters, disc radius, and intensity per band.
+const LIGHT_DISTANCE: f64 = 1.0e11;
+const LIGHT_RADIUS: f64 = 5.0e8;
+const INTENSITY: [f64; 3] = [2.0e25, 2.2e25, 2.4e25];
+/// The most a pixel may differ from the reference: 5 percent.
+const TOLERANCE: f64 = 0.05;
+
+type V3 = [f64; 3];
+
+fn norm(v: V3) -> V3 {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    v.map(|x| x / l)
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// One made-up gas layer.
+struct Layer {
+    attenuation: [f32; 3],
+    albedo: [f32; 3],
+    forward: f32,
+    temperature: f32,
+    heights: Vec<f32>,
+    density: Vec<f32>,
+}
+
+/// The two gases (`matter-format.md` 14.5): one whose attenuation rises
+/// toward the short band and falls off quickly with height, one grey and
+/// sending light forward.
+fn gases() -> Vec<Layer> {
+    vec![
+        Layer {
+            attenuation: [2.0e-5, 5.0e-5, 1.2e-4],
+            albedo: [0.95, 0.95, 0.95],
+            forward: 0.0,
+            temperature: 210.0,
+            heights: vec![0.0, 1.0e4, 2.0e4, 4.0e4],
+            density: vec![0.5, 0.143, 0.041, 0.0034],
+        },
+        Layer {
+            attenuation: [3.0e-4, 3.0e-4, 3.0e-4],
+            albedo: [0.85, 0.85, 0.85],
+            forward: 0.6,
+            temperature: 260.0,
+            heights: vec![0.0, 6.0e3, 3.0e4],
+            density: vec![0.02, 0.01, 0.0],
+        },
+    ]
+}
+
+/// The body's tops, meters above its ellipsoid, at vertex `(i, j)` of
+/// `face`.
+type TopFn = fn(u8, usize, usize) -> f32;
+
+fn flat(_: u8, _: usize, _: usize) -> f32 {
+    0.0
+}
+
+fn uneven(face: u8, i: usize, j: usize) -> f32 {
+    let x = i as f32 / 64.0;
+    let y = j as f32 / 64.0;
+    700.0 * (x * 6.0 + f32::from(face)).sin() * (y * 5.0).cos() + 300.0
+}
+
+/// The body: radii, tops, and the gas over it.
+struct Body {
+    radius_z: f64,
+    top: TopFn,
+    layers: Vec<usize>,
+}
+
+fn grid(top: TopFn, face: u8) -> Vec<f32> {
+    (0..VERTEX_COUNT)
+        .map(|n| top(face, n % TILE_VERTICES, n / TILE_VERTICES))
+        .collect()
+}
+
+fn field(body: &Body, tops: &Arc<Tops>) -> GasField {
+    let mut f = GasField::new(BODY, RADIUS, body.radius_z);
+    let all = gases();
+    for &n in &body.layers {
+        let l = &all[n];
+        for face in 0..SURFACE_FACES {
+            let mut density = Vec::with_capacity(l.heights.len() * VERTEX_COUNT);
+            for d in &l.density {
+                density.extend(std::iter::repeat_n(*d, VERTEX_COUNT));
+            }
+            f.insert(
+                n,
+                Arc::new(GasTile {
+                    key: SurfaceKey::new(BODY, face, 0, 0, 0).unwrap(),
+                    attenuation: l.attenuation,
+                    albedo: l.albedo,
+                    forward: l.forward,
+                    temperature: l.temperature,
+                    heights: l.heights.clone(),
+                    density,
+                }),
+            );
+        }
+    }
+    f.set_tops(Arc::clone(tops));
+    f
+}
+
+/// The point of the body's tops in direction `u` (frame axes) from its
+/// center, found by bisection on the reference's tops.
+fn top_point(body: &Body, tops: &Tops, u: V3) -> V3 {
+    let (mut lo, mut hi) = (0.5 * RADIUS.min(body.radius_z), 2.0 * RADIUS);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let p = u.map(|x| x * mid);
+        let (face, s, t, h) = renderer::gas::place(p, RADIUS, body.radius_z).unwrap();
+        let top = tops.finest_top(face, s, t).unwrap();
+        if h > top {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    u.map(|x| x * 0.5 * (lo + hi))
+}
+
+/// The body's surface as a mesh of its tops (frame coordinates).
+fn mesh(body: &Body, tops: &Tops) -> Arc<SurfaceMesh> {
+    let (nu, nv) = (256usize, 128usize);
+    let mut positions = Vec::new();
+    let mut vertices = Vec::new();
+    for j in 0..=nv {
+        let lat = std::f64::consts::PI * (j as f64 / nv as f64 - 0.5);
+        for i in 0..=nu {
+            let lon = 2.0 * std::f64::consts::PI * i as f64 / nu as f64;
+            let u = [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()];
+            let p = top_point(body, tops, u);
+            positions.push(p);
+            vertices.push(SurfaceVertex {
+                normal: norm(p).map(|v| v as f32),
+                albedo: [0.3, 0.3, 0.3],
+                roughness: 0.9,
+                temperature: 0.0,
+                state: 1,
+                density: 1.0e3,
+            });
+        }
+    }
+    let mut indices = Vec::new();
+    let row = (nu + 1) as u32;
+    for j in 0..nv as u32 {
+        for i in 0..nu as u32 {
+            let a = j * row + i;
+            indices.extend([a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+        }
+    }
+    let r = 2.0 * RADIUS;
+    Arc::new(SurfaceMesh {
+        key: CellKey::new(BODY, 0, 0, 0, 0).unwrap(),
+        origin: Vec3::zero(),
+        positions,
+        vertices,
+        indices,
+        bounds_min: [-r, -r, -r],
+        bounds_max: [r, r, r],
+    })
+}
+
+/// A camera at the scene's origin looking along `forward`, the body's
+/// center at `center`, the light in direction `light` from the camera.
+struct View {
+    center: V3,
+    forward: V3,
+    light: V3,
+}
+
+struct Drawn {
+    scene: Scene,
+    reference: RefScene,
+    right: V3,
+    up: V3,
+}
+
+fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut t = Tops::new(BODY, RADIUS, body.radius_z);
+    let faces: [Option<Vec<f32>>; 6] = core::array::from_fn(|f| Some(grid(body.top, f as u8)));
+    for face in 0..SURFACE_FACES {
+        t.insert_grid(
+            SurfaceKey::new(BODY, face, 0, 0, 0).unwrap(),
+            grid(body.top, face),
+        );
+    }
+    let tops = Arc::new(t);
+    let light = view.light.map(|v| v * LIGHT_DISTANCE);
+    let l32 = light.map(|v| v as f32);
+    let mut lights = [[0.0; 3]; MAX_LIGHTS];
+    lights[0] = l32;
+    let placed = Placed {
+        matter: Arc::new(CoarseMatter::tops(BODY, RADIUS, body.radius_z, &faces).unwrap()),
+        origin: view.center,
+        rotation: identity,
+    };
+    let lit = LitFrame {
+        frame_id: BODY,
+        center: view.center,
+        radius: RADIUS * 1.1,
+        rotation: identity,
+        lights: vec![light],
+    };
+    let shade = choose(&[placed], &[lit], &[LIGHT_FRAME], &[LIGHT_RADIUS]);
+    let f = field(body, &tops);
+    let gas = if with_gas && !body.layers.is_empty() {
+        vec![GasDraw {
+            gas: Arc::new(GasGpu::pack(&f).unwrap()),
+            origin: view.center,
+            rotation: identity,
+            lights,
+            low: f64::from(
+                (0..SURFACE_FACES)
+                    .flat_map(|face| grid(body.top, face))
+                    .fold(f32::MAX, f32::min),
+            ),
+        }]
+    } else {
+        Vec::new()
+    };
+    let forward = norm(view.forward);
+    let right = norm(cross(forward, [0.0, 0.0, 1.0]));
+    let up = cross(right, forward);
+    // Root into camera axes: the rows are right, up, and back.
+    let mut view_rotation = [[0.0f32; 4]; 4];
+    for (c, col) in view_rotation.iter_mut().take(3).enumerate() {
+        *col = [right[c] as f32, up[c] as f32, -forward[c] as f32, 0.0];
+    }
+    view_rotation[3][3] = 1.0;
+    let reference = RefScene {
+        blockers: shade.reference_blockers(),
+        gas: if body.layers.is_empty() {
+            Vec::new()
+        } else {
+            vec![GasFrame {
+                placement: Placement::at(view.center),
+                field: f,
+            }]
+        },
+        lights: vec![Light {
+            position: light,
+            radius: LIGHT_RADIUS,
+            intensity: INTENSITY,
+        }],
+    };
+    let scene = Scene {
+        mesh_mode: MeshMode::Surfaces,
+        markers: Vec::new(),
+        lines: Vec::new(),
+        surfaces: vec![SurfaceDraw {
+            mesh: mesh(body, &tops),
+            offset: view.center.map(|v| v as f32),
+            rotation: identity.map(|c| c.map(|v| v as f32)),
+            weight: 1.0,
+            lights,
+        }],
+        tiles: Vec::new(),
+        volumes: Vec::new(),
+        sprites: Vec::new(),
+        lights: vec![PointLight {
+            frame_id: LIGHT_FRAME,
+            position: l32,
+            intensity: INTENSITY.map(|v| v as f32),
+        }],
+        view_rotation,
+        near: 1.0,
+        fov_y: FOV,
+        inside: None,
+        shade,
+        gas,
+    };
+    Drawn {
+        scene,
+        reference,
+        right,
+        up,
+    }
+}
+
+/// The unit direction the center of pixel `(i, j)` sees, as the gas pass
+/// makes it.
+fn pixel_dir(d: &Drawn, forward: V3, i: u32, j: u32) -> V3 {
+    let t = f64::from(0.5 * FOV).tan();
+    let x = (f64::from(i) + 0.5) / f64::from(SIZE) * 2.0 - 1.0;
+    let y = 1.0 - (f64::from(j) + 0.5) / f64::from(SIZE) * 2.0;
+    let f = norm(forward);
+    norm(core::array::from_fn(|k| {
+        f[k] + d.right[k] * x * t + d.up[k] * y * t
+    }))
+}
+
+struct Compared {
+    worst: f64,
+    compared: usize,
+    gas_pixels: usize,
+}
+
+/// Draws `body` from `view` with and without gas and compares every
+/// `stride`-th pixel with the reference.
+fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
+    let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    let with = build(body, view, true);
+    let without = build(body, view, false);
+    gpu.render(&without.scene, None).unwrap();
+    let behind = gpu.read_radiance().unwrap();
+    gpu.render(&with.scene, None).unwrap();
+    assert_eq!(gpu.stats().gas, usize::from(!body.layers.is_empty()));
+    let drawn = gpu.read_radiance().unwrap();
+    let quality = Quality {
+        step_scale: 1.0,
+        disc_points: 64,
+    };
+    let mut out = Compared {
+        worst: 0.0,
+        compared: 0,
+        gas_pixels: 0,
+    };
+    // A floor of the bound: 5 percent of the brightest radiance the
+    // reference gives in the picture, so a pixel the gas leaves near black
+    // is judged on the scale of the light it would get unhidden.
+    let mut wanted = Vec::new();
+    for j in (stride / 2..SIZE).step_by(stride as usize) {
+        for i in (stride / 2..SIZE).step_by(stride as usize) {
+            let dir = pixel_dir(&with, view.forward, i, j);
+            let len = reference::first_matter(&with.reference, [0.0; 3], dir, quality);
+            let line = reference::march_line(&with.reference, [0.0; 3], dir, len, quality);
+            let b = behind.pixel(i, j);
+            let want: [f64; BANDS] = core::array::from_fn(|k| {
+                line.radiance[k] + line.transmittance[k] * f64::from(b[k])
+            });
+            if line.transmittance.iter().any(|&t| t < 0.999) {
+                out.gas_pixels += 1;
+            }
+            wanted.push((i, j, want));
+        }
+    }
+    let scale = (wanted.iter())
+        .flat_map(|(_, _, w)| w.iter().copied())
+        .fold(0.0f64, f64::max);
+    let mut failed = Vec::new();
+    for (i, j, want) in wanted {
+        let got = drawn.pixel(i, j);
+        for k in 0..BANDS {
+            let off = (f64::from(got[k]) - want[k]).abs() / want[k].max(0.2 * scale);
+            out.worst = out.worst.max(off);
+            if off > TOLERANCE {
+                failed.push(format!(
+                    "pixel {i} {j} band {k}: reference {:.4}, GPU {:.4} (without gas {:.4})",
+                    want[k],
+                    got[k],
+                    behind.pixel(i, j)[k]
+                ));
+            }
+        }
+        out.compared += 1;
+    }
+    assert!(
+        failed.is_empty(),
+        "{name}: {} of {} differ by more than {TOLERANCE}, largest {:.4}:\n{}",
+        failed.len(),
+        3 * out.compared,
+        out.worst,
+        failed.join("\n")
+    );
+    eprintln!(
+        "{name}: {} pixels, {} through gas, largest error {:.4}",
+        out.compared, out.gas_pixels, out.worst
+    );
+    out
+}
+
+fn ball() -> Body {
+    Body {
+        radius_z: RADIUS,
+        top: flat,
+        layers: vec![0, 1],
+    }
+}
+
+/// Lines through the rim from outside, toward the light and away from it.
+#[test]
+fn lines_through_the_rim_from_outside_match_the_reference() {
+    let center = [0.0, 0.0, -3.0 * RADIUS];
+    let rim = [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS];
+    for (name, light) in [
+        ("rim toward the light", norm([1.0, 0.1, -3.0])),
+        ("rim away from the light", norm([0.3, 1.0, 0.5])),
+    ] {
+        let c = compare(
+            name,
+            &ball(),
+            &View {
+                center,
+                forward: rim,
+                light,
+            },
+            8,
+        );
+        assert!(c.gas_pixels > 0, "{name}: some lines cross the gas");
+    }
+}
+
+/// From inside the gas near the surface: looking up, level, and down to
+/// the surface, with the light ahead and behind.
+#[test]
+fn lines_from_inside_the_gas_match_the_reference() {
+    // The camera 2 km above the top, over the body's +x side.
+    let center = [-(RADIUS + 2.0e3), 0.0, 0.0];
+    for (name, forward) in [
+        ("up", [0.4, 0.0, 1.0]),
+        ("level", [0.0, 1.0, 0.0]),
+        ("down", [0.6, 1.0, 0.0]),
+    ] {
+        for (side, light) in [
+            ("light ahead", norm([0.5, 1.0, 0.3])),
+            ("light behind", norm([0.6, -1.0, -0.2])),
+        ] {
+            let c = compare(
+                &format!("{name}, {side}"),
+                &ball(),
+                &View {
+                    center,
+                    forward,
+                    light,
+                },
+                12,
+            );
+            assert!(c.gas_pixels > 0);
+        }
+    }
+}
+
+/// A flattened body with uneven tops, from outside, with the light low
+/// over the rim: the side turned from the light and the band where its
+/// disc is partly hidden.
+#[test]
+fn a_flattened_body_with_uneven_tops_matches_the_reference() {
+    let body = Body {
+        radius_z: 0.8 * RADIUS,
+        top: uneven,
+        layers: vec![0, 1],
+    };
+    let center = [0.0, -0.5 * RADIUS, -2.6 * RADIUS];
+    let c = compare(
+        "flattened, terminator",
+        &body,
+        &View {
+            center,
+            forward: center,
+            light: norm([1.0, 0.0, -0.1]),
+        },
+        6,
+    );
+    assert!(c.gas_pixels > 0);
+}
+
+/// Hiding a gas layer: the other alone is drawn, as the reference with
+/// that layer alone; with both hidden nothing is drawn and the picture is
+/// the one without gas.
+#[test]
+fn a_hidden_gas_layer_is_not_drawn() {
+    let view = View {
+        center: [0.0, 0.0, -3.0 * RADIUS],
+        forward: [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS],
+        light: norm([0.3, 1.0, 0.5]),
+    };
+    for layers in [vec![0], vec![1]] {
+        let body = Body {
+            radius_z: RADIUS,
+            top: flat,
+            layers,
+        };
+        compare("one layer shown", &body, &view, 12);
+    }
+    let none = Body {
+        radius_z: RADIUS,
+        top: flat,
+        layers: Vec::new(),
+    };
+    let c = compare("no layer shown", &none, &view, 12);
+    assert_eq!(c.gas_pixels, 0);
+}
+
+/// A frame without gas draws as before: no gas pass is begun, and the
+/// radiance is the same as with the pass never built into the frame.
+#[test]
+fn a_frame_without_gas_draws_as_before() {
+    let view = View {
+        center: [0.0, 0.0, -3.0 * RADIUS],
+        forward: [0.0, 0.0, -1.0],
+        light: norm([0.3, 1.0, 0.5]),
+    };
+    let d = build(&ball(), &view, false);
+    let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    gpu.render(&d.scene, None).unwrap();
+    let a = gpu.read_radiance().unwrap();
+    assert_eq!(gpu.stats().gas, 0);
+    gpu.render(&d.scene, None).unwrap();
+    let b = gpu.read_radiance().unwrap();
+    for j in 0..SIZE {
+        for i in 0..SIZE {
+            assert_eq!(a.pixel(i, j), b.pixel(i, j));
+        }
+    }
+}
+
+/// The GPU time of the gas pass at 1280 x 720 (`rendering.md` section 5,
+/// target 4 ms) from four places: near the surface looking level, looking
+/// down, several radii away with the whole frame in the picture, and with
+/// the rim against empty space. Each place is drawn with and without its
+/// gas; the difference of the 95th percentiles is the pass's time.
+#[test]
+fn the_gpu_time_of_the_gas_pass_is_measured() {
+    let near = [-(RADIUS + 2.0e3), 0.0, 0.0];
+    let far = [0.0, 0.0, -4.0 * RADIUS];
+    let light = norm([0.5, 1.0, 0.3]);
+    let places = [
+        ("near, level", near, [0.0, 1.0, 0.0]),
+        ("near, down", near, [0.6, 1.0, 0.0]),
+        ("whole frame", far, far),
+        (
+            "rim",
+            [0.0, 0.0, -3.0 * RADIUS],
+            [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS],
+        ),
+    ];
+    for (name, center, forward) in places {
+        let view = View {
+            center,
+            forward,
+            light,
+        };
+        let mut times = Vec::new();
+        for with_gas in [true, false] {
+            let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+            let d = build(&ball(), &view, with_gas);
+            // The first frame makes the light grid; the rest are the
+            // steady cost.
+            for _ in 0..4 {
+                gpu.render(&d.scene, None).unwrap();
+            }
+            times.push(gpu.frame_times());
+        }
+        eprintln!(
+            "1280x720 {name}: GPU p95 with gas {:?} ms, without {:?} ms (timed: {}, adapter: {})",
+            times[0].gpu_p95_ms,
+            times[1].gpu_p95_ms,
+            times[0].gpu_timed,
+            Headless::new(4, 4, None)
+                .expect("a GPU adapter")
+                .adapter_name()
+        );
+    }
+}
+
+/// The reference steps a line that enters the gas from outside by its
+/// step rule: its share let through equals a direct sum of the field's
+/// extinction over fine steps. (A point where a line enters a shell lies
+/// on it up to rounding; taken as outside, the whole line was one step.)
+#[test]
+fn the_reference_steps_a_line_entering_the_gas_from_outside() {
+    let view = View {
+        center: [0.0, 0.0, -3.0 * RADIUS],
+        forward: [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS],
+        light: norm([0.3, 1.0, 0.5]),
+    };
+    let d = build(&ball(), &view, true);
+    let quality = Quality {
+        step_scale: 1.0,
+        disc_points: 16,
+    };
+    let dir = pixel_dir(&d, view.forward, 18, 66);
+    let len = reference::first_matter(&d.reference, [0.0; 3], dir, quality);
+    assert!(len.is_finite(), "the line meets the body");
+    let end: V3 = dir.map(|v| v * len);
+    let got = reference::transmittance(&d.reference, [0.0; 3], end, quality);
+    let field = &d.reference.gas[0].field;
+    let (start, n) = (2.0 * RADIUS, 20_000);
+    let ds = (len - start) / f64::from(n);
+    let mut tau = [0.0; BANDS];
+    for s in 0..n {
+        let t = start + (f64::from(s) + 0.5) * ds;
+        let p: V3 = core::array::from_fn(|k| dir[k] * t - view.center[k]);
+        let g = field.sample(p);
+        for (t, k) in tau.iter_mut().zip(g.extinction) {
+            *t += k * ds;
+        }
+    }
+    for b in 0..BANDS {
+        let want = (-tau[b]).exp();
+        assert!(want < 0.95, "the line crosses gas: {want}");
+        assert!(
+            (got[b] - want).abs() < 2.0e-3,
+            "band {b}: {} against {want}",
+            got[b]
+        );
+    }
+}
+
+/// The light grid is made once and again only when the light has turned
+/// by more than 1/512 rad as seen from the frame (`rendering.md` section
+/// 4); the camera moving alone does not make it again.
+#[test]
+fn the_light_grid_is_made_again_only_when_the_light_turns() {
+    let view = |light: V3, center: V3| View {
+        center,
+        forward: [0.0, 0.0, -1.0],
+        light,
+    };
+    let center = [0.0, 0.0, -3.0 * RADIUS];
+    let base = norm([0.3, 1.0, 0.5]);
+    let turned = |a: f64| {
+        let (s, c) = a.sin_cos();
+        norm([
+            base[0] * c - base[1] * s,
+            base[0] * s + base[1] * c,
+            base[2],
+        ])
+    };
+    let mut gpu = Headless::new(32, 32, None).expect("a GPU adapter");
+    let mut grids = Vec::new();
+    // The same packed gas each time, as the world keeps it while its
+    // tiles do not change.
+    let mut packed: Option<Arc<GasGpu>> = None;
+    for (light, at) in [
+        (base, center),
+        (base, center),
+        (base, [1.0e3, 0.0, -3.0 * RADIUS]),
+        (turned(0.5 / 512.0), center),
+        (turned(3.0 / 512.0), center),
+    ] {
+        let mut d = build(&ball(), &view(light, at), true);
+        let shared = packed.get_or_insert_with(|| Arc::clone(&d.scene.gas[0].gas));
+        d.scene.gas[0].gas = Arc::clone(shared);
+        gpu.render(&d.scene, None).unwrap();
+        assert_eq!(gpu.stats().gas, 1);
+        grids.push(gpu.stats().gas_grids);
+    }
+    assert_eq!(grids, vec![1, 1, 1, 1, 2]);
+}

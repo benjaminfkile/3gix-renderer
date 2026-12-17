@@ -20,11 +20,14 @@
 //! Given the frame's tops ([`GasField::set_tops`]), the gas is only above
 //! the base surface and above every solid and fluid sheet present
 //! (`matter-format.md` 14.3), read from the finest tiles held at the
-//! place. What the gas does to light is [`crate::reference`].
+//! place. What the gas does to light is [`crate::reference`]. [`GasGpu`]
+//! is the field's tiles packed for the gas pass (`render::gas_pass`).
 
 use gx_core::gas::{self, GasTile, BANDS};
 use gx_core::key::{SurfaceKey, SURFACE_FACES};
+use gx_core::radiance::band_radiance;
 use gx_core::surface::{face_axes, TILE_QUADS};
+use gx_core::units::Kelvin;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -154,6 +157,17 @@ impl GasField {
         self.layers.iter().map(|l| l.layer).collect()
     }
 
+    /// What the field is made of: each layer's index and its tiles'
+    /// addresses, in order. Equal signatures hold the same tiles.
+    pub fn signature(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            out.push(l.layer);
+            out.extend(l.tiles.values().map(|t| Arc::as_ptr(t) as usize));
+        }
+        out
+    }
+
     /// True when the field holds no tile.
     pub fn is_empty(&self) -> bool {
         self.layers.iter().all(|l| l.tiles.is_empty())
@@ -233,6 +247,170 @@ impl GasField {
                 forward: f64::from(tile.forward),
                 temperature: f64::from(tile.temperature),
             });
+        }
+        out
+    }
+}
+
+/// Words before the first face block of [`GasGpu::data`]: the layer count,
+/// then per layer six face offsets.
+const GPU_HEADER: usize = 1;
+
+/// Words at the start of each face block of [`GasGpu::data`] before its
+/// heights: `M`, the attenuation (three), the albedo (three), `forward`,
+/// and the band radiance of the temperature (three).
+const FACE_HEADER: usize = 11;
+
+/// The gas of one frame in the form `shaders/gas.wgsl` samples
+/// (`rendering.md` section 9 item 1): every shown gas layer's tiles of
+/// level 0 (all [`GAS_LEVEL`] holds now) one after another in one array
+/// of 32-bit words, read by the shader from a storage buffer.
+///
+/// Layout, in words (floats stored by their bits):
+///
+/// - `0`: the number of layers `n`;
+/// - `1 + 6 l + f`: the first word of layer `l`'s block for face `f`, or
+///   0 when the layer holds no tile there;
+/// - a face block: `M`, the attenuation per band, the albedo per band,
+///   `forward`, the band radiance of the temperature
+///   (`gx_core::radiance::band_radiance`, W m^-2 sr^-1) per band, the `M`
+///   heights, then the `M * 65^2`
+///   densities planar by height (`matter-format.md` 14.3).
+///
+/// Each face block carries its own heights and constants, since those hold
+/// per tile. The shader reads the density by the rule of 14.3 as
+/// `gx_core::gas::density_at` does, in `f32`: [`GasGpu::density`] is the
+/// same reading on the CPU, checked against [`GasField::sample`]. Built
+/// from a [`GasField`] by [`GasGpu::pack`], which owns nothing the frame
+/// thread holds, so it can be built anywhere.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GasGpu {
+    /// The frame.
+    pub frame_id: u64,
+    /// The reference ellipsoid's radius in frame x and y, meters.
+    pub radius_xy: f64,
+    /// The reference ellipsoid's radius along frame z, meters.
+    pub radius_z: f64,
+    /// The highest stored height of any tile, meters above the ellipsoid:
+    /// above it there is no gas.
+    pub highest: f64,
+    /// The layers packed, in layer order.
+    pub layers: Vec<usize>,
+    /// The words (type docs).
+    pub data: Vec<u32>,
+}
+
+impl GasGpu {
+    /// The GPU form of `field`'s level-0 tiles. `None` when the field holds
+    /// no tile.
+    pub fn pack(field: &GasField) -> Option<GasGpu> {
+        let highest = field.highest()?;
+        let n = field.layers.len();
+        let mut data = vec![0u32; GPU_HEADER + 6 * n];
+        data[0] = n as u32;
+        for (l, layer) in field.layers.iter().enumerate() {
+            for face in 0..SURFACE_FACES {
+                let key = SurfaceKey {
+                    frame_id: field.frame_id,
+                    face,
+                    level: 0,
+                    x: 0,
+                    y: 0,
+                };
+                let Some(t) = layer.tiles.get(&key) else {
+                    continue;
+                };
+                data[GPU_HEADER + 6 * l + usize::from(face)] = data.len() as u32;
+                data.push(t.heights.len() as u32);
+                data.extend(t.attenuation.iter().map(|v| v.to_bits()));
+                data.extend(t.albedo.iter().map(|v| v.to_bits()));
+                data.push(t.forward.to_bits());
+                let b = band_radiance(Kelvin::new(f64::from(t.temperature)));
+                data.extend(b.iter().map(|v| (*v as f32).to_bits()));
+                data.extend(t.heights.iter().map(|v| v.to_bits()));
+                data.extend(t.density.iter().map(|v| v.to_bits()));
+            }
+        }
+        Some(GasGpu {
+            frame_id: field.frame_id,
+            radius_xy: field.radius_xy,
+            radius_z: field.radius_z,
+            highest,
+            layers: field.layers(),
+            data,
+        })
+    }
+
+    /// Bytes the packed words take.
+    pub fn bytes(&self) -> u64 {
+        (self.data.len() * 4) as u64
+    }
+
+    fn word(&self, at: usize) -> f32 {
+        f32::from_bits(self.data[at])
+    }
+
+    /// Layer `l`'s (index into [`GasGpu::layers`]) density, kg/m^3, at the
+    /// grid place `(i, j)` (0 to 64) of `face` and `h` meters above the
+    /// ellipsoid, read as `shaders/gas.wgsl` reads it (`layer_density`
+    /// there), in `f32`.
+    pub fn density(&self, l: usize, face: u8, i: f32, j: f32, h: f32) -> f32 {
+        let at = self.data[GPU_HEADER + 6 * l + usize::from(face)] as usize;
+        if at == 0 {
+            return 0.0;
+        }
+        let m = self.data[at] as usize;
+        let heights = at + FACE_HEADER;
+        let block = heights + m;
+        let last = (gas::TILE_VERTICES - 1) as f32;
+        let cell = |x: f32| {
+            let x = x.clamp(0.0, last);
+            let x0 = (x.floor() as usize).min(gas::TILE_VERTICES - 2);
+            (x0, x - x0 as f32)
+        };
+        let ((i0, fi), (j0, fj)) = (cell(i), cell(j));
+        let bilinear = |k: usize| {
+            let d = |i: usize, j: usize| {
+                self.word(block + k * gas::VERTEX_COUNT + i + gas::TILE_VERTICES * j)
+            };
+            let low = d(i0, j0) * (1.0 - fi) + d(i0 + 1, j0) * fi;
+            let high = d(i0, j0 + 1) * (1.0 - fi) + d(i0 + 1, j0 + 1) * fi;
+            low * (1.0 - fj) + high * fj
+        };
+        if h > self.word(heights + m - 1) {
+            return 0.0;
+        }
+        if h <= self.word(heights) {
+            return bilinear(0);
+        }
+        let mut b = 1;
+        while b < m - 1 && h >= self.word(heights + b) {
+            b += 1;
+        }
+        let (ha, hb) = (self.word(heights + b - 1), self.word(heights + b));
+        let (da, db) = (bilinear(b - 1), bilinear(b));
+        let t = ((h - ha) / (hb - ha)).clamp(0.0, 1.0);
+        if da > 0.0 && db > 0.0 {
+            da * (t * (db / da).ln()).exp()
+        } else {
+            da + (db - da) * t
+        }
+    }
+
+    /// The extinction per band, per meter, summed over the layers at the
+    /// grid place `(i, j)` of `face`, `h` meters above the ellipsoid, as
+    /// the shader sums it.
+    pub fn extinction(&self, face: u8, i: f32, j: f32, h: f32) -> [f32; BANDS] {
+        let mut out = [0.0; BANDS];
+        for l in 0..self.layers.len() {
+            let at = self.data[GPU_HEADER + 6 * l + usize::from(face)] as usize;
+            if at == 0 {
+                continue;
+            }
+            let d = self.density(l, face, i, j, h);
+            for (b, o) in out.iter_mut().enumerate() {
+                *o += d * self.word(at + 1 + b);
+            }
         }
         out
     }
@@ -443,5 +621,36 @@ mod tests {
             let sum = got.layers[0].extinction[b] + got.layers[1].extinction[b];
             assert_eq!(got.extinction[b], sum);
         }
+    }
+
+    #[test]
+    fn the_packed_gas_reads_as_the_field_does() {
+        let mut field = GasField::new(9, 5.0e5, 4.0e5);
+        for face in 0..SURFACE_FACES {
+            field.insert(2, tile(root(face), 0.01 * f32::from(face + 1)));
+        }
+        field.insert(5, tile(root(3), 0.03));
+        let packed = GasGpu::pack(&field).unwrap();
+        assert_eq!(packed.layers, vec![2, 5]);
+        assert_eq!(packed.highest, 1000.0);
+        let mut worst = 0.0f64;
+        for n in 0..400 {
+            let f = f64::from(n);
+            let dir = [(f * 0.37).sin(), (f * 0.71).cos(), (f * 0.13).sin() - 0.2];
+            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            let h = 1200.0 * ((f * 0.29).sin() * 0.5 + 0.5) - 50.0;
+            let p = dir.map(|d| d / len * (4.5e5 + h));
+            let Some((face, s, t, height)) = field.place(p) else {
+                continue;
+            };
+            let want = field.sample(p);
+            let (i, j) = (32.0 * (s + 1.0), 32.0 * (t + 1.0));
+            let got = packed.extinction(face, i as f32, j as f32, height as f32);
+            for (g, w) in got.iter().zip(want.extinction) {
+                worst = worst.max((f64::from(*g) - w).abs() / w.max(1e-6));
+            }
+        }
+        assert!(worst < 1e-4, "{worst}");
+        assert_eq!(GasGpu::pack(&GasField::new(9, 1.0, 1.0)), None);
     }
 }

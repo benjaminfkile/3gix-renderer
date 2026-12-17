@@ -146,6 +146,7 @@ fn scene(light: [f64; 3], radius: f64, blockers: &[Placed]) -> Scene {
         fov_y: FOV,
         inside: None,
         shade,
+        gas: Vec::new(),
     }
 }
 
