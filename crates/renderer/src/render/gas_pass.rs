@@ -8,14 +8,17 @@
 //! the view from inside a sheet and exposure. Every frame with shown gas
 //! ([`crate::render::scene::GasDraw`]) is drawn in turn from the farthest:
 //!
-//! 1. its light grid (`cs_light_grid`), only when it is not up to date
+//! 1. its light grid (`cs_light_grid`) and clearance map
+//!    (`cs_map_start`, `cs_light_map`), only when not up to date
 //!    ([`GridKey`]): per light, the optical depth toward the light per
-//!    band (`T_l` the exponential of minus it) and `V`, at `64 x 64`
-//!    places per face and 48 heights, an `Rgba16Float` 3D texture of
-//!    `64 L x 64 x 288` texels for `L` lights in use (8 bytes a texel:
-//!    9 MiB per light). Made whole when there is none; made again into a
-//!    second grid [`GRID_PART`] layers a frame while the old one serves,
-//!    and swapped in when done ("The light grid" below);
+//!    band (`T_l` the exponential of minus it) at `64 x 64` places per
+//!    face and 96 heights, an `Rgba16Float` 3D texture of
+//!    `64 L x 64 x 576` texels for `L` lights in use (8 bytes a texel:
+//!    18 MiB per light), and the clearance map ("The clearance map"
+//!    below), `256 L x 256` texels (512 KiB per light). Made whole when
+//!    there are none; made again into a second set [`GRID_PART`] layers
+//!    (and the same share of the map's rows) a frame while the old one
+//!    serves, and swapped in when done ("The light grid" below);
 //! 2. the march (`cs_lattice`) on the lattice of the view ("The lattice"
 //!    below) into two `Rgba16Float` 3D textures of `cells x 33` texels
 //!    (30 MB together at 1280 x 720): per cell and slice, the gas's own
@@ -59,20 +62,39 @@
 //! light runs through the matter, where there is no gas, so its optical
 //! depth would fall as the line passes lower and drag down the light
 //! filtered at partly lit samples beside it; there the gas is read as if
-//! no top cut it. `V` changes from 1 to 0 across the band where the
-//! light's disc is partly hidden, which is far narrower than a grid
-//! place: where the eight grid places around a sample all give `V = 1`
-//! (or all 0) the sample takes that; anywhere else it evaluates `V`
-//! itself with R3's function (`visible` in `shaders/shade.wgsl`), so the
-//! band is as sharp as the reference's, and integrates `T_l` itself by
-//! the grid's rule (`light_depth`), since the line toward the light then
-//! grazes the matter and `T_l` changes faster than the grid resolves
-//! (measured: the pixels just above the edge of the matter toward a light
-//! low over it were 6 percent off from the grid alone). What this misses: a shadow narrower than one grid
-//! place (`1/63` of a face edge) lying wholly between places that are
-//! all lit; the coarse matter of level 0 ([`crate::reference::LIGHT_LEVEL`])
-//! has 64 quads a face edge, so only matter about one quad across can
-//! cast such a shadow.
+//! no top cut it. (An optical depth held along the light's own lines was
+//! tried and is not used: 64 places along a line could not follow a steep
+//! line through the dense gas near the matter.)
+//!
+//! `V` against the frame's own coarse matter comes from the clearance
+//! map ("The clearance map"), with no march per sample; against any other
+//! frame's matter (two frames in line with a light) from R3's own function
+//! (`visible` in `shaders/shade.wgsl`), at each sample, the least of the
+//! two. Surfaces use `visible` unchanged.
+//!
+//! # The clearance map
+//!
+//! `V` steps from 1 to 0 across a thin curved sheet, so a grid fixed to
+//! the body cannot hold it; what R3's rule reads along the line from the
+//! point to the light is smooth across that sheet. Per frame and light,
+//! over a plane across the light's direction through the center of the
+//! ball around the frame's coarse matter (frame axes, the light's
+//! direction as the map was made), each texel is the line from the
+//! light's center through it (exact for a near light as for a far one):
+//! [`MAP_STEPS`] clearances of the coarse matter along the line through
+//! the ball (R3's `tops_clearance` or `cell_clearance`), the least, and a
+//! parabola through it and its neighbours: the least clearance (signed),
+//! where along the line it lies, and the clearance's curvature there. A
+//! sample projects its own line to the light onto the plane, reads the
+//! texel bilinearly, and applies R3's rule to the clearance along its
+//! line as the parabola gives it: the point between the sample and the
+//! light where the clearance over the cone radius is least (in closed
+//! form), the share of the disc there, curved over one cone radius either
+//! side (`curved_share`), and the same snap to 0 and 1. What the map does
+//! not hold: along a line, only the one least clearance (a second close
+//! pass of the matter nearer the sample is not seen); between texels, the
+//! least clearance and where it lies are bilinear; and while the map is
+//! being made again, the light it was made for (within [`GRID_TURN`]).
 //!
 //! # The lattice
 //!
@@ -145,14 +167,15 @@
 //!
 //! Marching toward every light from every step of every pixel is too slow,
 //! so the light let through to a point is read from a grid made per frame
-//! and light. It is made again when the gas changes, the lights in use or
+//! and light (with the clearance map). It is made again when the gas changes, the lights in use or
 //! the frames tested change, or a light has turned by more than 1/512 rad
 //! as seen from the frame (`rendering.md` section 4), measured on the
 //! directions [`crate::blockers::FrameShade`] gives. Made again, it is
 //! made into a second grid a part at a time while the old one serves, so
-//! no frame pays the whole grid (15 to 30 ms on an Apple M4); the light
-//! and camera of each frame are used for that frame's part, so the parts
-//! differ by what the light turned over the 16 frames. While a grid is
+//! no frame pays the whole grid; the light and camera of each frame are
+//! used for that frame's part of the grid, so its parts differ by what the
+//! light turned over the 32 frames (the clearance map keeps the light's
+//! direction of its first part). While a grid is
 //! being made [`GasPass::pending`] is true and the window loops draw
 //! again until it is swapped in (`crate::redraw`).
 
@@ -165,21 +188,37 @@ use std::sync::Arc;
 
 /// Places per face edge of the light grid (`GRID_SIDE` in
 /// `shaders/gas.wgsl`). Measured against the reference toward a light at
-/// the horizon (`tests/gas_drawn.rs`, the band where the light is partly
-/// hidden): 32 places and 24 heights left 7.4 percent; 64 and 48 hold the
-/// 5 percent and leave fewer grid places with `V` between 0 and 1, so
-/// fewer samples evaluate `V` themselves.
+/// the horizon (`tests/gas_drawn.rs`): 32 places and 24 heights left 7.4
+/// percent in the band where the light is partly hidden; 96 places (with
+/// 48 heights) moved the pixels just above the edge of the matter only
+/// from 5.8 to 5.4 percent.
 pub const GRID_SIDE: u32 = 64;
-/// Heights of the light grid (`GRID_HEIGHTS` in `shaders/gas.wgsl`).
-pub const GRID_HEIGHTS: u32 = 48;
+/// Heights of the light grid (`GRID_HEIGHTS` in `shaders/gas.wgsl`),
+/// spaced as the square of an even step. Measured: with 48 the pixels
+/// just above the edge of the matter toward a light low over it were 5.8
+/// percent off (the optical depth toward a light near a point's own
+/// horizon changes fastest with height), with 96 they are within 3.
+pub const GRID_HEIGHTS: u32 = 96;
+/// Texels per edge of a light's clearance map (`MAP_SIDE` in
+/// `shaders/gas.wgsl`; module docs, "The clearance map"): over the ball
+/// around a frame's coarse matter of radius `r`, lines `2 r / 256` apart;
+/// the least clearance changes with the line nearly linearly across the
+/// edge of the shade, and bilinear filtering of it is within a few meters
+/// over a curved edge of radius `r` (`(2 r / 256)^2 / (8 r)`).
+pub const MAP_SIDE: u32 = 256;
+/// Clearances read along each line of the clearance map (`MAP_STEPS` in
+/// `shaders/gas.wgsl`); a parabola through the least and its neighbours
+/// places the least between them. Measured: 256 and 128 give the same
+/// differences on every test, 128 costs half as much to make.
+pub const MAP_STEPS: u32 = 128;
 /// The turn of a light, radians, as seen from the frame, after which its
 /// grid is made again (`rendering.md` section 4).
 pub const GRID_TURN: f64 = 1.0 / 512.0;
 /// Layers of the light grid (of its `6 GRID_HEIGHTS`) made again in one
-/// frame while the old grid serves: the grid is made again over 16
-/// frames. Measured on an Apple M4: the whole grid costs 15 to 30 ms, so
-/// a sixteenth keeps the worst frame of a turning light near 2 ms over
-/// the steady cost.
+/// frame while the old grid serves, with the same share of the clearance
+/// map's rows: both are made again over 32 frames. Measured on an Apple
+/// M4: a light turning all the time adds under 0.5 ms to the worst frame
+/// over the steady cost.
 pub const GRID_PART: u32 = 18;
 /// The format of the gas pass's targets and grid.
 const GAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -222,7 +261,17 @@ pub const STEP_CLIMB: f64 = 0.5;
 /// can all read short of the dense gas just above their own surfaces, so
 /// it is set by measurement on the GPU tests: 0.06 left 6 percent there,
 /// 0.04 keeps every test within the 5 percent of `rendering.md` section 5.
+/// Where they differ by more, the pixel marches only if the step between
+/// its columns departs from the steps just outside them by more than
+/// `FLAG` too (an even gradient is read exactly by bilinear reading), or
+/// they differ by more than [`FLAG_WIDE`].
 pub const FLAG: f32 = 0.04;
+/// The share of the picture the four columns around a pixel may differ
+/// by, however even the change, before the pixel marches its own line
+/// (`FLAG_WIDE` in `shaders/gas.wgsl`). Measured on the GPU tests: 0.15
+/// with a kink limit of `FLAG` keeps every test within 5 percent; 0.2
+/// with a kink limit of 0.06 left 8 percent at the rim.
+pub const FLAG_WIDE: f32 = 0.15;
 /// A difference of pre-exposed radiance below which a pixel never marches
 /// (`FLAG_FLOOR` in `shaders/gas.wgsl`): a tenth of one step of an 8-bit
 /// picture at the exposure's white of 1 (`render::gpu`, pre-exposure).
@@ -407,14 +456,15 @@ pub struct GasWork {
 /// The buffer and texture reads of one step sample of `gas` with `lights`
 /// lights, counted from `shaders/gas.wgsl`: the frame's own top (one
 /// blocker header and four corners), the gas's levels, base, spacing and
-/// slabs, per light its grid texel, one filtered read of the packed gas
-/// per four layers, and per layer its 12 constants (the same words for
-/// every sample of a face). A sample in the band where a light's disc is
-/// partly hidden adds R3's `visible` (up to `blockers::MAX_STEPS`
-/// clearance reads of five each per blocker).
+/// slabs, per light its grid texel, its clearance map texel, its map's
+/// direction and the frame's blocker header, one filtered read of the
+/// packed gas per four layers, and per layer its 12 constants (the same
+/// words for every sample of a face). A light another frame's matter may
+/// hide adds R3's `visible` against that frame (up to
+/// `blockers::MAX_STEPS` clearance reads of five each).
 pub fn reads_per_sample(gas: &GasGpu, lights: usize) -> u32 {
     let n = gas.layers.len() as u32;
-    5 + 4 + lights as u32 + n.div_ceil(4) + 12 * n
+    5 + 4 + 4 * lights as u32 + n.div_ceil(4) + 12 * n
 }
 
 /// The uniforms of one frame's gas (`GasGlobals` in `shaders/gas.wgsl`).
@@ -480,6 +530,12 @@ impl GridKey {
 struct FrameGas {
     data: wgpu::Buffer,
     volume: wgpu::Texture,
+    /// The clearance map serving (module docs, "The clearance map").
+    map: Option<wgpu::Texture>,
+    /// The lights' directions the serving map was made for, and those of
+    /// the map being made (`map_dirs`, `map_dirs_next` in the shader).
+    dirs: wgpu::Buffer,
+    dirs_next: wgpu::Buffer,
     data_of: usize,
     uniform: wgpu::Buffer,
     grid: Option<(wgpu::Texture, usize)>,
@@ -492,6 +548,7 @@ struct FrameGas {
 /// frame) while the one before serves.
 struct Rebuild {
     texture: wgpu::Texture,
+    map: wgpu::Texture,
     key: GridKey,
     done: u32,
 }
@@ -504,6 +561,8 @@ pub struct GasPass {
     composite_pipeline: wgpu::RenderPipeline,
     args_pipeline: wgpu::ComputePipeline,
     march_pipeline: wgpu::ComputePipeline,
+    map_start_pipeline: wgpu::ComputePipeline,
+    map_pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
     /// The list of pixels that march their own line and the work it makes
     /// (`cs_march_args`), kept while the picture's size holds.
@@ -592,6 +651,8 @@ impl GasPass {
         };
         let args_pipeline = compute("cs_march_args");
         let march_pipeline = compute("cs_march_pixels");
+        let map_start_pipeline = compute("cs_map_start");
+        let map_pipeline = compute("cs_light_map");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gas grid"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -604,6 +665,8 @@ impl GasPass {
             composite_pipeline,
             args_pipeline,
             march_pipeline,
+            map_start_pipeline,
+            map_pipeline,
             sampler,
             marching: None,
             lattice: None,
@@ -626,13 +689,18 @@ impl GasPass {
         let frames: u64 = (self.frames.values())
             .map(|f| {
                 let v = f.volume.size();
-                let next = f.next.as_ref().map_or(0, |r| grid_bytes(&r.texture));
+                let next = f
+                    .next
+                    .as_ref()
+                    .map_or(0, |r| grid_bytes(&r.texture) + map_bytes(&r.map));
+                let map = f.map.as_ref().map_or(0, map_bytes) + 2 * f.dirs.size();
                 f.data.size()
                     + 8 * u64::from(v.width)
                         * u64::from(v.height)
                         * u64::from(v.depth_or_array_layers)
                     + f.grid.as_ref().map_or(0, |(t, _)| grid_bytes(t))
                     + next
+                    + map
             })
             .sum();
         let marching = (self.marching.as_ref()).map_or(0, |(l, a, _)| l.size() + a.size());
@@ -763,6 +831,17 @@ impl GasPass {
             if !held {
                 let data = upload(device, queue, &draw.gas.volume.table);
                 let volume = volume_texture(device, queue, &draw.gas.volume);
+                let dirs_buffer = || {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gas map directions"),
+                        size: 16 * 8,
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_SRC
+                            | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                };
+                let (dirs, dirs_next) = (dirs_buffer(), dirs_buffer());
                 let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gas uniform"),
                     size: std::mem::size_of::<GasGlobalsGpu>() as u64,
@@ -774,6 +853,9 @@ impl GasPass {
                     FrameGas {
                         data,
                         volume,
+                        map: None,
+                        dirs,
+                        dirs_next,
                         data_of,
                         uniform,
                         grid: None,
@@ -815,6 +897,7 @@ impl GasPass {
             let whole = f.grid.as_ref().is_none_or(|(_, n)| *n != lights);
             if whole {
                 f.grid = Some((grid_texture(device, lights as u32), lights));
+                f.map = Some(map_texture(device, lights as u32));
                 f.grid_key = None;
                 f.next = None;
             }
@@ -822,6 +905,7 @@ impl GasPass {
             if !whole && stale && f.next.is_none() {
                 f.next = Some(Rebuild {
                     texture: grid_texture(device, lights as u32),
+                    map: map_texture(device, lights as u32),
                     key: key.clone(),
                     done: 0,
                 });
@@ -862,6 +946,62 @@ impl GasPass {
                 })
             };
             if let Some((from, to)) = part {
+                // The clearance map's rows of the same part, into the map
+                // being made; its lights' directions taken at its first.
+                let map_target = match (&f.next, whole) {
+                    (Some(r), false) => &r.map,
+                    _ => f.map.as_ref().expect("made above"),
+                };
+                let map_view = map_target.create_view(&wgpu::TextureViewDescriptor::default());
+                let s0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas map start"),
+                    layout: &self.map_start_pipeline.get_bind_group_layout(0),
+                    entries: &[buffer_entry(0, globals), buffer_entry(1, &f.uniform)],
+                });
+                let s1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas map start out"),
+                    layout: &self.map_start_pipeline.get_bind_group_layout(1),
+                    entries: &[buffer_entry(14, &f.dirs_next)],
+                });
+                let k0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas map"),
+                    layout: &self.map_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        buffer_entry(0, globals),
+                        buffer_entry(1, &f.uniform),
+                        buffer_entry(2, blockers),
+                    ],
+                });
+                let k1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas map out"),
+                    layout: &self.map_pipeline.get_bind_group_layout(1),
+                    entries: &[texture_entry(13, &map_view), buffer_entry(14, &f.dirs_next)],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gas clearance map"),
+                    timestamp_writes: None,
+                });
+                if from == 0 {
+                    pass.set_pipeline(&self.map_start_pipeline);
+                    pass.set_bind_group(0, &s0, &[]);
+                    pass.set_bind_group(1, &s1, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                let rows = |l: u32| l * MAP_SIDE / layers;
+                pass.set_pipeline(&self.map_pipeline);
+                pass.set_bind_group(0, &k0, &[]);
+                pass.set_bind_group(1, &k1, &[]);
+                pass.dispatch_workgroups(
+                    (MAP_SIDE * lights as u32).div_ceil(8),
+                    (rows(to) - rows(from)).div_ceil(8),
+                    1,
+                );
+                drop(pass);
+                if whole {
+                    encoder.copy_buffer_to_buffer(&f.dirs_next, 0, &f.dirs, 0, 16 * 8);
+                }
+                let serving_map = (f.map.as_ref().expect("made above"))
+                    .create_view(&wgpu::TextureViewDescriptor::default());
                 let target = match (&f.next, whole) {
                     (Some(r), false) => &r.texture,
                     _ => &f.grid.as_ref().expect("made above").0,
@@ -870,7 +1010,11 @@ impl GasPass {
                 let out = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("gas grid out"),
                     layout: &self.grid_pipeline.get_bind_group_layout(1),
-                    entries: &[texture_entry(0, &target_view)],
+                    entries: &[
+                        texture_entry(0, &target_view),
+                        texture_entry(15, &serving_map),
+                        buffer_entry(16, &f.dirs),
+                    ],
                 });
                 let g0 = group0(self.grid_pipeline.get_bind_group_layout(0));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -886,6 +1030,9 @@ impl GasPass {
                     (to - from).div_ceil(4),
                 );
                 drop(pass);
+                if !whole && to >= layers {
+                    encoder.copy_buffer_to_buffer(&f.dirs_next, 0, &f.dirs, 0, 16 * 8);
+                }
                 if whole {
                     f.grid_key = Some(key);
                 } else if let Some(r) = f.next.as_mut() {
@@ -894,12 +1041,15 @@ impl GasPass {
                         // Done: swapped in, and drawn from this frame on.
                         let r = f.next.take().expect("held above");
                         f.grid = Some((r.texture, lights));
+                        f.map = Some(r.map);
                         f.grid_key = Some(r.key);
                     }
                 }
             }
             let grid = &f.grid.as_ref().expect("made above").0;
             let grid_view = grid.create_view(&wgpu::TextureViewDescriptor::default());
+            let map_view = (f.map.as_ref().expect("made with the grid"))
+                .create_view(&wgpu::TextureViewDescriptor::default());
             let g0 = group0(self.lattice_pipeline.get_bind_group_layout(0));
             let g1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gas lattice"),
@@ -909,6 +1059,8 @@ impl GasPass {
                     texture_entry(3, depth),
                     texture_entry(4, &light_view),
                     texture_entry(5, &share_view),
+                    texture_entry(15, &map_view),
+                    buffer_entry(16, &f.dirs),
                 ],
             });
             {
@@ -990,6 +1142,8 @@ impl GasPass {
                     texture_entry(9, &behind_view),
                     buffer_entry(10, &list),
                     texture_entry(12, radiance),
+                    texture_entry(15, &map_view),
+                    buffer_entry(16, &f.dirs),
                 ],
             });
             {
@@ -1091,6 +1245,30 @@ fn grid_texture(device: &wgpu::Device, lights: u32) -> wgpu::Texture {
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
+}
+
+/// The clearance map of `lights` lights (module docs, "The clearance
+/// map"): an `Rgba16Float` texture of `MAP_SIDE L x MAP_SIDE` texels.
+fn map_texture(device: &wgpu::Device, lights: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gas clearance map"),
+        size: wgpu::Extent3d {
+            width: MAP_SIDE * lights,
+            height: MAP_SIDE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: GAS_FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn map_bytes(t: &wgpu::Texture) -> u64 {
+    let s = t.size();
+    8 * u64::from(s.width) * u64::from(s.height)
 }
 
 fn grid_bytes(t: &wgpu::Texture) -> u64 {

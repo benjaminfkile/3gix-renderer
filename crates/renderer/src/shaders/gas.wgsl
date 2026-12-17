@@ -2,13 +2,16 @@
 // shaders/shade.wgsl follows this text in the module (render::gpu), so
 // the share V of a light's disc is the surface pass's own function.
 //
-// For one frame with shown gas, three entry points:
+// For one frame with shown gas:
 //
+// - cs_map_start and cs_light_map: the clearance map of the frame's own
+//   coarse matter per light (map_seen; render::gas_pass, "The clearance
+//   map"), made with the light grid and in the same parts.
 // - cs_light_grid: the light let through to the points of a coarse grid
 //   over the gas, per light: the optical depth per band (rgb; T_l, the
 //   share that crosses the gas between the light and the point, is the
-//   exponential of minus it), and V (a), the share of the light's disc that the
-//   coarse matter leaves seen. The grid has, per
+//   exponential of minus it), and V (a) from the clearance map, used only
+//   to tell where the disc is wholly hidden. The grid has, per
 //   face, GRID_SIDE x GRID_SIDE places at the vertices of an even grid
 //   over the face (edges included) and GRID_HEIGHTS heights from the
 //   frame's lowest coarse top to the gas's highest stored height, spaced
@@ -29,9 +32,9 @@
 //     E_l = (I / d^2) T_l V
 //
 //   k the log mean of the ends' extinction and J the mean of theirs,
-//   with M = 0; T_l read from the grid, V from the grid where it is 0 or
-//   1 there and from shade.wgsl's visible at the sample elsewhere
-//   (light_seen). Stores, per slice, the gas's own radiance
+//   with M = 0; T_l read from the grid, V from the clearance map against
+//   the frame's own matter and from shade.wgsl's visible against any
+//   other frame's (light_seen). Stores, per slice, the gas's own radiance
 //   (pre-exposed) and the share T_v of what is behind that crosses it.
 // - fs_composite: each pixel at its own depth reads the lattice and
 //   writes what is behind (a copy of the picture) times the share plus
@@ -55,20 +58,29 @@ const TAU_STEP: f32 = 0.25;
 const EDGE_HALVINGS: u32 = 10u;
 // The most steps between two slices (render::gas_pass::SUB_MAX).
 const SUB_MAX: u32 = 4u;
-// A filtered V within this of 0 or 1 is taken as the grid's places
-// agreeing (one of the reference's 512 points over half the disc).
-const V_SNAP: f32 = 0.001953125;
+// Texels per edge of the clearance map of one light
+// (render::gas_pass::MAP_SIDE), and clearances read along each of its
+// lines (render::gas_pass::MAP_STEPS).
+const MAP_SIDE: u32 = 256u;
+const MAP_STEPS: u32 = 128u;
+// The clearance the map holds at most, meters: a line clearing the matter
+// by more is far from any shade (half precision holds up to 65504).
+const MAP_CLEAR: f32 = 60000.0;
 // The share of the picture the four columns around a pixel may differ by
 // before the pixel marches its own line (render::gas_pass::FLAG).
 const FLAG: f32 = 0.04;
 // Below this difference of pre-exposed radiance a pixel never marches
 // (render::gas_pass::FLAG_FLOOR).
 const FLAG_FLOOR: f32 = 0.0005;
+// The share of the picture the four columns may differ by at all before
+// the pixel marches its own line, however even the change
+// (render::gas_pass::FLAG_WIDE).
+const FLAG_WIDE: f32 = 0.15;
 // Pixels per workgroup of cs_march_pixels.
 const MARCH_GROUP: u32 = 64u;
 const LIGHT_STEPS: u32 = 32u;
 const GRID_SIDE: u32 = 64u;
-const GRID_HEIGHTS: u32 = 48u;
+const GRID_HEIGHTS: u32 = 96u;
 const RADIANCE_MAX: f32 = 60000.0;
 // The largest optical depth the light grid stores (half precision holds
 // up to 65504); e^-TAU_MAX is 0 in any band.
@@ -292,7 +304,9 @@ fn cs_light_grid(@builtin(global_invocation_id) id: vec3<u32>) {
     let q = grid_point(face, id.x % GRID_SIDE, id.y, gz % GRID_HEIGHTS);
     let rel = gas.origin.xyz + q.x * gas.ax.xyz + q.y * gas.ay.xyz + q.z * gas.az.xyz;
     let light_pos = gas.lights[li].xyz;
-    let v = visible(rel, light_pos, globals.lights[li].position.w, gas.shade[li / 4u][li % 4u]);
+    // V from the clearance map serving (light_seen), only to tell where
+    // the disc is wholly hidden (below).
+    let v = light_seen(li, rel).x;
     // T_l is integrated whether or not the disc is hidden, so it is smooth
     // across the edge of the lit side and filters between places. Where
     // the disc is wholly hidden the line toward the light runs through
@@ -325,19 +339,220 @@ fn light_share(li: u32, at: Place) -> vec4<f32> {
     return textureSampleLevel(light_grid, grid_sampler, c / dims, 0.0);
 }
 
-// V of light li at the camera-relative point p: the grid's where all the
-// places around agree that the disc is wholly seen or wholly hidden (the
-// filtered value is 0 or 1 within V_SNAP), else R3's own function at p,
-// so the band where the disc is partly hidden is as sharp as the
-// reference's.
-fn light_seen(li: u32, p: vec3<f32>, grid_v: f32) -> f32 {
-    if grid_v <= V_SNAP {
-        return 0.0;
+// The clearance map (render::gas_pass, "The clearance map"): per frame
+// and light, over a plane across the light's direction through the
+// center of the ball around the frame's own coarse matter, for the line
+// from the light's center through each texel: the least clearance of the
+// matter along it (r, meters, held to +-MAP_CLEAR), where along the line
+// that is (g, meters from the plane away from the light, over the ball's
+// radius), and the clearance's curvature there (b, per meter, times the
+// radius). map_dirs holds, per light, the direction from the ball's center
+// to the light (frame axes) and its distance, as the map was made.
+@group(1) @binding(15) var light_map: texture_2d<f32>;
+@group(1) @binding(16) var<storage, read> map_dirs: array<vec4<f32>, 8>;
+// Two unit vectors across the unit n, fixed by n alone.
+fn across_dir(n: vec3<f32>) -> mat2x3<f32> {
+    var t = vec3<f32>(0.0, 0.0, 1.0);
+    if abs(n.z) > 0.9 {
+        t = vec3<f32>(1.0, 0.0, 0.0);
     }
-    if grid_v >= 1.0 - V_SNAP {
-        return 1.0;
+    let e1 = normalize(cross(n, t));
+    return mat2x3<f32>(e1, cross(n, e1));
+}
+
+// The clearance of blocker b's coarse matter at q (frame coordinates).
+fn frame_clearance(b: Blocker, q: vec3<f32>) -> Clearance {
+    if b.origin.w < 1.5 {
+        return tops_clearance(b, q);
     }
-    return visible(p, gas.lights[li].xyz, globals.lights[li].position.w, gas.shade[li / 4u][li % 4u]);
+    return cell_clearance(b, q);
+}
+
+// The clearance along the line of the map with least clearance c0 at s
+// from the sample, curvature kappa: a parabola.
+fn map_clearance(c0: f32, kappa: f32, at: f32, s: f32) -> f32 {
+    let w = s - at;
+    return c0 + 0.5 * kappa * w * w;
+}
+
+// V of light li at the camera-relative point p against the frame's own
+// coarse matter, from the clearance map: R3's rule (shade.wgsl, visible)
+// on the clearance along the sample's line as the map gives it (a
+// parabola through the least clearance): the point between the sample and
+// the light where the clearance over the cone radius is least, found in
+// closed form, then R3's share formula there, curved over one cone
+// radius either side; 0 or 1 within SHARE_SNAP. Also (y) the least
+// clearance of the sample's line between the sample and the light,
+// MAP_CLEAR where the line meets no matter there.
+fn map_seen(li: u32, p: vec3<f32>) -> vec2<f32> {
+    let b = globals.blockers[gas.counts.y];
+    let pf = to_frame(b, p);
+    let cf = to_frame(b, b.ball.xyz);
+    let r = b.ball.w;
+    let nd = map_dirs[li];
+    let n = nd.xyz;
+    let lf = cf + n * nd.w;
+    let to = lf - pf;
+    let d = length(to);
+    let radius = globals.lights[li].position.w;
+    if d <= radius {
+        return vec2<f32>(1.0, MAP_CLEAR);
+    }
+    let u = to / d;
+    let dn = dot(u, n);
+    if dn <= 0.0 {
+        return vec2<f32>(1.0, MAP_CLEAR);
+    }
+    // Where the sample's line to the light crosses the plane.
+    let t = dot(cf - pf, n) / dn;
+    let e = across_dir(n);
+    let q = pf + u * t - cf;
+    let ab = vec2<f32>(dot(q, e[0]), dot(q, e[1])) / r;
+    if any(abs(ab) >= vec2<f32>(1.0)) {
+        return vec2<f32>(1.0, MAP_CLEAR);
+    }
+    let uv = vec2<f32>((f32(li) + (ab.x * 0.5 + 0.5)) / f32(gas.counts.x), ab.y * 0.5 + 0.5);
+    let m = textureSampleLevel(light_map, grid_sampler, uv, 0.0);
+    let c0 = m.r;
+    let kappa = max(m.b / r, 0.0);
+    // The least clearance lies d_min from the sample toward the light.
+    let d_min = t - m.g * r;
+    let s_start = 0.5 * b.spacing.x;
+    if d_min <= s_start || c0 >= MAP_CLEAR {
+        return vec2<f32>(1.0, MAP_CLEAR);
+    }
+    let disc = radius * d / sqrt((d - radius) * (d + radius));
+    // Candidates: the least clearance itself, and where the clearance
+    // over the distance is stationary along the parabola.
+    var sc = d_min;
+    var best = map_clearance(c0, kappa, d_min, d_min) / d_min;
+    if kappa > 0.0 {
+        let root2 = d_min * d_min + 2.0 * c0 / kappa;
+        if root2 > 0.0 {
+            let s2 = max(sqrt(root2), s_start);
+            let g2 = map_clearance(c0, kappa, d_min, s2) / s2;
+            if g2 < best {
+                best = g2;
+                sc = s2;
+            }
+        }
+    }
+    let cone = max(disc * sc / d, 1.0e-30);
+    let x = map_clearance(c0, kappa, d_min, sc) / cone;
+    var share = segment_share(x);
+    let h = max(cone, b.spacing.z);
+    if sc > h {
+        share = curved_share(vec2<f32>(sc - h, map_clearance(c0, kappa, d_min, sc - h)), vec2<f32>(sc, map_clearance(c0, kappa, d_min, sc)), vec2<f32>(sc + h, map_clearance(c0, kappa, d_min, sc + h)), cone);
+    }
+    if share <= SHARE_SNAP {
+        return vec2<f32>(0.0, c0);
+    }
+    if share >= 1.0 - SHARE_SNAP {
+        return vec2<f32>(1.0, c0);
+    }
+    return vec2<f32>(share, c0);
+}
+
+// V of light li at the camera-relative point p: against the frame's own
+// coarse matter from the clearance map (map_seen), against any other
+// frame's by R3's own function (visible), the least of them; and the
+// least clearance of the sample's line to the frame's own matter (y).
+fn light_seen(li: u32, p: vec3<f32>) -> vec2<f32> {
+    let mask = gas.shade[li / 4u][li % 4u];
+    let own = gas.counts.y;
+    var v = vec2<f32>(1.0, MAP_CLEAR);
+    var rest = mask;
+    if own != NO_BLOCKER && (mask & (1u << own)) != 0u {
+        v = map_seen(li, p);
+        rest = mask & ~(1u << own);
+    }
+    if rest != 0u && v.x > 0.0 {
+        v.x = min(v.x, visible(p, gas.lights[li].xyz, globals.lights[li].position.w, rest));
+    }
+    return v;
+}
+
+@group(1) @binding(13) var light_map_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(14) var<storage, read_write> map_dirs_next: array<vec4<f32>, 8>;
+
+// The direction of each light from the center of the ball around the
+// frame's own matter (frame axes) and its distance, for the map about to
+// be made (map_dirs once it is swapped in).
+@compute @workgroup_size(8, 1, 1)
+fn cs_map_start(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= gas.counts.x {
+        return;
+    }
+    if gas.counts.y == NO_BLOCKER {
+        return;
+    }
+    let b = globals.blockers[gas.counts.y];
+    let to = to_frame(b, gas.lights[id.x].xyz) - to_frame(b, b.ball.xyz);
+    let d = length(to);
+    map_dirs_next[id.x] = vec4<f32>(to / d, d);
+}
+
+// The clearance map's texels of the rows in the part made this frame (the
+// light grid's part, counts.z to counts.w of its layers, scaled to the
+// map's rows): MAP_STEPS clearances along each line through the ball, the
+// least, and a parabola through it and its neighbours.
+@compute @workgroup_size(8, 8, 1)
+fn cs_light_map(@builtin(global_invocation_id) id: vec3<u32>) {
+    let lights = gas.counts.x;
+    let layers = 6u * GRID_HEIGHTS;
+    let row_from = gas.counts.z * MAP_SIDE / layers;
+    let to_row = min(gas.counts.w, layers) * MAP_SIDE / layers;
+    let iy = id.y + row_from;
+    if id.x >= MAP_SIDE * lights || iy >= to_row || gas.counts.y == NO_BLOCKER {
+        return;
+    }
+    let li = id.x / MAP_SIDE;
+    let ix = id.x % MAP_SIDE;
+    let b = globals.blockers[gas.counts.y];
+    let cf = to_frame(b, b.ball.xyz);
+    let r = b.ball.w;
+    let nd = map_dirs_next[li];
+    let n = nd.xyz;
+    let lf = cf + n * nd.w;
+    let e = across_dir(n);
+    let ab = (vec2<f32>(f32(ix), f32(iy)) + 0.5) / f32(MAP_SIDE) * 2.0 - 1.0;
+    let at = cf + r * (ab.x * e[0] + ab.y * e[1]);
+    let w = normalize(at - lf);
+    var out = vec4<f32>(MAP_CLEAR, 0.0, 0.0, 1.0);
+    let hb = dot(at - cf, w);
+    let root2 = hb * hb - (dot(at - cf, at - cf) - r * r);
+    if root2 > 0.0 {
+        let root = sqrt(root2);
+        let s0 = -hb - root;
+        let step = 2.0 * root / f32(MAP_STEPS);
+        var least = 3.0e38;
+        var k_least = 0u;
+        for (var k = 0u; k < MAP_STEPS; k++) {
+            let cl = frame_clearance(b, at + w * (s0 + (f32(k) + 0.5) * step));
+            if cl.held && cl.c < least {
+                least = cl.c;
+                k_least = k;
+            }
+        }
+        if least < 3.0e38 {
+            var s_least = s0 + (f32(k_least) + 0.5) * step;
+            var c_least = least;
+            var kappa = 0.0;
+            let before = frame_clearance(b, at + w * (s_least - step));
+            let after = frame_clearance(b, at + w * (s_least + step));
+            if before.held && after.held {
+                let bend = before.c - 2.0 * least + after.c;
+                if bend > 0.0 {
+                    let offset = 0.5 * (before.c - after.c) / bend;
+                    s_least += offset * step;
+                    c_least = least - 0.25 * (before.c - after.c) * offset;
+                    kappa = bend / (step * step);
+                }
+            }
+            out = vec4<f32>(clamp(c_least, -MAP_CLEAR, MAP_CLEAR), s_least / r, kappa * r, 1.0);
+        }
+    }
+    textureStore(light_map_out, vec2<u32>(id.x, iy), out);
 }
 
 fn phase(g: f32, c: f32) -> f32 {
@@ -376,15 +591,9 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
     for (var li = 0u; li < gas.counts.x; li++) {
         let to = gas.lights[li].xyz - p;
         let d2 = dot(to, to);
-        let grid = light_share(li, at);
-        let v = light_seen(li, p, grid.a);
-        // In the band where the disc is partly hidden the line toward the
-        // light grazes the matter, and T_l changes faster than the grid
-        // resolves: taken at the point, as V is.
-        var tau = grid.rgb;
-        if grid.a > V_SNAP && grid.a < 1.0 - V_SNAP && v > 0.0 {
-            tau = light_depth(p, gas.lights[li].xyz, true);
-        }
+        let seen = light_seen(li, p);
+        let v = seen.x;
+        let tau = light_share(li, at).rgb;
         let c = dot(-to * inverseSqrt(d2), -dir);
         e[li] = vec4<f32>(globals.lights[li].intensity.rgb / d2 * exp(-tau) * v, c);
     }
@@ -713,15 +922,44 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let b = clamp(vec2<i32>(f0) + 1, vec2<i32>(0), cells - 1);
     let corners = array<vec2<i32>, 4>(a, vec2<i32>(b.x, a.y), vec2<i32>(a.x, b.y), b);
     var v: array<GasRead, 4>;
+    var seen: array<vec3<f32>, 4>;
     var lo = vec3<f32>(3.0e38);
     var hi = vec3<f32>(0.0);
     for (var n = 0u; n < 4u; n++) {
         v[n] = cell_read(corners[n], z);
-        let seen = v[n].light + v[n].share * back.rgb;
-        lo = min(lo, seen);
-        hi = max(hi, seen);
+        seen[n] = v[n].light + v[n].share * back.rgb;
+        lo = min(lo, seen[n]);
+        hi = max(hi, seen[n]);
     }
-    if any(hi - lo > FLAG * hi + FLAG_FLOOR) {
+    // Where they differ by more than FLAG, the shape across the cell: the
+    // step between the two columns of each row (and each column of cells)
+    // against the steps just outside them.
+    // Bilinear reading follows an even gradient exactly, so only a step
+    // that departs from its neighbours' (an edge, a kink, gas a few
+    // pixels thick) needs the pixel's own line.
+    var kink = vec3<f32>(0.0);
+    let differ = any(hi - lo > FLAG * hi + FLAG_FLOOR);
+    let lo_x = max(a.x - 1, 0);
+    let hi_x = min(b.x + 1, cells.x - 1);
+    let lo_y = max(a.y - 1, 0);
+    let hi_y = min(b.y + 1, cells.y - 1);
+    for (var n = 0u; n < 2u && differ; n++) {
+        // Along x on row n (corners 2n, 2n + 1).
+        let row = corners[2u * n].y;
+        let before = cell_read(vec2<i32>(lo_x, row), z);
+        let after = cell_read(vec2<i32>(hi_x, row), z);
+        let sa = seen[2u * n] - (before.light + before.share * back.rgb);
+        let sb = (after.light + after.share * back.rgb) - seen[2u * n + 1u];
+        kink = max(kink, abs(seen[2u * n + 1u] - seen[2u * n] - 0.5 * (sa + sb)));
+        // Along y on column n (corners n, n + 2).
+        let col = corners[n].x;
+        let below = cell_read(vec2<i32>(col, lo_y), z);
+        let above = cell_read(vec2<i32>(col, hi_y), z);
+        let ta = seen[n] - (below.light + below.share * back.rgb);
+        let tb = (above.light + above.share * back.rgb) - seen[n + 2u];
+        kink = max(kink, abs(seen[n + 2u] - seen[n] - 0.5 * (ta + tb)));
+    }
+    if any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
         // Marched by cs_march_pixels: listed, and left as it is meanwhile.
         let n = atomicAdd(&flagged.count, 1u);
         flagged.pixels[n] = u32(ip.x) | (u32(ip.y) << 16u);
