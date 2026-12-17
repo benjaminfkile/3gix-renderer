@@ -39,6 +39,8 @@ const RADIUS: f64 = 6.0e5;
 const LIGHT_DISTANCE: f64 = 1.0e11;
 const LIGHT_RADIUS: f64 = 5.0e8;
 const INTENSITY: [f64; 3] = [2.0e25, 2.2e25, 2.4e25];
+/// Renders (two frames each) timed for the steady cost of a place.
+const STEADY_RENDERS: usize = 30;
 /// The most a pixel may differ from the reference: 5 percent.
 const TOLERANCE: f64 = 0.05;
 
@@ -327,9 +329,15 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
 /// The unit direction the center of pixel `(i, j)` sees, as the gas pass
 /// makes it.
 fn pixel_dir(d: &Drawn, forward: V3, i: u32, j: u32) -> V3 {
+    picture_dir(d, forward, f64::from(i) + 0.5, f64::from(j) + 0.5)
+}
+
+/// The unit direction the camera sees at the place `(px, py)` of the
+/// picture, pixels from its top left corner.
+fn picture_dir(d: &Drawn, forward: V3, px: f64, py: f64) -> V3 {
     let t = f64::from(0.5 * FOV).tan();
-    let x = (f64::from(i) + 0.5) / f64::from(SIZE) * 2.0 - 1.0;
-    let y = 1.0 - (f64::from(j) + 0.5) / f64::from(SIZE) * 2.0;
+    let x = px / f64::from(SIZE) * 2.0 - 1.0;
+    let y = 1.0 - py / f64::from(SIZE) * 2.0;
     let f = norm(forward);
     norm(core::array::from_fn(|k| {
         f[k] + d.right[k] * x * t + d.up[k] * y * t
@@ -342,8 +350,25 @@ struct Compared {
     gas_pixels: usize,
 }
 
+/// True when the edge of the matter crosses pixel `(i, j)`: of the lines
+/// through its four corners, some meet the matter and some do not. The
+/// surface pass draws a mesh of the tops whose triangles lie up to their
+/// chord's sag (about 45 m here) below the reference's tops, so at such a
+/// pixel the two need not agree on whether its center's line meets the
+/// matter at all; the comparison is of what the gas adds and takes away,
+/// and is made on both sides of the edge, not across it.
+fn on_the_edge(d: &Drawn, forward: V3, i: u32, j: u32, quality: Quality) -> bool {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+    let hits = corners.map(|(x, y)| {
+        let dir = picture_dir(d, forward, f64::from(i) + x, f64::from(j) + y);
+        reference::first_matter(&d.reference, [0.0; 3], dir, quality).is_finite()
+    });
+    hits.iter().any(|&h| h) && !hits.iter().all(|&h| h)
+}
+
 /// Draws `body` from `view` with and without gas and compares every
-/// `stride`-th pixel with the reference.
+/// `stride`-th pixel with the reference, but for the pixels the edge of
+/// the matter crosses ([`on_the_edge`]).
 fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
     let with = build(body, view, true);
@@ -367,8 +392,13 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
     // reference gives in the picture, so a pixel the gas leaves near black
     // is judged on the scale of the light it would get unhidden.
     let mut wanted = Vec::new();
+    let mut edge = 0;
     for j in (stride / 2..SIZE).step_by(stride as usize) {
         for i in (stride / 2..SIZE).step_by(stride as usize) {
+            if on_the_edge(&with, view.forward, i, j, quality) {
+                edge += 1;
+                continue;
+            }
             let dir = pixel_dir(&with, view.forward, i, j);
             let len = reference::first_matter(&with.reference, [0.0; 3], dir, quality);
             let line = reference::march_line(&with.reference, [0.0; 3], dir, len, quality);
@@ -404,14 +434,14 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
     }
     assert!(
         failed.is_empty(),
-        "{name}: {} of {} differ by more than {TOLERANCE}, largest {:.4}:\n{}",
+        "{name}: {} of {} differ by more than {TOLERANCE} ({edge} on the edge of the matter not judged), largest {:.4}:\n{}",
         failed.len(),
         3 * out.compared,
         out.worst,
         failed.join("\n")
     );
     eprintln!(
-        "{name}: {} pixels, {} through gas, largest error {:.4}",
+        "{name}: {} pixels, {} through gas, {edge} on the edge of the matter not judged, largest error {:.4}",
         out.compared, out.gas_pixels, out.worst
     );
     out
@@ -553,10 +583,11 @@ fn a_frame_without_gas_draws_as_before() {
 }
 
 /// The GPU time of the gas pass at 1280 x 720 (`rendering.md` section 5,
-/// target 4 ms) from four places: near the surface looking level, looking
-/// down, several radii away with the whole frame in the picture, and with
-/// the rim against empty space. Each place is drawn with and without its
-/// gas; the difference of the 95th percentiles is the pass's time.
+/// target 4 ms) from five places: near the surface looking level, looking
+/// down, several radii away with the whole frame in the picture, with the
+/// rim against empty space, and inside the gas at mid height looking
+/// toward a light at the horizon. Each place is drawn with and without
+/// its gas; the difference of the 95th percentiles is the pass's time.
 #[test]
 fn the_gpu_time_of_the_gas_pass_is_measured() {
     let near = [-(RADIUS + 2.0e3), 0.0, 0.0];
@@ -564,45 +595,83 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
     // forward and frame z, which must not be parallel.
     let far = [0.0, -4.0 * RADIUS, 0.0];
     let light = norm([0.5, 1.0, 0.3]);
+    // Inside the gas at half its highest height, looking level toward a
+    // light at the dip of the horizon there: the edge of the lit side and
+    // the band where the disc is partly hidden fill the view, so most
+    // step samples evaluate V themselves.
+    let mid = 2.0e4;
+    let dip = (2.0 * mid / RADIUS).sqrt();
     let places = [
-        ("near, level", near, [0.0, 1.0, 0.0]),
-        ("near, down", near, [0.6, 1.0, 0.0]),
-        ("whole frame", far, far),
+        ("near, level", near, [0.0, 1.0, 0.0], light),
+        ("near, down", near, [0.6, 1.0, 0.0], light),
+        ("whole frame", far, far, light),
         (
             "rim",
             [0.0, 0.0, -3.0 * RADIUS],
             [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS],
+            light,
+        ),
+        (
+            "mid height, toward the edge of the lit side",
+            [-(RADIUS + mid), 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            norm([-dip, 1.0, 0.0]),
         ),
     ];
-    for (name, center, forward) in places {
+    for (name, center, forward, light) in places {
         let view = View {
             center,
             forward,
             light,
         };
         let mut times = Vec::new();
+        let mut first = None;
         for with_gas in [true, false] {
-            let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
             let d = build(&ball(), &view, with_gas);
-            // The first frame makes the light grid; the rest are the
-            // steady cost.
-            for _ in 0..4 {
+            if with_gas {
+                // The frames that make the light grid (made again only
+                // when a light turns by 1/512 rad as seen from the frame):
+                // timed apart, the light turned by 3/512 rad about the
+                // frame's z axis before every render.
+                let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+                for n in 0..STEADY_RENDERS {
+                    let (sn, cs) = (n as f64 * 3.0 / 512.0).sin_cos();
+                    let turned = View {
+                        center,
+                        forward,
+                        light: [
+                            light[0] * cs - light[1] * sn,
+                            light[0] * sn + light[1] * cs,
+                            light[2],
+                        ],
+                    };
+                    gpu.render(&build(&ball(), &turned, true).scene, None)
+                        .unwrap();
+                }
+                first = gpu.frame_times().gpu_p95_ms;
+            }
+            let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+            // The steady cost: enough frames that the 95th percentile is
+            // not the first frame's, which makes the light grid (each
+            // render draws two frames).
+            for _ in 0..STEADY_RENDERS {
                 gpu.render(&d.scene, None).unwrap();
             }
             if with_gas {
                 let w = gpu.stats().gas_work;
                 eprintln!(
-                    "1280x720 {name}: lattice cell {} px, {} steps, {} cells, {} marched, {} step samples, {} reads per step sample",
-                    w.cell, w.steps, w.cells, w.marched, w.step_samples, w.reads_per_sample
+                    "1280x720 {name}: lattice cell {} px, {} slices, {} cells, {} marched, {} step samples, {} reads per step sample",
+                    w.cell, w.slices, w.cells, w.marched, w.step_samples, w.reads_per_sample
                 );
                 assert!(w.step_samples <= renderer::render::gas_pass::STEP_LIMIT);
             }
             times.push(gpu.frame_times());
         }
         eprintln!(
-            "1280x720 {name}: GPU p95 with gas {:?} ms, without {:?} ms (timed: {}, adapter: {})",
+            "1280x720 {name}: GPU p95 with gas {:?} ms, without {:?} ms, with the light grid made every other frame {:?} ms (timed: {}, adapter: {})",
             times[0].gpu_p95_ms,
             times[1].gpu_p95_ms,
+            first,
             times[0].gpu_timed,
             Headless::new(4, 4, None)
                 .expect("a GPU adapter")

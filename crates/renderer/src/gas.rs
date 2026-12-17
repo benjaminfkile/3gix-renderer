@@ -299,6 +299,12 @@ pub struct GasGpu {
     /// of the gas with height, which sets the gas pass's lattice
     /// (`render::gas_pass`). 0 when no tile has two heights.
     pub finest: f64,
+    /// The largest extinction, per meter, the packed gas can give at any
+    /// point: per layer its largest stored density times its largest
+    /// attenuation, summed over the layers (14.3 never reads a density
+    /// above the stored ones). It sets how wide the gas pass's nearest
+    /// slices may be (`render::gas_pass`).
+    pub densest: f64,
     /// The layers packed, in layer order.
     pub layers: Vec<usize>,
     /// The words (type docs).
@@ -313,7 +319,9 @@ impl GasGpu {
         let n = field.layers.len();
         let mut data = vec![0u32; GPU_HEADER + 6 * n];
         data[0] = n as u32;
+        let mut densest = 0.0f64;
         for (l, layer) in field.layers.iter().enumerate() {
+            let mut layer_densest = 0.0f64;
             for face in 0..SURFACE_FACES {
                 let key = SurfaceKey {
                     frame_id: field.frame_id,
@@ -334,7 +342,11 @@ impl GasGpu {
                 data.extend(b.iter().map(|v| (*v as f32).to_bits()));
                 data.extend(t.heights.iter().map(|v| v.to_bits()));
                 data.extend(t.density.iter().map(|v| v.to_bits()));
+                let most = t.density.iter().copied().fold(0.0f32, f32::max);
+                let att = t.attenuation.iter().copied().fold(0.0f32, f32::max);
+                layer_densest = layer_densest.max(f64::from(most) * f64::from(att));
             }
+            densest += layer_densest;
         }
         Some(GasGpu {
             frame_id: field.frame_id,
@@ -342,6 +354,7 @@ impl GasGpu {
             radius_z: field.radius_z,
             highest,
             finest: field.smallest_gap().unwrap_or(0.0),
+            densest,
             layers: field.layers(),
             data,
         })

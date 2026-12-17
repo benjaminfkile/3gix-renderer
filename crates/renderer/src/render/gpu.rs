@@ -3226,6 +3226,7 @@ impl Renderer {
                 scene,
                 &self.surface_globals,
                 &self.blocker_data,
+                &self.targets.radiance_texture,
                 &self.targets.radiance,
                 &self.targets.depth,
                 (self.width, self.height),

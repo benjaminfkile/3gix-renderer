@@ -5,9 +5,9 @@
 // For one frame with shown gas, three entry points:
 //
 // - cs_light_grid: the light let through to the points of a coarse grid
-//   over the gas, per light: T_l V, per band, where T_l is the share that
-//   crosses the gas between the light and the point and V the share of
-//   the light's disc that the coarse matter leaves seen. The grid has, per
+//   over the gas, per light: T_l per band (rgb), the share that crosses
+//   the gas between the light and the point, and V (a), the share of the
+//   light's disc that the coarse matter leaves seen. The grid has, per
 //   face, GRID_SIDE x GRID_SIDE places at the vertices of an even grid
 //   over the face (edges included) and GRID_HEIGHTS heights from the
 //   frame's lowest coarse top to the gas's highest stored height, spaced
@@ -18,21 +18,24 @@
 //   rises) up to where the line leaves the ball around the gas.
 // - cs_lattice: one column of the lattice of the view per cell
 //   (render::gas_pass, module docs, "The lattice"): along the line
-//   through the cell's center, steps placed by the gas's own density,
-//   each integrated from samples at its two ends:
+//   through the cell's center, cut at the slices (the same distances for
+//   every column), each piece cut again into steps by its optical depth
+//   (march_to), each step integrated from samples at its two ends:
 //
 //     L += T_v J (1 - exp(-k ds)),  T_v *= exp(-k ds)
 //     J = S / k,  S = sum over layers of k_s,i sum over lights of
 //         p_i(theta) E_l + k_a B
-//     E_l = (I / d^2) (T_l V)    (T_l V read from the grid)
+//     E_l = (I / d^2) T_l V
 //
 //   k the log mean of the ends' extinction and J the mean of theirs,
-//   with M = 0. Stores, per slice, the gas's own radiance (pre-exposed)
-//   and the share T_v of what is behind that crosses it.
-// - fs_composite_share and fs_composite_light: each pixel reads the
-//   lattice at its own depth (cell_read, lattice_read), then the target
-//   times the share, then plus the radiance (blending), so what is
-//   behind the gas is dimmed and the gas's light added.
+//   with M = 0; T_l read from the grid, V from the grid where it is 0 or
+//   1 there and from shade.wgsl's visible at the sample elsewhere
+//   (light_seen). Stores, per slice, the gas's own radiance
+//   (pre-exposed) and the share T_v of what is behind that crosses it.
+// - fs_composite: each pixel at its own depth reads the lattice (or,
+//   where the columns around it disagree, marches its own line) and
+//   writes what is behind (a copy of the picture) times the share plus
+//   the radiance.
 //
 // The density of a layer at a point is the rule of matter-format.md 14.3
 // read from the packed tiles (gas::GasGpu, layer_density): bilinear at
@@ -40,12 +43,30 @@
 // value below the first height, none above the last, and none at or
 // below the frame's coarse top (the frame's own blocker).
 
-const COARSE: u32 = 8u;
-const KNOTS: u32 = 8u;
+// The most optical depth (in the band of the largest extinction) one
+// step of the march spans (render::gas_pass::TAU_STEP).
+const TAU_STEP: f32 = 0.25;
+// Halvings that find where the gas begins or ends inside a step: the
+// edge to 1/1024 of the step.
+const EDGE_HALVINGS: u32 = 10u;
+// The most steps between two slices (render::gas_pass::SUB_MAX).
+const SUB_MAX: u32 = 16u;
+// A filtered V within this of 0 or 1 is taken as the grid's places
+// agreeing (one of the reference's 512 points over half the disc).
+const V_SNAP: f32 = 0.001953125;
+// The share of the picture the four columns around a pixel may differ by
+// before the pixel marches its own line (render::gas_pass::FLAG).
+const FLAG: f32 = 0.04;
+// Below this difference of pre-exposed radiance a pixel never marches
+// (render::gas_pass::FLAG_FLOOR).
+const FLAG_FLOOR: f32 = 0.0005;
 const LIGHT_STEPS: u32 = 32u;
-const GRID_SIDE: u32 = 32u;
-const GRID_HEIGHTS: u32 = 24u;
+const GRID_SIDE: u32 = 64u;
+const GRID_HEIGHTS: u32 = 48u;
 const RADIANCE_MAX: f32 = 60000.0;
+// The largest optical depth the light grid stores (half precision holds
+// up to 65504); e^-TAU_MAX is 0 in any band.
+const TAU_MAX: f32 = 60000.0;
 const NO_BLOCKER: u32 = 255u;
 const FACE_HEADER: u32 = 11u;
 
@@ -73,11 +94,16 @@ struct GasGlobals {
     shade: array<vec4<u32>, 2>,
     // x: lights in use; y: the frame's own blocker (NO_BLOCKER: none).
     counts: vec4<u32>,
-    // xy: the picture's size, pixels; z: the pre-exposure.
+    // xy: the picture's size, pixels; z: the pre-exposure; w: the
+    // longest step, meters.
     size: vec4<f32>,
     // The lattice (render::gas_pass::Lattice): x the cell width, pixels;
-    // y the steps of a column; z, w the cells across and down.
+    // y the slices besides slice 0; z, w the cells across and down.
     lattice: vec4<u32>,
+    // Where the slices lie along every line (slice_dist): x the distance
+    // of slice 0, y the scale a, z the step of the logarithm per slice,
+    // meters; w the most a step may climb, meters.
+    slices: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -219,33 +245,35 @@ fn cs_light_grid(@builtin(global_invocation_id) id: vec3<u32>) {
     let rel = gas.origin.xyz + q.x * gas.ax.xyz + q.y * gas.ay.xyz + q.z * gas.az.xyz;
     let light_pos = gas.lights[li].xyz;
     let v = visible(rel, light_pos, globals.lights[li].position.w, gas.shade[li / 4u][li % 4u]);
-    var share = vec3<f32>(0.0);
-    if v > 0.0 {
-        let to = light_pos - rel;
-        let d = length(to);
-        let u = to / d;
-        let span = ball_span(rel, u);
-        let len = clamp(span.y, 0.0, d);
-        var tau = vec3<f32>(0.0);
-        var prev = 0.0;
-        for (var i = 1u; i <= LIGHT_STEPS; i++) {
-            let w = f32(i) / f32(LIGHT_STEPS);
-            let s = len * w * w;
-            let mid = 0.5 * (prev + s);
-            tau += extinction_at(rel + u * mid) * (s - prev);
-            prev = s;
-        }
-        share = exp(-tau) * v;
+    // T_l is integrated whether or not the disc is hidden, so it is smooth
+    // across the edge of the lit side and filters between places.
+    let to = light_pos - rel;
+    let d = length(to);
+    let u = to / d;
+    let span = ball_span(rel, u);
+    let len = clamp(span.y, 0.0, d);
+    var tau = vec3<f32>(0.0);
+    var prev = 0.0;
+    for (var i = 1u; i <= LIGHT_STEPS; i++) {
+        let w = f32(i) / f32(LIGHT_STEPS);
+        let s = len * w * w;
+        let mid = 0.5 * (prev + s);
+        tau += extinction_at(rel + u * mid) * (s - prev);
+        prev = s;
     }
-    textureStore(light_grid_out, id, vec4<f32>(share, 1.0));
+    // The optical depth is stored, not T_l: it is far closer to linear
+    // between places than its exponential, which linear filtering would
+    // overestimate where the line toward the light grazes dense gas.
+    textureStore(light_grid_out, id, vec4<f32>(min(tau, vec3<f32>(TAU_MAX)), v));
 }
 
 @group(1) @binding(1) var light_grid: texture_3d<f32>;
 @group(1) @binding(2) var grid_sampler: sampler;
 @group(1) @binding(3) var surface_depth: texture_depth_2d;
 
-// T_l V of light li at a place, trilinear in the grid of its face.
-fn light_share(li: u32, at: Place) -> vec3<f32> {
+// The optical depth toward light li (rgb, T_l its exponential) and V (a)
+// at a place, trilinear in the grid of its face.
+fn light_share(li: u32, at: Place) -> vec4<f32> {
     let side = f32(GRID_SIDE);
     let span = max(gas.shape.z - gas.shape.w, 1.0e-30);
     let w = sqrt(clamp((at.h - gas.shape.w) / span, 0.0, 1.0));
@@ -253,7 +281,22 @@ fn light_share(li: u32, at: Place) -> vec3<f32> {
     let hz = w * f32(GRID_HEIGHTS - 1u) + 0.5;
     let dims = vec3<f32>(side * f32(gas.counts.x), side, 6.0 * f32(GRID_HEIGHTS));
     let c = vec3<f32>(f32(li) * side + uv.x, uv.y, f32(at.face * GRID_HEIGHTS) + hz);
-    return textureSampleLevel(light_grid, grid_sampler, c / dims, 0.0).rgb;
+    return textureSampleLevel(light_grid, grid_sampler, c / dims, 0.0);
+}
+
+// V of light li at the camera-relative point p: the grid's where all the
+// places around agree that the disc is wholly seen or wholly hidden (the
+// filtered value is 0 or 1 within V_SNAP), else R3's own function at p,
+// so the band where the disc is partly hidden is as sharp as the
+// reference's.
+fn light_seen(li: u32, p: vec3<f32>, grid_v: f32) -> f32 {
+    if grid_v <= V_SNAP {
+        return 0.0;
+    }
+    if grid_v >= 1.0 - V_SNAP {
+        return 1.0;
+    }
+    return visible(p, gas.lights[li].xyz, globals.lights[li].position.w, gas.shade[li / 4u][li % 4u]);
 }
 
 fn phase(g: f32, c: f32) -> f32 {
@@ -292,9 +335,10 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
     for (var li = 0u; li < gas.counts.x; li++) {
         let to = gas.lights[li].xyz - p;
         let d2 = dot(to, to);
-        let shared_light = light_share(li, at);
+        let grid = light_share(li, at);
+        let v = light_seen(li, p, grid.a);
         let c = dot(-to * inverseSqrt(d2), -dir);
-        e[li] = vec4<f32>(globals.lights[li].intensity.rgb / d2 * shared_light, c);
+        e[li] = vec4<f32>(globals.lights[li].intensity.rgb / d2 * exp(-grid.rgb) * v, c);
     }
     let n = gas_data[0];
     for (var l = 0u; l < n; l++) {
@@ -330,26 +374,149 @@ fn picture_dir(px: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(ray / ray_len, ray_len);
 }
 
-// The distance along a column's line at the share u (0 to 1) of its
-// steps: piecewise linear through the column's KNOTS + 1 knots.
-fn knot_at(kn: ptr<function, array<f32, 9>>, u: f32) -> f32 {
-    let x = clamp(u, 0.0, 1.0) * f32(KNOTS);
-    let k = min(u32(floor(x)), KNOTS - 1u);
-    return mix((*kn)[k], (*kn)[k + 1u], x - f32(k));
+// The distance along a line of slice i of the lattice (render::gas_pass,
+// "The lattice"): the same for every line.
+fn slice_dist(i: f32) -> f32 {
+    return gas.slices.x + gas.slices.y * (exp(i * gas.slices.z) - 1.0);
+}
+
+// The slice (0 to the slice count, fractional) at the distance d.
+fn slice_of(d: f32) -> f32 {
+    let z = log(1.0 + max(d - gas.slices.x, 0.0) / gas.slices.y) / gas.slices.z;
+    return clamp(z, 0.0, f32(gas.lattice.y));
+}
+
+// The march along one line from the camera: at the distance t, the
+// radiance the gas added (light), the share let through (tv), and the
+// gas there (its extinction k, and its radiance per extinction j, 0 where
+// there is no gas).
+struct March {
+    t: f32,
+    tv: vec3<f32>,
+    light: vec3<f32>,
+    k: vec3<f32>,
+    j: vec3<f32>,
+};
+
+fn per_extinction(s: StepGas) -> vec3<f32> {
+    return select(s.source / max(s.k, vec3<f32>(1.0e-30)), vec3<f32>(0.0), s.k <= vec3<f32>(0.0));
+}
+
+fn march_start(dir: vec3<f32>, t: f32) -> March {
+    let s = step_gas(dir * t, dir);
+    return March(t, vec3<f32>(1.0), vec3<f32>(0.0), s.k, per_extinction(s));
+}
+
+// One step of m along dir to the distance t, where the gas is b: the
+// extinction as an exponential between the step's ends (its log mean),
+// the radiance per extinction as the mean of the ends'. Where the gas
+// begins or ends inside the step (a top, the highest stored height), the
+// edge is found by EDGE_HALVINGS halvings, as the reference splits its
+// step there, and the gas end's values hold up to it.
+fn march_step(m: ptr<function, March>, dir: vec3<f32>, t: f32, b: StepGas) {
+    let ds = t - (*m).t;
+    let jb = per_extinction(b);
+    if ds > 0.0 {
+        let ka = (*m).k;
+        let a_in = any(ka > vec3<f32>(0.0));
+        let b_in = any(b.k > vec3<f32>(0.0));
+        var step = Step(vec3<f32>(0.0), vec3<f32>(0.0), ds);
+        if a_in && b_in {
+            step = log_mean(ka, (*m).j, b.k, jb, ds);
+        } else if a_in || b_in {
+            var lo = (*m).t;
+            var hi = t;
+            for (var i = 0u; i < EDGE_HALVINGS; i++) {
+                let mid = 0.5 * (lo + hi);
+                if gas_place(dir * mid).ok == a_in {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            // The gas at the edge, read on its side.
+            if a_in {
+                let e = step_gas(dir * lo, dir);
+                step = log_mean(ka, (*m).j, e.k, per_extinction(e), lo - (*m).t);
+            } else {
+                let e = step_gas(dir * hi, dir);
+                step = log_mean(e.k, per_extinction(e), b.k, jb, t - hi);
+            }
+        }
+        let share = exp(-step.k * step.len);
+        (*m).light += (*m).tv * step.j * (1.0 - share);
+        (*m).tv *= share;
+    }
+    (*m).t = t;
+    (*m).k = b.k;
+    (*m).j = jb;
+}
+
+// The gas over one step of length len: its extinction k and radiance per
+// extinction j.
+struct Step {
+    k: vec3<f32>,
+    j: vec3<f32>,
+    len: f32,
+};
+
+// A step between ends of extinction ka and kb and radiance per extinction
+// ja and jb: the extinction as an exponential between the ends (its log
+// mean), the radiance per extinction as the mean of the ends' (the end
+// with gas alone where the other has none).
+fn log_mean(ka: vec3<f32>, ja: vec3<f32>, kb: vec3<f32>, jb: vec3<f32>, len: f32) -> Step {
+    let lo = min(ka, kb);
+    let hi = max(ka, kb);
+    let ratio = hi / max(lo, vec3<f32>(1.0e-30));
+    let k = select((hi - lo) / log(max(ratio, vec3<f32>(1.0))), 0.5 * (ka + kb), ratio < vec3<f32>(1.001) | lo <= vec3<f32>(0.0));
+    let j = select(0.5 * (ja + jb), ja + jb, ka <= vec3<f32>(0.0) | kb <= vec3<f32>(0.0));
+    return Step(k, j, max(len, 0.0));
+}
+
+// How fast the line along dir climbs at the camera-relative point p: the
+// cosine between it and the frame's outward direction there.
+fn climb(p: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let q = to_gas_frame(p);
+    let d = vec3<f32>(dot(gas.ax.xyz, dir), dot(gas.ay.xyz, dir), dot(gas.az.xyz, dir));
+    return abs(dot(normalize(q), d));
+}
+
+// m carried to the distance t: the span cut into equal steps by the
+// reference's step rule, as coarse as render::gas_pass allows (its
+// module docs): no step climbs more than gas.slices.w (half the
+// smallest stored height spacing), none is longer than gas.size.w (half
+// the edge of a quad of the gas tiles), and none spans more than
+// TAU_STEP of optical depth (by the larger extinction of its ends); at
+// least one and at most SUB_MAX.
+fn march_to(m: ptr<function, March>, dir: vec3<f32>, t: f32) {
+    let t0 = (*m).t;
+    let len = t - t0;
+    if len <= 0.0 {
+        return;
+    }
+    let b = step_gas(dir * t, dir);
+    let ka = (*m).k;
+    let kmax = max(max(max(ka.r, ka.g), ka.b), max(max(b.k.r, b.k.g), b.k.b));
+    let rise = max(climb(dir * t0, dir), climb(dir * t, dir));
+    let wanted = max(max(kmax * len / TAU_STEP, len * rise / gas.slices.w), len / gas.size.w);
+    let n = u32(clamp(ceil(wanted), 1.0, f32(SUB_MAX)));
+    for (var i = 1u; i < n; i++) {
+        let ti = t0 + len * f32(i) / f32(n);
+        march_step(m, dir, ti, step_gas(dir * ti, dir));
+    }
+    march_step(m, dir, t, b);
 }
 
 @group(1) @binding(4) var lattice_light_out: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(5) var lattice_share_out: texture_storage_3d<rgba16float, write>;
-@group(1) @binding(6) var<storage, read_write> knots_out: array<vec4<f32>>;
 
 // One column of the lattice (render::gas_pass, module docs): the line
-// through the center of cell id.xy from the camera to the farthest depth
-// of the pixels that read the cell, or to where it leaves the ball around
-// the gas. COARSE extinction samples place KNOTS + 1 knots at equal
-// shares of the optical depth (a fifth of the weight spread evenly); the
-// steps are equal in that share, and slice i + 1 holds the radiance the
-// gas added and the share let through from the camera to the end of
-// step i (slice 0: none added, all let through).
+// through the center of cell id.xy, from where it enters the ball around
+// the gas to the farthest depth of the pixels that read the cell, or to
+// where it leaves the ball. Slice i holds the radiance the gas added
+// (pre-exposed) and the share let through from the camera to the slice's
+// distance (slice_dist), the same for every column, and (alpha of the
+// light) where along the line those values hold.
 @compute @workgroup_size(8, 8, 1)
 fn cs_lattice(@builtin(global_invocation_id) id: vec3<u32>) {
     let cells = gas.lattice.zw;
@@ -357,10 +524,7 @@ fn cs_lattice(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let c = f32(gas.lattice.x);
-    let steps = gas.lattice.y;
-    let idx = id.x + id.y * cells.x;
-    textureStore(lattice_light_out, vec3<u32>(id.xy, 0u), vec4<f32>(0.0));
-    textureStore(lattice_share_out, vec3<u32>(id.xy, 0u), vec4<f32>(1.0));
+    let slices = gas.lattice.y;
     let dir = picture_dir((vec2<f32>(id.xy) + 0.5) * c).xyz;
     let span = ball_span(vec3<f32>(0.0), dir);
     let t0 = max(span.x, 0.0);
@@ -383,176 +547,138 @@ fn cs_lattice(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         t1 = min(t1, end);
     }
-    if t1 <= t0 {
-        // No line of the cell meets the gas: every read is of slice 0.
-        let none = vec4<f32>(3.0e38);
-        knots_out[3u * idx] = none;
-        knots_out[3u * idx + 1u] = none;
-        knots_out[3u * idx + 2u] = none;
-        return;
+    let marched = t1 > t0;
+    var m = March(t0, vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    if marched {
+        m = march_start(dir, t0);
     }
-    let len = t1 - t0;
-    var w: array<f32, COARSE>;
-    var total = 0.0;
-    var let_through = 1.0;
-    for (var j = 0u; j < COARSE; j++) {
-        let k = extinction_at(dir * (t0 + (f32(j) + 0.5) / f32(COARSE) * len));
-        let crossed = exp(-(k.r + k.g + k.b) / 3.0 * len / f32(COARSE));
-        w[j] = let_through * (1.0 - crossed);
-        let_through *= crossed;
-        total += w[j];
-    }
-    let even = max(total / f32(COARSE), 1.0e-30);
-    total += even * f32(COARSE);
-    var kn: array<f32, 9>;
-    kn[0] = t0;
-    kn[KNOTS] = t1;
-    var acc = 0.0;
-    var j = 0u;
-    for (var k = 1u; k < KNOTS; k++) {
-        let target_w = total * f32(k) / f32(KNOTS);
-        while j < COARSE - 1u && acc + w[j] + even < target_w {
-            acc += w[j] + even;
-            j++;
+    for (var i = 0u; i <= slices; i++) {
+        if marched {
+            var d = min(slice_dist(f32(i)), t1);
+            if i == slices {
+                d = t1;
+            }
+            if d > m.t {
+                march_to(&m, dir, d);
+            }
         }
-        let frac = clamp((target_w - acc) / (w[j] + even), 0.0, 1.0);
-        kn[k] = t0 + (f32(j) + frac) * len / f32(COARSE);
-    }
-    knots_out[3u * idx] = vec4<f32>(kn[0], kn[1], kn[2], kn[3]);
-    knots_out[3u * idx + 1u] = vec4<f32>(kn[4], kn[5], kn[6], kn[7]);
-    knots_out[3u * idx + 2u] = vec4<f32>(kn[8], 0.0, 0.0, 0.0);
-    var tv = vec3<f32>(1.0);
-    var radiance = vec3<f32>(0.0);
-    var prev = t0;
-    var a = step_gas(dir * t0, dir);
-    for (var i = 0u; i < steps; i++) {
-        let next = knot_at(&kn, f32(i + 1u) / f32(steps));
-        let ds = next - prev;
-        prev = next;
-        let b = step_gas(dir * next, dir);
-        if ds > 0.0 {
-            // The extinction as an exponential between the step's ends
-            // (its log mean), and the gas's radiance per extinction as
-            // the mean of the ends'.
-            let lo = min(a.k, b.k);
-            let hi = max(a.k, b.k);
-            let ratio = hi / max(lo, vec3<f32>(1.0e-30));
-            let k = select((hi - lo) / log(max(ratio, vec3<f32>(1.0))), 0.5 * (a.k + b.k), ratio < vec3<f32>(1.001) | lo <= vec3<f32>(0.0));
-            let ja = select(a.source / max(a.k, vec3<f32>(1.0e-30)), vec3<f32>(0.0), a.k <= vec3<f32>(0.0));
-            let jb = select(b.source / max(b.k, vec3<f32>(1.0e-30)), vec3<f32>(0.0), b.k <= vec3<f32>(0.0));
-            let j = select(0.5 * (ja + jb), ja + jb, a.k <= vec3<f32>(0.0) | b.k <= vec3<f32>(0.0));
-            let step_share = exp(-k * ds);
-            radiance += tv * j * (1.0 - step_share);
-            tv *= step_share;
+        // Where the slice's values hold along the line, as an offset in
+        // slices from its own distance: before the column begins they
+        // hold up to t0, after it ends they are those at t1.
+        var offset = 0.0;
+        if marched {
+            let held = clamp(slice_dist(f32(i)), t0, t1);
+            offset = clamp(slice_of(held) - f32(i), -1.0, 1.0);
         }
-        a = b;
-        let at = vec3<u32>(id.xy, i + 1u);
-        textureStore(lattice_light_out, at, vec4<f32>(min(radiance * gas.size.z, vec3<f32>(RADIANCE_MAX)), 0.0));
-        textureStore(lattice_share_out, at, vec4<f32>(tv, 1.0));
+        let at = vec3<u32>(id.xy, i);
+        textureStore(lattice_light_out, at, vec4<f32>(min(m.light * gas.size.z, vec3<f32>(RADIANCE_MAX)), offset));
+        textureStore(lattice_share_out, at, vec4<f32>(m.tv, 1.0));
     }
 }
 
-@group(0) @binding(4) var lattice_light: texture_3d<f32>;
-@group(0) @binding(5) var lattice_share: texture_3d<f32>;
-@group(0) @binding(6) var<storage, read> knots: array<vec4<f32>>;
-@group(0) @binding(8) var composite_depth: texture_depth_2d;
+@group(1) @binding(6) var lattice_light: texture_3d<f32>;
+@group(1) @binding(7) var lattice_share: texture_3d<f32>;
+@group(1) @binding(9) var behind: texture_2d<f32>;
 
-// The share of its steps (0 to 1) at which the column of cell idx reaches
-// the distance d.
-fn column_share(idx: u32, d: f32) -> f32 {
-    let a = knots[3u * idx];
-    let b = knots[3u * idx + 1u];
-    let c = knots[3u * idx + 2u];
-    let kn = array<f32, 9>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x);
-    if d <= kn[0] {
-        return 0.0;
-    }
-    for (var k = 0u; k < KNOTS; k++) {
-        if d < kn[k + 1u] {
-            return (f32(k) + (d - kn[k]) / max(kn[k + 1u] - kn[k], 1.0e-30)) / f32(KNOTS);
-        }
-    }
-    return 1.0;
-}
-
-// What the gas adds (light) and lets through (share) between the camera
-// and a pixel's depth.
+// What the gas adds (light, pre-exposed) and lets through (share) between
+// the camera and a pixel's depth.
 struct GasRead {
     light: vec3<f32>,
     share: vec3<f32>,
 };
 
-// The lattice read for one cell at the share u of its steps: between the
-// two slices around it, the share let through falling exponentially and
-// the light added as by gas of even radiance over the slice.
-fn cell_read(cell: vec2<i32>, u: f32) -> GasRead {
-    let z = u * f32(gas.lattice.y);
-    let z0 = min(u32(floor(z)), gas.lattice.y - 1u);
-    let f = clamp(z - f32(z0), 0.0, 1.0);
-    let la = textureLoad(lattice_light, vec3<i32>(cell, i32(z0)), 0).rgb;
-    let lb = textureLoad(lattice_light, vec3<i32>(cell, i32(z0) + 1), 0).rgb;
-    let ta = textureLoad(lattice_share, vec3<i32>(cell, i32(z0)), 0).rgb;
-    let tb = textureLoad(lattice_share, vec3<i32>(cell, i32(z0) + 1), 0).rgb;
-    // The share of the slice crossed so far: (tb / ta)^f, and the part
-    // of the slice's light sent from that far: (1 - q^f) / (1 - q).
+// A pixel's own line marched from t0 to t1, cut at the lattice's slices
+// as a column is, so a pixel marched and a pixel read agree.
+fn pixel_march(dir: vec3<f32>, t0: f32, t1: f32) -> GasRead {
+    var m = march_start(dir, t0);
+    let slices = gas.lattice.y;
+    for (var i = 0u; i <= slices; i++) {
+        var d = min(slice_dist(f32(i)), t1);
+        if i == slices {
+            d = t1;
+        }
+        if d > m.t {
+            march_to(&m, dir, d);
+        }
+        if m.t >= t1 {
+            break;
+        }
+    }
+    return GasRead(min(m.light * gas.size.z, vec3<f32>(RADIANCE_MAX)), m.tv);
+}
+
+// The lattice read for one cell at the slice z (fractional): between
+// the two slices around it, at the distances their values hold (the
+// light texture's alpha), the share let through falling exponentially
+// and the light added as by gas of even radiance between them.
+fn cell_read(cell: vec2<i32>, z: f32) -> GasRead {
+    let k = min(i32(floor(z)), i32(gas.lattice.y) - 1);
+    let a = textureLoad(lattice_light, vec3<i32>(cell, k), 0);
+    let b = textureLoad(lattice_light, vec3<i32>(cell, k + 1), 0);
+    let ta = textureLoad(lattice_share, vec3<i32>(cell, k), 0).rgb;
+    let tb = textureLoad(lattice_share, vec3<i32>(cell, k + 1), 0).rgb;
+    let za = f32(k) + a.a;
+    let zb = f32(k + 1) + b.a;
+    let f = clamp((z - za) / max(zb - za, 1.0e-6), 0.0, 1.0);
+    // The share of the slice crossed so far: (tb / ta)^f, and the part of
+    // the slice's light sent from that far: (1 - q^f) / (1 - q).
     let q = clamp(tb / max(ta, vec3<f32>(1.0e-30)), vec3<f32>(1.0e-30), vec3<f32>(1.0));
     let qf = exp(f * log(q));
     let part = select((1.0 - qf) / (1.0 - q), vec3<f32>(f), q > vec3<f32>(0.999));
-    return GasRead(la + (lb - la) * part, ta * qf);
+    return GasRead(a.rgb + (b.rgb - a.rgb) * part, ta * qf);
 }
 
-// The lattice read for the pixel at px at its own depth d: in each of
-// the four nearest cells at the slice of that depth, then bilinear
-// between the cells' centers.
-fn lattice_read(px: vec2<f32>, d: f32) -> GasRead {
-    let c = f32(gas.lattice.x);
-    let cells = vec2<i32>(gas.lattice.zw);
-    let f = px / c - 0.5;
-    let f0 = floor(f);
-    let w = f - f0;
-    let a = clamp(vec2<i32>(f0), vec2<i32>(0), cells - 1);
-    let b = clamp(vec2<i32>(f0) + 1, vec2<i32>(0), cells - 1);
-    var v: array<GasRead, 4>;
-    let at = array<vec2<i32>, 4>(a, vec2<i32>(b.x, a.y), vec2<i32>(a.x, b.y), b);
-    for (var n = 0u; n < 4u; n++) {
-        let cell = at[n];
-        v[n] = cell_read(cell, column_share(u32(cell.x + cell.y * cells.x), d));
-    }
-    let light = mix(mix(v[0].light, v[1].light, w.x), mix(v[2].light, v[3].light, w.x), w.y);
-    let share = mix(mix(v[0].share, v[1].share, w.x), mix(v[2].share, v[3].share, w.x), w.y);
-    return GasRead(light, share);
-}
-
-// The distance the pixel at px reads the lattice at: its depth, or
-// where its line leaves the ball; negative where its line misses the
-// ball (no gas, nothing read).
-fn pixel_depth(px: vec2<f32>) -> f32 {
+// Each pixel at its own depth (the surface pass's, or the far end of the
+// gas): what is behind (a copy of the picture) times the share let
+// through, plus the gas's radiance. The lattice is read in the four
+// cells around the pixel at its depth (cell_read), then bilinear between
+// the cells' centers, where the four agree within FLAG of the picture
+// they give; elsewhere (the gas a few pixels thick, an edge of matter
+// behind the gas, a sharp band of shadow) the pixel marches its own line.
+@fragment
+fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
+    let px = in.position.xy;
+    let ip = vec2<i32>(px);
+    let back = textureLoad(behind, ip, 0);
     let r = picture_dir(px);
     let span = ball_span(vec3<f32>(0.0), r.xyz);
-    if span.y <= max(span.x, 0.0) {
-        return -1.0;
+    let t0 = max(span.x, 0.0);
+    if span.y <= t0 {
+        return back;
     }
-    let depth = textureLoad(composite_depth, vec2<i32>(px), 0);
+    let depth = textureLoad(surface_depth, ip, 0);
+    var d = 3.0e38;
     if depth > 0.0 {
-        return gas.forward.w / depth * r.w;
+        d = gas.forward.w / depth * r.w;
     }
-    return 3.0e38;
-}
-
-@fragment
-fn fs_composite_share(in: VsOut) -> @location(0) vec4<f32> {
-    let d = pixel_depth(in.position.xy);
-    if d < 0.0 {
-        return vec4<f32>(1.0);
+    if d <= t0 {
+        return back;
     }
-    return vec4<f32>(lattice_read(in.position.xy, d).share, 1.0);
-}
-
-@fragment
-fn fs_composite_light(in: VsOut) -> @location(0) vec4<f32> {
-    let d = pixel_depth(in.position.xy);
-    if d < 0.0 {
-        return vec4<f32>(0.0);
+    let z = slice_of(d);
+    let c = f32(gas.lattice.x);
+    let cells = vec2<i32>(gas.lattice.zw);
+    let fc = px / c - 0.5;
+    let f0 = floor(fc);
+    let w = fc - f0;
+    let a = clamp(vec2<i32>(f0), vec2<i32>(0), cells - 1);
+    let b = clamp(vec2<i32>(f0) + 1, vec2<i32>(0), cells - 1);
+    let corners = array<vec2<i32>, 4>(a, vec2<i32>(b.x, a.y), vec2<i32>(a.x, b.y), b);
+    var v: array<GasRead, 4>;
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(0.0);
+    for (var n = 0u; n < 4u; n++) {
+        v[n] = cell_read(corners[n], z);
+        let seen = v[n].light + v[n].share * back.rgb;
+        lo = min(lo, seen);
+        hi = max(hi, seen);
     }
-    return vec4<f32>(lattice_read(in.position.xy, d).light, 0.0);
+    var g: GasRead;
+    if any(hi - lo > FLAG * hi + FLAG_FLOOR) {
+        g = pixel_march(r.xyz, t0, min(span.y, d));
+    } else {
+        let light = mix(mix(v[0].light, v[1].light, w.x), mix(v[2].light, v[3].light, w.x), w.y);
+        let share = mix(mix(v[0].share, v[1].share, w.x), mix(v[2].share, v[3].share, w.x), w.y);
+        g = GasRead(light, share);
+    }
+    return vec4<f32>(back.rgb * g.share + g.light, back.a);
 }

@@ -9,48 +9,89 @@
 //! ([`crate::render::scene::GasDraw`]) is drawn in turn from the farthest:
 //!
 //! 1. its light grid (`cs_light_grid`), only when it is not up to date
-//!    ([`GridKey`]): `T_l V` per light at `32 x 32` places per face and 24
-//!    heights, an `Rgba16Float` 3D texture of `32 L x 32 x 144` texels for
-//!    `L` lights in use (8 bytes a texel: 288 KiB per light);
-//! 2. the march (`cs_lattice`) on the lattice of the view ("The
-//!    lattice" below) into two `Rgba16Float` 3D textures: per cell and
-//!    slice, the gas's own radiance from the camera to the slice and the
-//!    share `T_v` let through, and per cell the knots that place its
-//!    slices along its line;
-//! 3. what is behind the gas multiplied by the share, then the gas's
-//!    radiance added (two full-screen draws with blending), each pixel
-//!    reading the lattice at its own depth, so what is behind the gas
-//!    (surfaces, sheets, volumes, the far sprites, and the gas of frames
-//!    farther away) is dimmed and the gas's light added.
+//!    ([`GridKey`]): per light, the optical depth toward the light per
+//!    band (`T_l` its exponential) and `V`, at `64 x 64` places per face
+//!    and 48 heights, an `Rgba16Float` 3D texture of `64 L x 64 x 288`
+//!    texels for `L` lights in use (8 bytes a texel: 9 MiB per light);
+//! 2. the march (`cs_lattice`) on the lattice of the view ("The lattice"
+//!    below) into two `Rgba16Float` 3D textures of `cells x 33` texels
+//!    (30 MB together at 1280 x 720): per cell and slice, the gas's own
+//!    radiance from the camera to the slice and where along the line it
+//!    holds, and the share `T_v` let through;
+//! 3. the picture so far copied (8 bytes a pixel, [`GasPass::bytes`]
+//!    counts the copy), then
+//!    one full-screen draw that writes, per pixel at its own depth, what is
+//!    behind times the share plus the gas's radiance, so what is behind
+//!    the gas (surfaces, sheets, volumes, the far sprites, and the gas of
+//!    frames farther away) is dimmed and the gas's light added. (Two draws
+//!    with blending would read the lattice twice: the share is per band,
+//!    and one blend of `behind * share + light` per band needs dual-source
+//!    blending, which is not in WebGPU's core.)
 //!
 //! A frame without gas draws nothing here and costs nothing: no pass is
 //! begun and nothing is made.
+//!
+//! # The light arriving at a step sample
+//!
+//! `E_l = (I / d^2) T_l V` (section 9 item 3). `T_l` is smooth (the gas
+//! between the light and the point): its optical depth is read from the
+//! light grid, trilinear, and the exponential taken after (the optical
+//! depth is far nearer linear between places than `T_l`, which linear
+//! filtering overestimates where the line toward the light grazes dense
+//! gas). `V` changes from 1 to 0 across the band where the light's
+//! disc is partly hidden, which is far narrower than a grid place: where
+//! the eight grid places around a sample all give `V = 1` (or all 0) the
+//! sample takes that; anywhere else it evaluates `V` itself with R3's
+//! function (`visible` in `shaders/shade.wgsl`), so the band is as sharp
+//! as the reference's. What this misses: a shadow narrower than one grid
+//! place (`1/63` of a face edge) lying wholly between places that are
+//! all lit; the coarse matter of level 0 ([`crate::reference::LIGHT_LEVEL`])
+//! has 64 quads a face edge, so only matter about one quad across can
+//! cast such a shadow.
 //!
 //! # The lattice
 //!
 //! The gas is marched on a lattice fixed to the camera ([`Lattice`]):
 //! square cells of `cell` pixels across the picture, one line (column)
-//! through each cell's center, and `steps + 1` slices along it. A column
-//! runs from the camera, or where its line enters the ball around the
-//! gas, to the farthest depth of the pixels that read the cell (the
-//! pixels between its center and its neighbours'), or where the line
-//! leaves the ball. [`COARSE`] samples of the extinction along the span
-//! place 9 knots at equal shares of a weight: half the share of the light
-//! each coarse segment could send to the camera (`T (1 - exp(-tau))`),
-//! half spread evenly. The steps are equal in that weight, so they are
-//! short where the gas is dense and seen, and long where it is thin or
-//! hidden. Each step is integrated from samples at its two ends: the
-//! extinction as an exponential between them (its log mean), the gas's
-//! radiance per extinction as their mean.
+//! through each cell's center, and [`SLICES`] `+ 1` slices along it at
+//! the same distances for every line ([`Slices`]): slice 0 where the
+//! nearest line can meet the ball around the gas, the last where the
+//! farthest leaves it, the first slice no wider than [`TAU_SLICE`] over
+//! the gas's largest extinction ([`GasGpu::densest`]) and the rest wider
+//! by a constant factor (evenly spaced where that already holds). A
+//! column runs from where its line enters the ball to the farthest depth
+//! of the pixels that read the cell (the pixels between its center and
+//! its neighbours'), or where the line leaves the ball. Between two slices
+//! the column is cut into equal steps, as many as the span's optical depth
+//! over [`TAU_STEP`], at least one and at most [`SUB_MAX`], so the steps
+//! are short where the gas is dense and the line is long where it is thin.
+//! A step also climbs at most [`STEP_CLIMB`] of the finest stored height
+//! spacing and is at most one quad edge of the gas tiles long, so gas
+//! between two samples that both read none (a line from above the
+//! highest stored height down to a surface) is not stepped over. Each
+//! step is integrated from samples at its two ends: the extinction as an
+//! exponential between them (its log mean), the gas's radiance per
+//! extinction as their mean. Where the gas begins or ends inside a step
+//! (a top, the highest stored height) the edge is found by halving and
+//! the gas is read at the edge, as the reference splits its step there.
 //!
-//! A pixel reads, in the four cells around it, the two slices around its
-//! own depth (the surface pass's depth, or the far end of the gas): the
-//! share let through falls exponentially between them and the light as
-//! from even gas. Then bilinear between the cells' centers. Because the
-//! depth is the pixel's own, an edge of a surface in front of gas stays
-//! sharp at full resolution. A pixel whose line misses the ball reads
-//! nothing; a column whose line misses it, or whose pixels' surfaces lie
-//! in front of the gas, marches nothing.
+//! A pixel reads the lattice at its own depth (the surface pass's depth,
+//! or the far end of the gas) in the four cells around it: in each, the
+//! two slices around the depth at the distances their values hold (a
+//! column that ends between two slices stores its end at the next), the
+//! share falling exponentially between them; then bilinear between the
+//! cells' centers. Because the depth is the pixel's own, an edge of a
+//! surface in front of gas stays sharp at full resolution. Before that it
+//! compares what the four columns around it give at that depth (behind
+//! times share plus radiance, per band): where they differ by more than
+//! [`FLAG`] of the largest (and more than [`FLAG_FLOOR`]), the pixel
+//! marches its own line with the same slices and steps instead. That is
+//! where the gas is a pixel or a few thick (the rim seen from afar), where
+//! matter behind the gas ends (a horizon), and where the light's disc is
+//! hidden along a sharp band: the cell rule then depends on what is on
+//! the screen and not on the picture's size alone. A pixel whose line
+//! misses the ball reads nothing; a column whose line misses it, or whose
+//! pixels' surfaces lie in front of the gas, marches nothing.
 //!
 //! The rule of the lattice ([`Lattice::for_gas`]):
 //!
@@ -60,23 +101,20 @@
 //!    than `sqrt(2 r dh)` (`r` the smaller radius), the distance at which
 //!    a level line from inside the gas has risen by `dh`. It covers
 //!    `p = dh / (D * 2 tan(fov_y / 2) / H)` pixels, and the cell may be
-//!    half of that: `cell = clamp(floor(p / 2), 1, MAX_CELL)`.
-//! 2. The step samples a frame may run are [`STEP_LIMIT`] at
-//!    [`REFERENCE_PICTURE`], scaled by the picture's pixels (every
-//!    picture spends the same per pixel). A column runs [`COARSE`] plus
-//!    `steps + 1` samples. The cell is widened until every column fits
-//!    [`MIN_STEPS`].
-//! 3. The steps are what the limit then leaves per column, between
-//!    [`MIN_STEPS`] and [`MAX_STEPS`].
+//!    half of that: `cell = clamp(floor(p / 2), MIN_CELL, MAX_CELL)`.
+//!    Both are 4 now ([`MAX_CELL`] says why), so the cell is 4 pixels:
+//!    where the gas is finer on the screen, the pixels march their own
+//!    lines (above).
+//! 2. The columns times the slices are held to [`STEP_LIMIT`] by widening
+//!    the cell.
 //!
-//! What the lattice does not resolve: the gas's radiance across the
-//! picture is linear between cell centers, so a change narrower than two
-//! cells (`2 cell` pixels) is smoothed. Where step 2 widens the cell
-//! beyond step 1's, the gas's finest height spacing covers fewer than
-//! four cells and the picture of that gas is not kept within the 5
-//! percent of `rendering.md` section 5: the rim of a frame seen from
-//! several radii away, where the gas is a few pixels thick, is the case
-//! (the cost test and the module tests give the numbers).
+//! What the lattice does not resolve: where the columns agree within
+//! [`FLAG`] the radiance across the picture is linear between cell
+//! centers (4 pixels apart), so a change narrower than 8 pixels that the
+//! four columns around a pixel do not see (it lies between them and is
+//! undone within the cell) is smoothed; along a line, the light added is
+//! taken as from even gas between two slices. The tests of
+//! `tests/gas_drawn.rs` give the measured differences.
 //!
 //! # The light grid
 //!
@@ -95,10 +133,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Places per face edge of the light grid (`GRID_SIDE` in
-/// `shaders/gas.wgsl`).
-pub const GRID_SIDE: u32 = 32;
+/// `shaders/gas.wgsl`). Measured against the reference toward a light at
+/// the horizon (`tests/gas_drawn.rs`, the band where the light is partly
+/// hidden): 32 places and 24 heights left 7.4 percent; 64 and 48 hold the
+/// 5 percent and leave fewer grid places with `V` between 0 and 1, so
+/// fewer samples evaluate `V` themselves.
+pub const GRID_SIDE: u32 = 64;
 /// Heights of the light grid (`GRID_HEIGHTS` in `shaders/gas.wgsl`).
-pub const GRID_HEIGHTS: u32 = 24;
+pub const GRID_HEIGHTS: u32 = 48;
 /// The turn of a light, radians, as seen from the frame, after which its
 /// grid is made again (`rendering.md` section 4).
 pub const GRID_TURN: f64 = 1.0 / 512.0;
@@ -107,23 +149,62 @@ const GAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// No blocker is the frame's own (`NO_BLOCKER` in `shaders/gas.wgsl`).
 const NO_BLOCKER: u32 = 255;
 
-/// Coarse extinction samples per column that place its steps
-/// (`COARSE` in `shaders/gas.wgsl`).
-pub const COARSE: u32 = 8;
-/// The fewest steps of a column.
-pub const MIN_STEPS: u32 = 8;
-/// The most steps of a column.
-pub const MAX_STEPS: u32 = 64;
-/// The widest cell, pixels.
-pub const MAX_CELL: u32 = 16;
-/// The most step samples a frame at the reference picture
-/// [`REFERENCE_PICTURE`]; other pictures scale it by their pixels, so
-/// every picture spends the same per pixel.
-pub const STEP_LIMIT: u64 = 4_000_000;
-/// The picture [`STEP_LIMIT`] is given for, pixels.
-pub const REFERENCE_PICTURE: (u32, u32) = (1280, 720);
-/// Bytes of one cell's knots in the lattice's knot buffer.
-const KNOT_BYTES: u64 = 48;
+/// The slices of the lattice besides slice 0. The light and the share are
+/// linear between two slices for a pixel that reads the lattice; 32
+/// keeps the nearest slices within [`TAU_SLICE`] over the depth range of
+/// a camera inside gas whose ball is a thousand times the first slice
+/// (the slices then grow by about a quarter each), and the lattice's two
+/// textures at [`MIN_CELL`] over 1280 x 720 at 30 MB.
+pub const SLICES: u32 = 32;
+/// The optical depth the first slice may span at the gas's largest
+/// extinction: linear reading between slices is then within
+/// `TAU_SLICE^2 / 8` (about 1 percent) of the exponential.
+pub const TAU_SLICE: f64 = 0.3;
+/// The most optical depth one step of the march spans (`TAU_STEP` in
+/// `shaders/gas.wgsl`): the extinction is integrated as an exponential
+/// between a step's ends, so the step's error is in how the gas departs
+/// from that, which over a quarter of an optical depth is far inside the
+/// 5 percent of `rendering.md` section 5 (measured by the tests).
+pub const TAU_STEP: f32 = 0.25;
+/// The most steps between two slices (`SUB_MAX` in `shaders/gas.wgsl`):
+/// the step rules above ask for more only across a slice far wider than
+/// the gas's height or optical depth, which [`Slices`] keeps rare.
+pub const SUB_MAX: u32 = 16;
+/// The most a step of the march may climb, as a share of the gas's
+/// smallest stored height spacing ([`GasGpu::finest`]): the density
+/// changes by the rule of `matter-format.md` 14.3 between stored heights,
+/// and a step that climbs at most half a spacing samples every spacing
+/// at least twice (the reference climbs a quarter).
+pub const STEP_CLIMB: f64 = 0.5;
+/// The share of the picture the four columns around a pixel may differ
+/// by, at its depth, before the pixel marches its own line (`FLAG` in
+/// `shaders/gas.wgsl`). Bilinear reading between columns that agree
+/// within it is off by at most half of it where the columns bracket the
+/// truth; on a surface seen from afar near the edge of the disc the four
+/// can all read short of the dense gas just above their own surfaces, so
+/// it is set by measurement on the GPU tests: 0.06 left 6 percent there,
+/// 0.04 keeps every test within the 5 percent of `rendering.md` section 5.
+pub const FLAG: f32 = 0.04;
+/// A difference of pre-exposed radiance below which a pixel never marches
+/// (`FLAG_FLOOR` in `shaders/gas.wgsl`): a tenth of one step of an 8-bit
+/// picture at the exposure's white of 1 (`render::gpu`, pre-exposure).
+pub const FLAG_FLOOR: f32 = 0.0005;
+/// The narrowest cell, pixels: the lattice's two textures over 1280 x 720
+/// then hold 30 MB ([`SLICES`]); finer gas is marched by the pixels.
+pub const MIN_CELL: u32 = 4;
+/// The widest cell, pixels. Measured on an Apple M4 at 1280 x 720: with
+/// 16-pixel cells near the surface the four columns around a pixel differ
+/// by more than [`FLAG`] across smooth changes of the gas and many pixels
+/// march (5 to 7 ms); with 4-pixel cells few do and the lattice itself
+/// costs under 2 ms.
+pub const MAX_CELL: u32 = 4;
+/// The most columns times slices a frame's lattice may hold. Measured on
+/// an Apple M4 at 1280 x 720 (the cost test of `tests/gas_drawn.rs`, no
+/// pixel marching its own line): 57,600 columns of 33 slices cost 1.2 to
+/// 3.1 ms with the composite, so this holds the lattice inside the 4 ms
+/// of `rendering.md` section 5. Not scaled by the picture: the budget is
+/// per frame.
+pub const STEP_LIMIT: u64 = 2_500_000;
 
 /// The lattice of the view a frame's gas is marched on (module docs, "The
 /// lattice").
@@ -131,8 +212,8 @@ const KNOT_BYTES: u64 = 48;
 pub struct Lattice {
     /// The width and height of a cell, pixels.
     pub cell: u32,
-    /// The steps of a column (slices of the lattice besides slice 0).
-    pub steps: u32,
+    /// The slices of a column besides slice 0 ([`SLICES`]).
+    pub slices: u32,
     /// The cells across and down.
     pub cells: (u32, u32),
 }
@@ -151,26 +232,23 @@ impl Lattice {
         let nearest = (dist - ball).max(horizon);
         let mut cell = if gas.finest > 0.0 && nearest > 0.0 {
             let pixels = gas.finest / nearest / pixel;
-            ((0.5 * pixels).floor() as u32).clamp(1, MAX_CELL)
+            ((0.5 * pixels).floor() as u32).clamp(MIN_CELL, MAX_CELL)
         } else {
             MAX_CELL
         };
-        let limit = STEP_LIMIT * u64::from(w) * u64::from(h)
-            / (u64::from(REFERENCE_PICTURE.0) * u64::from(REFERENCE_PICTURE.1));
         let count = |c: u32| u64::from(w.div_ceil(c)) * u64::from(h.div_ceil(c));
-        while count(cell) * u64::from(COARSE + MIN_STEPS + 1) > limit && cell < w.max(h) {
+        while count(cell) * u64::from(SLICES + 1) > STEP_LIMIT && cell < w.max(h) {
             cell += 1;
         }
-        let steps = (limit / count(cell)).saturating_sub(u64::from(COARSE + 1));
         Lattice {
             cell,
-            steps: (steps as u32).clamp(MIN_STEPS, MAX_STEPS),
+            slices: SLICES,
             cells: (w.div_ceil(cell), h.div_ceil(cell)),
         }
     }
 
     /// The cells whose center line meets the ball around `draw`'s gas:
-    /// the columns marched (the others store nothing but slice 0).
+    /// the columns marched (the others store nothing but no gas).
     pub fn cells_meeting(&self, scene: &Scene, draw: &GasDraw, size: (u32, u32)) -> u64 {
         let g = &draw.gas;
         let ball = g.radius_xy.max(g.radius_z) + g.highest.max(0.0);
@@ -208,20 +286,80 @@ impl Lattice {
     }
 }
 
+/// Where the slices of the lattice lie along every line (module docs):
+/// slice `i` at `first + scale (e^(i step) - 1)` meters from the camera.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Slices {
+    /// The distance of slice 0, meters.
+    pub first: f64,
+    /// The scale `a`, meters: the slices are evenly spaced well inside it
+    /// and grow by a constant factor well beyond it.
+    pub scale: f64,
+    /// The step of the logarithm per slice.
+    pub step: f64,
+}
+
+impl Slices {
+    /// The slices for gas whose ball of radius `ball` has its center
+    /// `dist` meters from the camera, with the largest extinction
+    /// `densest` per meter, in `slices` slices: from where the ball begins
+    /// to where it ends, the first no wider than [`TAU_SLICE`] over
+    /// `densest` (or an even share of the span, if narrower).
+    pub fn new(dist: f64, ball: f64, densest: f64, slices: u32) -> Slices {
+        let first = (dist - ball).max(0.0);
+        let span = (dist + ball - first).max(1.0);
+        let n = f64::from(slices.max(1));
+        let even = span / n;
+        let widest = if densest > 0.0 {
+            TAU_SLICE / densest
+        } else {
+            even
+        };
+        // The first slice's width for the scale a, which grows with a
+        // up to the even share.
+        let width = |a: f64| a * (((1.0 + span / a).ln() / n).exp() - 1.0);
+        let (mut lo, mut hi) = (1.0e-9 * span, 100.0 * span);
+        if widest < width(hi) {
+            for _ in 0..80 {
+                let mid = (lo * hi).sqrt();
+                if width(mid) < widest {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        let scale = hi;
+        Slices {
+            first,
+            scale,
+            step: (1.0 + span / scale).ln() / n,
+        }
+    }
+
+    /// The distance of slice `i`, meters.
+    pub fn distance(&self, i: f64) -> f64 {
+        self.first + self.scale * ((i * self.step).exp() - 1.0)
+    }
+}
+
 /// The count of a frame's gas work ([`GasPass::work`]), for the tests and
 /// the cost report.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GasWork {
     /// The lattice's cell width, pixels.
     pub cell: u32,
-    /// The steps of a column.
-    pub steps: u32,
+    /// The slices of a column besides slice 0.
+    pub slices: u32,
     /// The cells of the lattice.
     pub cells: u64,
     /// The columns marched, summed over the frames with gas.
     pub marched: u64,
-    /// Step samples run: columns marched times ([`COARSE`] plus the steps
-    /// plus one: a sample at each end of every step).
+    /// Step samples the lattice runs at the least: columns marched times
+    /// the slices plus one. A slice of more optical depth than
+    /// [`TAU_STEP`] takes up to [`SUB_MAX`] steps, and the pixels that
+    /// march their own lines (module docs) add theirs; neither is counted
+    /// here (the GPU time is the measure).
     pub step_samples: u64,
     /// Buffer and texture reads of one full step sample, counted from the
     /// shader's code ([`reads_per_sample`]).
@@ -235,7 +373,9 @@ pub struct GasWork {
 /// last heights, the scan of up to its other heights, the two heights it
 /// lies between, and the 8 corners of the two height grids. The layers are
 /// read on face 0 (each face carries its own heights; the gas of a layer
-/// is alike in count on every face it is packed on).
+/// is alike in count on every face it is packed on). A sample in the band
+/// where a light's disc is partly hidden adds R3's `visible` (up to
+/// `blockers::MAX_STEPS` clearance reads of five each per blocker).
 pub fn reads_per_sample(gas: &GasGpu, lights: usize) -> u32 {
     let mut reads = 5 + lights as u32;
     let n = gas.data.first().copied().unwrap_or(0) as usize;
@@ -269,6 +409,7 @@ struct GasGlobalsGpu {
     counts: [u32; 4],
     size: [f32; 4],
     lattice: [u32; 4],
+    slices: [f32; 4],
 }
 
 /// What a frame's light grid was made for: made again when this differs
@@ -325,10 +466,10 @@ struct FrameGas {
 pub struct GasPass {
     grid_pipeline: wgpu::ComputePipeline,
     lattice_pipeline: wgpu::ComputePipeline,
-    share_pipeline: wgpu::RenderPipeline,
-    light_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     lattice: Option<LatticeTargets>,
+    behind: Option<(wgpu::Texture, (u32, u32))>,
     frames: BTreeMap<u64, FrameGas>,
     frame: u64,
     /// Light grids made since the pass was built.
@@ -337,51 +478,17 @@ pub struct GasPass {
     pub work: GasWork,
 }
 
-/// The lattice's textures and knots, kept while its size holds.
+/// The lattice's textures, kept while its size holds.
 struct LatticeTargets {
     lattice: Lattice,
     light: wgpu::Texture,
     share: wgpu::Texture,
-    knots: wgpu::Buffer,
 }
 
 impl LatticeTargets {
     fn bytes(&self) -> u64 {
-        grid_bytes(&self.light) + grid_bytes(&self.share) + self.knots.size()
+        grid_bytes(&self.light) + grid_bytes(&self.share)
     }
-}
-
-fn composite(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    entry: &str,
-    blend: wgpu::BlendState,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(entry),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_gas"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(entry),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: super::gpu::RADIANCE_FORMAT,
-                blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
 }
 
 impl GasPass {
@@ -407,33 +514,31 @@ impl GasPass {
             compilation_options: Default::default(),
             cache: None,
         });
-        // The target times the share (alpha kept), then plus the light.
-        let times = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::Src,
-                operation: wgpu::BlendOperation::Add,
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gas composite"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_gas"),
+                buffers: &[],
+                compilation_options: Default::default(),
             },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let plus = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let share_pipeline = composite(device, &module, "fs_composite_share", times);
-        let light_pipeline = composite(device, &module, "fs_composite_light", plus);
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_composite"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: super::gpu::RADIANCE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gas grid"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -443,10 +548,10 @@ impl GasPass {
         GasPass {
             grid_pipeline,
             lattice_pipeline,
-            share_pipeline,
-            light_pipeline,
+            composite_pipeline,
             sampler,
             lattice: None,
+            behind: None,
             frames: BTreeMap::new(),
             frame: 0,
             grids_made: 0,
@@ -454,14 +559,18 @@ impl GasPass {
         }
     }
 
-    /// Bytes the pass holds on the GPU: the lattice, each frame's packed
-    /// gas, and its grid.
+    /// Bytes the pass holds on the GPU: the lattice, the copy of the
+    /// picture, each frame's packed gas, and its grid.
     pub fn bytes(&self) -> u64 {
         let targets = self.lattice.as_ref().map_or(0, LatticeTargets::bytes);
+        let behind = self
+            .behind
+            .as_ref()
+            .map_or(0, |(_, s)| 8 * u64::from(s.0) * u64::from(s.1));
         let frames: u64 = (self.frames.values())
             .map(|f| f.data.size() + f.grid.as_ref().map_or(0, |(t, _)| grid_bytes(t)))
             .sum();
-        targets + frames
+        targets + behind + frames
     }
 
     fn lattice(&mut self, device: &wgpu::Device, lattice: Lattice) -> &LatticeTargets {
@@ -472,7 +581,7 @@ impl GasPass {
                     size: wgpu::Extent3d {
                         width: lattice.cells.0,
                         height: lattice.cells.1,
-                        depth_or_array_layers: lattice.steps + 1,
+                        depth_or_array_layers: lattice.slices + 1,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -483,26 +592,41 @@ impl GasPass {
                     view_formats: &[],
                 })
             };
-            let knots = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gas lattice knots"),
-                size: KNOT_BYTES * u64::from(lattice.cells.0) * u64::from(lattice.cells.1),
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
             self.lattice = Some(LatticeTargets {
                 lattice,
                 light: make("gas lattice light"),
                 share: make("gas lattice share"),
-                knots,
             });
         }
         self.lattice.as_ref().expect("made above")
     }
 
-    /// Draws the gas of `scene` (module docs) into `radiance`, the lines
-    /// ending at `depth`. `globals` and `blockers` are the surface pass's
-    /// uniforms and coarse matter, written for this frame; `size` is the
-    /// picture's size and `pre` the pre-exposure. Returns the frames drawn.
+    fn behind(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
+        if self.behind.as_ref().is_none_or(|(_, s)| *s != size) {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gas behind"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: super::gpu::RADIANCE_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.behind = Some((t, size));
+        }
+        self.behind.as_ref().expect("made above").0.clone()
+    }
+
+    /// Draws the gas of `scene` (module docs) into `radiance` (the texture
+    /// `radiance_texture`, which can be copied from), the lines ending at
+    /// `depth`. `globals` and `blockers` are the surface pass's uniforms
+    /// and coarse matter, written for this frame; `size` is the picture's
+    /// size and `pre` the pre-exposure. Returns the frames drawn.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -512,6 +636,7 @@ impl GasPass {
         scene: &Scene,
         globals: &wgpu::Buffer,
         blockers: &wgpu::Buffer,
+        radiance_texture: &wgpu::Texture,
         radiance: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         size: (u32, u32),
@@ -523,6 +648,7 @@ impl GasPass {
         if scene.gas.is_empty() {
             self.frames.clear();
             self.lattice = None;
+            self.behind = None;
             return 0;
         }
         let tan_y = f64::from((0.5 * scene.fov_y).tan());
@@ -531,12 +657,13 @@ impl GasPass {
             .min_by_key(|l| l.cell)
             .expect("gas is not empty");
         let light_count = scene.lights.len().min(crate::light::MAX_LIGHTS);
+        let behind = self.behind(device, size);
+        let behind_view = behind.create_view(&wgpu::TextureViewDescriptor::default());
         let targets = self.lattice(device, lattice);
         let light_view = (targets.light).create_view(&wgpu::TextureViewDescriptor::default());
         let share_view = (targets.share).create_view(&wgpu::TextureViewDescriptor::default());
-        let knots = targets.knots.clone();
         self.work.cell = lattice.cell;
-        self.work.steps = lattice.steps;
+        self.work.slices = lattice.slices;
         self.work.cells = u64::from(lattice.cells.0) * u64::from(lattice.cells.1);
         let mut drawn = 0;
         for draw in &scene.gas {
@@ -570,7 +697,7 @@ impl GasPass {
             let uniform = globals_for(scene, draw, &shade, own, light_count, size, pre, lattice);
             let marched = lattice.cells_meeting(scene, draw, size);
             self.work.marched += marched;
-            self.work.step_samples += marched * u64::from(COARSE + lattice.steps + 1);
+            self.work.step_samples += marched * u64::from(lattice.slices + 1);
             self.work.reads_per_sample = self
                 .work
                 .reads_per_sample
@@ -610,10 +737,7 @@ impl GasPass {
                 let out = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("gas grid out"),
                     layout: &self.grid_pipeline.get_bind_group_layout(1),
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&grid_view),
-                    }],
+                    entries: &[texture_entry(0, &grid_view)],
                 });
                 let g0 = group0(self.grid_pipeline.get_bind_group_layout(0));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -637,27 +761,14 @@ impl GasPass {
                 label: Some("gas lattice"),
                 layout: &self.lattice_pipeline.get_bind_group_layout(1),
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&grid_view),
-                    },
+                    texture_entry(1, &grid_view),
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&light_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&share_view),
-                    },
-                    buffer_entry(6, &knots),
+                    texture_entry(3, depth),
+                    texture_entry(4, &light_view),
+                    texture_entry(5, &share_view),
                 ],
             });
             {
@@ -674,30 +785,31 @@ impl GasPass {
                     1,
                 );
             }
-            let composite_group = |pipeline: &wgpu::RenderPipeline| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("gas composite"),
-                    layout: &pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        buffer_entry(1, &f.uniform),
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&light_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(&share_view),
-                        },
-                        buffer_entry(6, &knots),
-                        wgpu::BindGroupEntry {
-                            binding: 8,
-                            resource: wgpu::BindingResource::TextureView(depth),
-                        },
-                    ],
-                })
-            };
-            let both = composite_group(&self.share_pipeline);
-            let light_bind = composite_group(&self.light_pipeline);
+            encoder.copy_texture_to_texture(
+                radiance_texture.as_image_copy(),
+                behind.as_image_copy(),
+                wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let c0 = group0(self.composite_pipeline.get_bind_group_layout(0));
+            let c1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gas composite"),
+                layout: &self.composite_pipeline.get_bind_group_layout(1),
+                entries: &[
+                    texture_entry(1, &grid_view),
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    texture_entry(3, depth),
+                    texture_entry(6, &light_view),
+                    texture_entry(7, &share_view),
+                    texture_entry(9, &behind_view),
+                ],
+            });
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("gas composite"),
@@ -715,11 +827,9 @@ impl GasPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.share_pipeline);
-                pass.set_bind_group(0, &both, &[]);
-                pass.draw(0..3, 0..1);
-                pass.set_pipeline(&self.light_pipeline);
-                pass.set_bind_group(0, &light_bind, &[]);
+                pass.set_pipeline(&self.composite_pipeline);
+                pass.set_bind_group(0, &c0, &[]);
+                pass.set_bind_group(1, &c1, &[]);
                 pass.draw(0..3, 0..1);
             }
             drawn += 1;
@@ -733,6 +843,13 @@ fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_>
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
+    }
+}
+
+fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
     }
 }
 
@@ -770,6 +887,19 @@ fn grid_bytes(t: &wgpu::Texture) -> u64 {
     8 * u64::from(s.width) * u64::from(s.height) * u64::from(s.depth_or_array_layers)
 }
 
+/// The longest step of the march, meters: the edge of a quad of the gas
+/// tiles at [`crate::gas::GAS_LEVEL`] (64 quads over a face edge of a
+/// quarter turn of the smaller radius), so every quad a line crosses is
+/// sampled. Inside a quad the density is bilinear between its vertices
+/// (`matter-format.md` 14.3), which the exponential between a step's ends
+/// follows to within the tests' measure. (The reference takes half a quad
+/// edge; a full one halves the samples of a line grazing the gas.)
+fn longest_step(g: &GasGpu) -> f64 {
+    let quads = f64::from(64u32 << crate::gas::GAS_LEVEL);
+    let edge = g.radius_xy.min(g.radius_z) * std::f64::consts::FRAC_PI_2 / quads;
+    edge.max(1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn globals_for(
     scene: &Scene,
@@ -785,6 +915,9 @@ fn globals_for(
     let col = |v: [f64; 3], w: f64| [v[0] as f32, v[1] as f32, v[2] as f32, w as f32];
     let r = draw.rotation;
     let ball = g.radius_xy.max(g.radius_z) + g.highest.max(0.0);
+    let o = draw.origin;
+    let dist = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt();
+    let slices = Slices::new(dist, ball, g.densest, lattice.slices);
     let vr = scene.view_rotation;
     let tan_y = (0.5 * scene.fov_y).tan();
     let aspect = size.0 as f32 / size.1.max(1) as f32;
@@ -813,12 +946,18 @@ fn globals_for(
         lights,
         shade: masks,
         counts: [light_count as u32, own, 0, 0],
-        size: [size.0 as f32, size.1 as f32, pre, 0.0],
+        size: [size.0 as f32, size.1 as f32, pre, longest_step(g) as f32],
         lattice: [
             lattice.cell,
-            lattice.steps,
+            lattice.slices,
             lattice.cells.0,
             lattice.cells.1,
+        ],
+        slices: [
+            slices.first as f32,
+            slices.scale as f32,
+            slices.step as f32,
+            (STEP_CLIMB * g.finest).max(1.0) as f32,
         ],
     }
 }
@@ -838,12 +977,12 @@ mod tests {
         }
     }
 
-    /// At the reference picture the step samples stay inside the limit
-    /// for gas of several sizes seen from inside and from far away, and
-    /// the cell is never narrower than the gas's finest spacing allows.
+    /// At 1280 x 720 the lattice stays inside the limit for gas of several
+    /// sizes seen from inside and from far away, and the cell is never
+    /// narrower than [`MIN_CELL`].
     #[test]
     fn the_lattice_keeps_the_step_limit() {
-        let size = REFERENCE_PICTURE;
+        let size = (1280, 720);
         let tan_y = 0.45f64.tan();
         for (radius, highest, finest) in [
             (3.0e3, 50.0, 5.0),
@@ -854,12 +993,8 @@ mod tests {
             for away in [0.0, 1.5 * radius, 6.0 * radius, 60.0 * radius] {
                 let l = Lattice::for_gas(size, tan_y, &g, [0.0, 0.0, -(radius + away)]);
                 let cells = u64::from(l.cells.0) * u64::from(l.cells.1);
-                assert!(
-                    cells * u64::from(COARSE + l.steps + 1) <= STEP_LIMIT,
-                    "{l:?}"
-                );
-                assert!((MIN_STEPS..=MAX_STEPS).contains(&l.steps));
-                assert!((1..=MAX_CELL).contains(&l.cell));
+                assert!(cells * u64::from(l.slices + 1) <= STEP_LIMIT, "{l:?}");
+                assert!((MIN_CELL..=MAX_CELL).contains(&l.cell));
             }
         }
     }
@@ -871,14 +1006,35 @@ mod tests {
         let tan_y = 0.45f64.tan();
         let mut last = u32::MAX;
         for away in [0.0, 1.0e5, 1.0e6, 1.0e7] {
-            let l = Lattice::for_gas(
-                REFERENCE_PICTURE,
-                tan_y,
-                &g,
-                [4.0e5 + 3.0e4 + away, 0.0, 0.0],
-            );
+            let l = Lattice::for_gas((1280, 720), tan_y, &g, [4.0e5 + 3.0e4 + away, 0.0, 0.0]);
             assert!(l.cell <= last, "{l:?}");
             last = l.cell;
+        }
+    }
+
+    /// The slices run from where the ball begins to where it ends, the
+    /// first no wider than the optical depth allows, and are even where
+    /// that already holds.
+    #[test]
+    fn the_slices_span_the_ball_and_keep_the_first_thin() {
+        for (dist, ball, densest) in [
+            (1.0e6, 2.0e6, 1.0e-4),
+            (5.0e6, 1.0e6, 1.0e-4),
+            (5.0e6, 1.0e6, 1.0e-9),
+            (10.0, 1.0e3, 0.5),
+        ] {
+            let s = Slices::new(dist, ball, densest, SLICES);
+            let n = f64::from(SLICES);
+            let first = (dist - ball).max(0.0);
+            let last = dist + ball;
+            assert!((s.distance(0.0) - first).abs() <= 1e-6 * last, "{s:?}");
+            assert!((s.distance(n) - last).abs() <= 1e-6 * last, "{s:?}");
+            let width = s.distance(1.0) - s.distance(0.0);
+            let even = (last - first) / n;
+            assert!(width <= (TAU_SLICE / densest).min(even) * 1.0001, "{s:?}");
+            if TAU_SLICE / densest >= even {
+                assert!(width >= 0.98 * even, "{s:?}");
+            }
         }
     }
 }
