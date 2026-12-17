@@ -14,9 +14,11 @@
 //! - [`gpu`]: the pipelines, the surface pass, exposure, and the display
 //!   pass. Shaders are in `src/shaders/` (`surface.wgsl`, `exposure.wgsl`)
 //!   and `src/render/markers.wgsl`.
+//! - [`gas_pass`]: gas tiles drawn (`rendering.md` section 9).
 //! - [`gpu_timer`]: per-frame GPU time from timestamp queries.
 //! - [`headless`]: the offscreen target and PNG output (native only).
 
+pub mod gas_pass;
 pub mod gpu;
 pub mod gpu_timer;
 pub mod overlay;

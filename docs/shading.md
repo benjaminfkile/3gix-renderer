@@ -372,6 +372,11 @@ matter.
    depth buffer, no depth writes).
 3. Sprite pass: far field sprites, added, tested against the surface depth,
    no depth writes.
+   Gas pass (`src/render/gas_pass.rs`, `src/shaders/gas.wgsl`): for every
+   frame with shown gas, the farthest first, its light grid when not up
+   to date, the march along every pixel's line to the surface depth, then
+   the radiance target multiplied by the share the gas lets through and
+   the gas's radiance added. Nothing at all without gas.
    Only while the camera is inside a sheet: every shown sheet above it
    from beneath over the radiance target, that sheet's top from beneath
    into its own depth target, then the view from inside the sheet over

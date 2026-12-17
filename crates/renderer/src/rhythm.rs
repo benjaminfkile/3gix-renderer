@@ -642,6 +642,7 @@ mod tests {
                 fov_y: 1.0,
                 inside: None,
                 shade: Default::default(),
+                gas: Vec::new(),
             };
             let need = redraw.decide(&scene, "", &exposure, now, focal, false);
             ticks += 1;

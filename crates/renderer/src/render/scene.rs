@@ -119,6 +119,32 @@ pub struct TileDraw {
     pub lights: [[f32; 3]; MAX_LIGHTS],
 }
 
+/// One frame's gas placed for drawing (`rendering.md` section 9 items 1
+/// and 2, `render::gas_pass`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GasDraw {
+    /// The frame's gas, packed.
+    pub gas: Arc<crate::gas::GasGpu>,
+    /// The frame's origin relative to the camera, root axes, meters.
+    pub origin: [f64; 3],
+    /// Columns of the rotation from the frame axes into root axes.
+    pub rotation: [[f64; 3]; 3],
+    /// The lights as the frame receives them, camera-relative, as
+    /// [`SurfaceDraw::lights`].
+    pub lights: [[f32; 3]; MAX_LIGHTS],
+    /// The lowest coarse top of the frame, meters above its ellipsoid (0
+    /// when none is held): the bottom of the gas pass's light grid.
+    pub low: f64,
+}
+
+impl GasDraw {
+    /// The distance from the camera to the frame's origin, meters.
+    pub fn distance(&self) -> f64 {
+        let o = self.origin;
+        (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt()
+    }
+}
+
 /// One cell's volume placed for drawing, the same way as [`SurfaceDraw`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct VolumeDraw {
@@ -168,6 +194,9 @@ pub struct Scene {
     /// What blocks light: the frames placed, the lights' disc radii, and
     /// what each lit frame's points test ([`crate::blockers`]).
     pub shade: crate::blockers::SceneShade,
+    /// The gas of the frames with shown gas, the farthest first
+    /// ([`GasDraw`]).
+    pub gas: Vec<GasDraw>,
 }
 
 /// How surface meshes are drawn. The debug modes show the meshes the
@@ -315,6 +344,7 @@ pub fn build_scene(system: &FrameSystem, camera: &Camera, aspect: f64) -> Scene 
         fov_y: camera.fov_y as f32,
         inside: None,
         shade: crate::blockers::SceneShade::default(),
+        gas: Vec::new(),
     }
 }
 
@@ -421,6 +451,7 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
     scene.sprites = draw.sprites.clone();
     scene.lights = draw.lights.clone();
     scene.shade = place_shade(system, camera, draw, scene);
+    scene.gas = place_gas(system, camera, draw);
     scene.inside = crate::inside::view(&scene.tiles, &scene.lights, |frame| {
         let c = camera_in(system, camera, frame);
         [c.x, c.y, c.z]
@@ -429,6 +460,46 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
         let near = (nearest * NEAR_FRACTION).max(MIN_NEAR) as f32;
         scene.near = scene.near.min(near);
     }
+}
+
+/// The gas of the draw list's frames placed relative to the camera, the
+/// farthest first. A frame whose tiles are not drawn has no gas drawn.
+fn place_gas(system: &FrameSystem, camera: &Camera, draw: &DrawList) -> Vec<GasDraw> {
+    let mut out: Vec<GasDraw> = (draw.gas.iter())
+        .filter(|g| {
+            draw.tiles
+                .iter()
+                .any(|t| t.geometry.key.frame_id == g.frame_id)
+        })
+        .map(|g| {
+            let frame = g.frame_id;
+            let o = camera.relative(system, Vec3::zero(), frame);
+            let mut lights = [[0.0; 3]; MAX_LIGHTS];
+            for (slot, l) in lights.iter_mut().zip(draw.lights_of(frame)) {
+                *slot = l.position;
+            }
+            let low = (draw.coarse.matter.iter())
+                .find(|m| m.frame_id == frame)
+                .and_then(|m| {
+                    (m.data.iter())
+                        .filter(|&&v| v > crate::blockers::NO_TOP)
+                        .map(|&v| f64::from(v))
+                        .reduce(f64::min)
+                })
+                .unwrap_or(0.0);
+            GasDraw {
+                gas: Arc::clone(g),
+                origin: [o.x, o.y, o.z],
+                rotation: frame_rotation(system, frame).map(|c| c.map(f64::from)),
+                lights,
+                low,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (b.distance().total_cmp(&a.distance())).then(a.gas.frame_id.cmp(&b.gas.frame_id))
+    });
+    out
 }
 
 /// What blocks light in the scene ([`crate::blockers::choose`]): every

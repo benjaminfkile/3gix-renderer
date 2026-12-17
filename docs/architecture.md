@@ -65,6 +65,7 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `render::scene` | Camera-relative `f32` positions, surface placement, projection, depth strategy | `space-model.md` 5 |
 | `render::overlay` | The overlay text | |
 | `render::gpu` | wgpu pipelines: surface, volume, and sprite passes, exposure, display pass | |
+| `render::gas_pass` | Gas tiles drawn: the light grid, the march along every pixel's line, the blend over what is behind | `rendering.md` 9.1, 9.2, 9.3 |
 | `render::headless` | Offscreen RGBA8 target, readback of it and of the float radiance, PNG | |
 | `controls` | Keyboard and mouse bindings for the window and the canvas | |
 | `api` | The renderer API (`docs/api.md`): command queue, state snapshot, events, the `Consumer` trait | |
@@ -75,7 +76,10 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `inside` | Where the camera is among a frame's sheets, and what the sheet holding it adds to the view | `rendering.md` 7.14 |
 | `web` | The browser build: canvas loop, `fetch` and `WebSocket` hub client, the Cache API cache, the Web Worker driver, the browser fetcher, the `Renderer` class (the web binding of `docs/api.md`) | `space-model.md` 2 and 10, `client-compute.md` 4 and 6 |
 
-Shaders: `src/shaders/surface.wgsl` (lit surfaces), `src/shaders/volume.wgsl`
+Shaders: `src/shaders/surface.wgsl` (lit surfaces), `src/shaders/shade.wgsl`
+(the lights, the coarse matter, and the shadow test `V`, put after the
+text of `surface.wgsl` and of `gas.wgsl`: one source for both passes),
+`src/shaders/gas.wgsl` (gas tiles), `src/shaders/volume.wgsl`
 (the ray march), `src/shaders/sprite.wgsl` (far field sprites),
 `src/shaders/exposure.wgsl` (luminance, adaptation, tone curve),
 `src/render/markers.wgsl` (markers and lines).
@@ -774,7 +778,25 @@ a point, each shown layer's absorption, `forward`, and temperature, from
 used off the frame thread. Given the frame's tops
 (`GasField::set_tops`, a `reference::Tops`), the gas is only above the
 base surface and every solid and fluid sheet present, read from the
-finest tiles held at the place. Nothing is drawn of the gas yet.
+finest tiles held at the place.
+
+The gas is drawn by `render::gas_pass` (`rendering.md` 9.1 to 9.3).
+`World::draw_list` packs each frame's shown gas layers into one array
+of words (`gas::GasGpu`: per layer and face the tile's heights,
+constants, band radiance of its temperature, and densities), packed
+again only when a gas tile arrives or a layer is shown or hidden
+(`DrawList::gas`); the scene places it (`render::scene::GasDraw`, the
+farthest frame first, only for a frame whose tiles are drawn). After the
+sprite pass and before the view from inside a sheet, for each frame: a
+compute pass makes the light let through (`T_l V`) at a grid of
+`32 x 32` places per face and 24 heights per light, made again only
+when the gas, the lights or frames tested change, or a light turned by
+1/512 rad as seen from the frame; a full-screen pass marches every
+pixel's line in 64 steps up to the surface depth or out of the ball
+around the gas, writing the gas's radiance and the share let through;
+two blended draws multiply the radiance target by the share and add the
+radiance. A scene without gas begins no pass. The checks against the
+reference are `tests/gas_drawn.rs`.
 
 The reference computation of gas and light (`rendering.md` 9.1, 9.3,
 9.4, and 9.8, module `reference`) runs on the CPU in `f64` and draws

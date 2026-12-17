@@ -103,6 +103,10 @@ pub struct DrawList {
     /// Every frame's coarse matter, the balls around the frames' depth-0
     /// cubes, and the lights' disc radii ([`crate::blockers`]).
     pub coarse: crate::blockers::Coarse,
+    /// The gas of every frame with shown gas layers and surface tiles, in
+    /// frame id order, in the form the gas pass reads
+    /// ([`crate::gas::GasGpu`]).
+    pub gas: Vec<Arc<crate::gas::GasGpu>>,
 }
 
 impl DrawList {
@@ -215,6 +219,11 @@ pub struct World {
     /// built from (the addresses of the depth-0 cell, or of the level-0
     /// tiles and sheets), built again only when that changes.
     coarse: BTreeMap<u64, (Vec<usize>, Option<Arc<crate::blockers::CoarseMatter>>)>,
+    /// Each frame's packed gas ([`crate::gas::GasGpu`]) with what it was
+    /// packed from (the shown layers and their tiles' addresses), packed
+    /// again only when that changes: a gas tile arrives or a layer is
+    /// shown or hidden.
+    gas: BTreeMap<u64, (Vec<usize>, Option<Arc<crate::gas::GasGpu>>)>,
     /// The set drawn now ([`Shown`]); `None` until the first selection
     /// whose cells are all extracted.
     shown: Option<Shown>,
@@ -289,6 +298,7 @@ impl World {
         World {
             surfaces: crate::tiles::Surfaces::new(),
             coarse: BTreeMap::new(),
+            gas: BTreeMap::new(),
             shown: None,
             shown_switches: 0,
             layer_view: crate::layers::LayerView::default(),
@@ -1528,6 +1538,7 @@ impl World {
         let merged = merge_frame_emitters(emitters.iter().map(|(f, e)| (*f, *e)));
         let lights = strongest_lights(&merged, system, camera);
         let coarse = self.coarse_matter(system, &lights);
+        let gas = self.gas_matter();
         let mut frame_lights = BTreeMap::new();
         // Taken for the draw: the closures below borrow the world.
         let shifts = std::mem::take(&mut self.emitter_shifts);
@@ -1647,7 +1658,44 @@ impl World {
             cell_weights,
             tile_weights,
             coarse,
+            gas,
         }
+    }
+
+    /// The packed gas of every frame with surface tiles and shown gas
+    /// ([`DrawList::gas`]), each packed again only when its shown layers'
+    /// tiles changed.
+    fn gas_matter(&mut self) -> Vec<Arc<crate::gas::GasGpu>> {
+        let mut out = Vec::new();
+        let mut seen_frames = Vec::new();
+        if self.surfaces.gas_layers().is_empty() {
+            self.gas.clear();
+            return out;
+        }
+        let frames: Vec<u64> = self.surfaces.frames_with_surface().collect();
+        for frame in frames {
+            let Some(field) = self.surfaces.gas_field(frame) else {
+                continue;
+            };
+            let signature = field.signature();
+            if signature.is_empty() {
+                continue;
+            }
+            seen_frames.push(frame);
+            let held = self.gas.get(&frame).filter(|(k, _)| *k == signature);
+            let packed = match held {
+                Some((_, g)) => g.clone(),
+                None => {
+                    let built = crate::gas::GasGpu::pack(&field).map(Arc::new);
+                    self.gas.insert(frame, (signature, built.clone()));
+                    built
+                }
+            };
+            out.extend(packed);
+        }
+        self.gas.retain(|f, _| seen_frames.contains(f));
+        out.sort_by_key(|g| g.frame_id);
+        out
     }
 
     /// Every frame's coarse matter, the balls around the frames' depth-0
