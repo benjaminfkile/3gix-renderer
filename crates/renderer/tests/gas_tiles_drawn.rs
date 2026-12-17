@@ -485,12 +485,16 @@ fn compare(name: &str, s: &Streamed, view: &View, stride: u32) -> (Compared, Vec
     };
     let mut wanted = Vec::new();
     let mut edge = 0;
+    // The brightest radiance the reference gives in the picture, the
+    // pixels on the edge of the matter included: they are not judged, but
+    // they are in the picture, and where the lit gas is a pixel thick
+    // (the rim of a frame seen from afar with the light behind it) they
+    // are all of its light. Without them the floor below fell to the
+    // gas's thermal emission (about 1e-33 W m^-2 sr^-1, below what the
+    // half-precision target holds) and judged that against 0.
+    let mut scale = 0.0f64;
     for j in (stride / 2..SIZE).step_by(stride as usize) {
         for i in (stride / 2..SIZE).step_by(stride as usize) {
-            if on_the_edge(&with, view.forward, i, j, quality) {
-                edge += 1;
-                continue;
-            }
             let dir = picture_dir(&with, view.forward, f64::from(i) + 0.5, f64::from(j) + 0.5);
             let len = reference::first_matter(&with.reference, [0.0; 3], dir, quality);
             let line = reference::march_line(&with.reference, [0.0; 3], dir, len, quality);
@@ -498,6 +502,11 @@ fn compare(name: &str, s: &Streamed, view: &View, stride: u32) -> (Compared, Vec
             let want: [f64; BANDS] = core::array::from_fn(|k| {
                 line.radiance[k] + line.transmittance[k] * f64::from(b[k])
             });
+            scale = want.iter().copied().fold(scale, f64::max);
+            if on_the_edge(&with, view.forward, i, j, quality) {
+                edge += 1;
+                continue;
+            }
             if line.transmittance.iter().any(|&t| t < 0.999) {
                 out.gas_pixels += 1;
             }
@@ -505,10 +514,7 @@ fn compare(name: &str, s: &Streamed, view: &View, stride: u32) -> (Compared, Vec
         }
     }
     // A floor of the bound, as in `tests/gas_drawn.rs`: 5 percent of the
-    // brightest radiance the reference gives in the picture.
-    let scale = (wanted.iter())
-        .flat_map(|(_, _, w)| w.iter().copied())
-        .fold(0.0f64, f64::max);
+    // brightest radiance the reference gives in the picture (above).
     let mut failed = Vec::new();
     for (i, j, want) in wanted {
         let got = drawn.pixel(i, j);
@@ -711,4 +717,43 @@ fn with_a_sheet_the_streamed_gas_ends_at_its_top() {
         })
         .collect();
     assert_all(results);
+}
+
+/// The GPU time of the gas pass over the streamed tiles and the example
+/// gases at 1280 x 720 (`rendering.md` section 5, target 4 ms), from the
+/// views above that differ from `tests/gas_drawn.rs`'s places: from
+/// inside the gas level with the light ahead, through the rim away from
+/// the light, the side turned from the light, and the band where the
+/// light is partly hidden. Each is drawn with and without its gas; the
+/// difference of the 95th percentiles is the pass's time.
+#[test]
+fn the_gpu_time_over_the_streamed_tiles_is_measured() {
+    let s = stream(&[SHEET]);
+    let mesh = s.mesh.as_ref().expect("made by stream");
+    for (name, view, _) in views(&s) {
+        if ![
+            "level, light ahead",
+            "rim away",
+            "the side turned",
+            "light partly",
+        ]
+        .iter()
+        .any(|n| name.starts_with(n))
+        {
+            continue;
+        }
+        let mut times = Vec::new();
+        for with_gas in [true, false] {
+            let d = build(&s, mesh, &view, with_gas);
+            let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+            for _ in 0..30 {
+                gpu.render(&d.scene, None).unwrap();
+            }
+            times.push(gpu.frame_times().gpu_p95_ms);
+        }
+        eprintln!(
+            "1280x720 streamed {name}: GPU p95 with gas {:?} ms, without {:?} ms",
+            times[0], times[1]
+        );
+    }
 }

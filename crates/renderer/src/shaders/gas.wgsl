@@ -57,7 +57,7 @@ const TAU_STEP: f32 = 0.25;
 // edge to 1/1024 of the step.
 const EDGE_HALVINGS: u32 = 10u;
 // The most steps between two slices (render::gas_pass::SUB_MAX).
-const SUB_MAX: u32 = 4u;
+const SUB_MAX: u32 = 64u;
 // Texels per edge of the clearance map of one light
 // (render::gas_pass::MAP_SIDE), and clearances read along each of its
 // lines (render::gas_pass::MAP_STEPS).
@@ -72,6 +72,12 @@ const FLAG: f32 = 0.04;
 // Below this difference of pre-exposed radiance a pixel never marches
 // (render::gas_pass::FLAG_FLOOR).
 const FLAG_FLOOR: f32 = 0.0005;
+// The optical depth one slice may hold where a pixel reads inside it
+// (render::gas_pass::TAU_SLICE), and how far inside counts (a share of
+// the slice from either end, below which the reading is the column's own
+// value).
+const TAU_SLICE: f32 = 0.3;
+const SLICE_INSIDE: f32 = 0.01;
 // The share of the picture the four columns may differ by at all before
 // the pixel marches its own line, however even the change
 // (render::gas_pass::FLAG_WIDE).
@@ -848,7 +854,70 @@ struct GasRead {
 // A pixel's own line marched from t0 to t1, cut at the lattice's slices
 // as a column is, so a pixel marched and a pixel read agree.
 fn pixel_march(dir: vec3<f32>, t0: f32, t1: f32) -> GasRead {
-    var m = march_start(dir, t0);
+    return pixel_march_from(dir, Shared(t0, vec3<f32>(0.0), vec3<f32>(1.0)), t1);
+}
+
+// Where a pixel's own march begins: the distance t, and the gas's
+// radiance (not pre-exposed) and share let through from the camera to it.
+struct Shared {
+    t: f32,
+    light: vec3<f32>,
+    tv: vec3<f32>,
+};
+
+// Where the pixel at px need begin marching its own line toward t1: at
+// the last slice before t1 if its four columns agree there (within FLAG
+// of the picture they give with what is behind, back, as fs_composite
+// judges, and none ended before it), from the lattice's bilinear reading
+// there; else at t0 with nothing added.
+fn shared_start(px: vec2<f32>, back: vec3<f32>, t0: f32, t1: f32) -> Shared {
+    let none = Shared(t0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let k = u32(floor(slice_of(t1)));
+    if k == 0u {
+        return none;
+    }
+    let dk = slice_dist(f32(k));
+    if dk <= t0 || dk >= t1 {
+        return none;
+    }
+    let c = f32(gas.lattice.x);
+    let cells = vec2<i32>(gas.lattice.zw);
+    let fc = px / c - 0.5;
+    let f0 = floor(fc);
+    let w = fc - f0;
+    let a = clamp(vec2<i32>(f0), vec2<i32>(0), cells - 1);
+    let b = clamp(vec2<i32>(f0) + 1, vec2<i32>(0), cells - 1);
+    let corners = array<vec2<i32>, 4>(a, vec2<i32>(b.x, a.y), vec2<i32>(a.x, b.y), b);
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(0.0);
+    var light: array<vec3<f32>, 4>;
+    var share: array<vec3<f32>, 4>;
+    for (var n = 0u; n < 4u; n++) {
+        let at = vec3<i32>(corners[n], i32(k));
+        let lv = textureLoad(lattice_light, at, 0);
+        if lv.a != 0.0 {
+            return none;
+        }
+        light[n] = lv.rgb;
+        share[n] = textureLoad(lattice_share, at, 0).rgb;
+        let seen = light[n] + share[n] * back;
+        lo = min(lo, seen);
+        hi = max(hi, seen);
+    }
+    if any(hi - lo > FLAG * hi + FLAG_FLOOR) {
+        return none;
+    }
+    let l = mix(mix(light[0], light[1], w.x), mix(light[2], light[3], w.x), w.y);
+    let sh = mix(mix(share[0], share[1], w.x), mix(share[2], share[3], w.x), w.y);
+    return Shared(dk, l / gas.size.z, sh);
+}
+
+// A pixel's own line marched from where st leaves it to t1, cut at the
+// lattice's slices as a column is.
+fn pixel_march_from(dir: vec3<f32>, st: Shared, t1: f32) -> GasRead {
+    var m = march_start(dir, st.t);
+    m.light = st.light;
+    m.tv = st.tv;
     let slices = gas.lattice.y;
     for (var i = 0u; i <= slices; i++) {
         var d = min(slice_dist(f32(i)), t1);
@@ -884,6 +953,24 @@ fn cell_read(cell: vec2<i32>, z: f32) -> GasRead {
     let qf = exp(f * log(q));
     let part = select((1.0 - qf) / (1.0 - q), vec3<f32>(f), q > vec3<f32>(0.999));
     return GasRead(a.rgb + (b.rgb - a.rgb) * part, ta * qf);
+}
+
+// The optical depth (the largest band's) of the slice of cell's column
+// around the slice z, where z lies inside it (0 at or past its ends, where
+// the reading is the column's own value).
+fn slice_depth(cell: vec2<i32>, z: f32) -> f32 {
+    let k = min(i32(floor(z)), i32(gas.lattice.y) - 1);
+    let za = f32(k) + textureLoad(lattice_light, vec3<i32>(cell, k), 0).a;
+    let zb = f32(k + 1) + textureLoad(lattice_light, vec3<i32>(cell, k + 1), 0).a;
+    let f = (z - za) / max(zb - za, 1.0e-6);
+    if f <= SLICE_INSIDE || f >= 1.0 - SLICE_INSIDE {
+        return 0.0;
+    }
+    let ta = textureLoad(lattice_share, vec3<i32>(cell, k), 0).rgb;
+    let tb = textureLoad(lattice_share, vec3<i32>(cell, k + 1), 0).rgb;
+    let q = clamp(tb / max(ta, vec3<f32>(1.0e-30)), vec3<f32>(1.0e-30), vec3<f32>(1.0));
+    let tau = -log(q);
+    return max(max(tau.r, tau.g), tau.b);
 }
 
 // Each pixel at its own depth (the surface pass's, or the far end of the
@@ -959,7 +1046,17 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         let tb = (above.light + above.share * back.rgb) - seen[n + 2u];
         kink = max(kink, abs(seen[n + 2u] - seen[n] - 0.5 * (ta + tb)));
     }
-    if any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
+    // A depth inside a slice holding more optical depth than TAU_SLICE:
+    // the reading as of even gas between the slices is not within
+    // TAU_SLICE^2 / 8 there (the gas thickens toward a surface within a
+    // long slice), so the pixel marches that slice itself.
+    var deep = false;
+    if depth > 0.0 {
+        for (var n = 0u; n < 4u; n++) {
+            deep = deep || slice_depth(corners[n], z) > TAU_SLICE;
+        }
+    }
+    if deep || any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
         // Marched by cs_march_pixels: listed, and left as it is meanwhile.
         let n = atomicAdd(&flagged.count, 1u);
         flagged.pixels[n] = u32(ip.x) | (u32(ip.y) << 16u);
@@ -1013,6 +1110,7 @@ fn cs_march_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     if depth > 0.0 {
         d = gas.forward.w / depth * r.w;
     }
-    let g = pixel_march(r.xyz, t0, min(span.y, d));
+    let t1 = min(span.y, d);
+    let g = pixel_march_from(r.xyz, shared_start(px, back.rgb, t0, t1), t1);
     textureStore(radiance_out, ip, vec4<f32>(back.rgb * g.share + g.light, back.a));
 }

@@ -160,8 +160,11 @@
 //! centers (4 pixels apart), so a change narrower than 8 pixels that the
 //! four columns around a pixel do not see (it lies between them and is
 //! undone within the cell) is smoothed; along a line, the light added is
-//! taken as from even gas between two slices. The tests of
-//! `tests/gas_drawn.rs` give the measured differences.
+//! taken as from even gas between two slices, which is within
+//! `TAU_SLICE^2 / 8` where a slice holds at most [`TAU_SLICE`]; a pixel
+//! whose depth lies inside a slice holding more marches that slice
+//! itself. The tests of `tests/gas_drawn.rs` and
+//! `tests/gas_tiles_drawn.rs` give the measured differences.
 //!
 //! # The light grid
 //!
@@ -233,8 +236,12 @@ const NO_BLOCKER: u32 = 255;
 /// textures at [`MIN_CELL`] over 1280 x 720 at 30 MB.
 pub const SLICES: u32 = 32;
 /// The optical depth the first slice may span at the gas's largest
-/// extinction: linear reading between slices is then within
-/// `TAU_SLICE^2 / 8` (about 1 percent) of the exponential.
+/// extinction: reading as of even gas between slices is then within
+/// `TAU_SLICE^2 / 8` (about 1 percent) of the exponential. A pixel whose
+/// depth lies inside a slice holding more (`TAU_SLICE` in
+/// `shaders/gas.wgsl`: farther slices are wider, and the gas thickens
+/// toward a surface within one) marches that slice itself, from the
+/// lattice's reading at the slice before when its columns agree there.
 pub const TAU_SLICE: f64 = 0.3;
 /// The most optical depth one step of the march spans (`TAU_STEP` in
 /// `shaders/gas.wgsl`): the extinction is integrated as an exponential
@@ -242,11 +249,13 @@ pub const TAU_SLICE: f64 = 0.3;
 /// from that, which over a quarter of an optical depth is far inside the
 /// 5 percent of `rendering.md` section 5 (measured by the tests).
 pub const TAU_STEP: f32 = 0.25;
-/// The most steps between two slices (`SUB_MAX` in `shaders/gas.wgsl`).
-/// Measured on an Apple M4 against the tests of `tests/gas_drawn.rs`: 4
-/// keeps every test within 5 percent and costs 1 to 2 ms less in the
-/// views where many pixels march their own line than 16.
-pub const SUB_MAX: u32 = 4;
+/// The most steps between two slices (`SUB_MAX` in `shaders/gas.wgsl`):
+/// a bound against runaway work only, not a setting of the march. The
+/// step rules (optical depth, climb, quad edge) decide the steps; a cap
+/// of 4, measured against the gases of `tests/gas_drawn.rs`, let a 360 km
+/// slice near a frame of radius 3.9e6 m take four 90 km steps across a gas
+/// 12 km thick and miss it (`tests/gas_tiles_drawn.rs`).
+pub const SUB_MAX: u32 = 64;
 /// The most a step of the march may climb, as a share of the gas's
 /// smallest stored height spacing ([`GasGpu::finest`]): the density
 /// changes by the rule of `matter-format.md` 14.3 between stored heights,
@@ -1145,6 +1154,8 @@ impl GasPass {
                     texture_entry(1, &grid_view),
                     texture_entry(3, depth),
                     texture_entry(9, &behind_view),
+                    texture_entry(6, &light_view),
+                    texture_entry(7, &share_view),
                     buffer_entry(10, &list),
                     texture_entry(12, radiance),
                     texture_entry(15, &map_view),
