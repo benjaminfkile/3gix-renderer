@@ -208,6 +208,32 @@ impl Headless {
         self.renderer.gas_pending()
     }
 
+    /// The GPU time of every frame drawn since the last
+    /// [`Headless::time_frames`] (or since the start), after waiting for
+    /// them ([`crate::render::gpu::Renderer::gpu_report`]).
+    pub fn gpu_report(&mut self) -> crate::render::gpu_timer::GpuReport {
+        self.renderer.finish_gpu_times();
+        self.renderer.gpu_report()
+    }
+
+    /// Draws `scene` `frames` times as the frame loop would (the exposure
+    /// as given, no readback of the picture) and returns their GPU time
+    /// ([`crate::render::gpu::Renderer::gpu_report`]), the times recorded
+    /// before forgotten.
+    pub fn time_frames(
+        &mut self,
+        scene: &Scene,
+        exposure: Exposure,
+        frames: u32,
+    ) -> crate::render::gpu_timer::GpuReport {
+        self.renderer.reset_gpu_times();
+        for _ in 0..frames {
+            self.renderer.render(&self.view, scene, None, exposure);
+        }
+        self.renderer.finish_gpu_times();
+        self.renderer.gpu_report()
+    }
+
     /// How long the latest frames took on the GPU and to record.
     pub fn frame_times(&self) -> crate::render::gpu::FrameTimes {
         self.renderer.frame_times()

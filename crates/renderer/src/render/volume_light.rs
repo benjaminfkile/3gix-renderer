@@ -31,6 +31,7 @@
 //! one shared empty texture with 0 lights, and its cells draw exactly as
 //! without this pass.
 
+use super::gpu_timer::{GpuTimer, Scope};
 use super::scene::{Scene, VolumeDraw};
 use crate::blockers::FrameShade;
 use crate::light::MAX_LIGHTS;
@@ -322,6 +323,7 @@ impl VolumeLightPass {
         globals: &wgpu::Buffer,
         blockers: &wgpu::Buffer,
         frame: u64,
+        timer: &GpuTimer,
     ) {
         self.current = frame;
         let lights = scene.lights.len().min(MAX_LIGHTS);
@@ -357,7 +359,9 @@ impl VolumeLightPass {
                 .get(&frame_id)
                 .is_none_or(|f| f.n != n || !f.key.holds(&key));
             if stale {
-                self.make(device, queue, encoder, draw, &key, globals, blockers, frame);
+                self.make(
+                    device, queue, encoder, draw, &key, globals, blockers, frame, timer,
+                );
             }
             let Some(f) = self.frames.get_mut(&frame_id) else {
                 continue;
@@ -391,6 +395,7 @@ impl VolumeLightPass {
         globals: &wgpu::Buffer,
         blockers: &wgpu::Buffer,
         frame: u64,
+        timer: &GpuTimer,
     ) {
         let Some(cell) = draw.light_cell.as_ref() else {
             return;
@@ -496,7 +501,7 @@ impl VolumeLightPass {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("volume light shares"),
-                timestamp_writes: None,
+                timestamp_writes: timer.scope_compute(Scope::VolumeLight),
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);

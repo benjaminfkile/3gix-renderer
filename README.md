@@ -16,6 +16,8 @@ Nothing in this repository knows what any piece of matter is. There is no code p
 - Decides from the build, with no request to the hub, every layer of every cell near the camera, at a depth chosen by distance: `empty`, an unshared layer computed and kept, or an address (`client-compute.md` sections 1 and 2.4). A section is read from memory, the local cache, then storage through the CDN (`{storageUrl}sections/{address}`), validated against its key; when storage has none (`404`) it is computed here: the worker runs the layer's compiler module (WebAssembly, by hash, read from storage) on its source tiles and hands the section to the renderer at once, and caches it by address. A computed section of a shared layer is then offered to the hub once from a bounded upload lane (64 offers, oldest dropped when full, a failure counted and never retried). The client config, clock origin, build, and corrections are kept on disk, so a restarted client draws at once and with the hub down. The browser still asks the hub for directions. Nothing waits on an upload or on another client. The registry is just another key.
 - Composites overlapping sections, relaxes fluid matter toward the local equipotential, derives emission from temperature.
 - Extracts surfaces from solid and fluid matter, ray marches gas and plasma as volumes, and draws with camera-relative single precision over a floating origin.
+- Draws the gas tiles of a frame's shown gas layers over its surface and sheets (`rendering.md` section 9): light along each line through the gas, scattered by it and sent by it; surfaces under gas lit through it and by it. Gas tiles are drawn at level 0 (`G`, `src/gas.rs`).
+- Lets matter block light: a light's disc is hidden by each frame's coarse matter (the tops of its level-0 surface tiles, `L` in `src/reference.rs`, or its depth-0 cell), and frames that reflect light light the others.
 - Draws frames too far away for cells as point sprites of the right brightness, so hot matter is visible from anywhere.
 - Lets the camera go anywhere.
 
@@ -166,9 +168,17 @@ without reading numbers off the overlay. Each line is a JSON object:
   it is available. When a layer's totals moved, also what each layer's computed
   sections cost so far: how many, how many empty, their bytes, and the
   seconds spent preparing, getting source tiles, and inside the module.
+  Each line also carries `gpu_scopes`: the GPU time so far of the parts
+  timed apart (`src/render/gpu_timer.rs`): `surface` (the surface pass),
+  and what gas and light add, `gas` (the gas pass), `gas_lookups` (its
+  rebuilds), and `volume_light` (the volumes' shares of the lights'
+  discs), each with `runs`, the median, 95th percentile, and longest of
+  the frames it ran in, and `per_frame_ms`, its time spread over every
+  frame timed (for a rebuild, its cost over the frames it serves);
+  `added_per_frame_ms` sums the last three.
 - `summary`, when the window closes: the whole flight's spreads, the
   seconds flown under 30 frames a second, stalls, the most triangles and
-  memory, and the layers' totals.
+  memory, the layers' totals, and `gpu_scopes`.
 
 `--flight-script <steps>` flies the window by a list of steps instead of
 the keys and closes it when the last one ends, so a flight can be repeated
@@ -206,7 +216,21 @@ and source tiles, manifests, and epoch indexes from its `sourceStorageUrl`
 (the hub's client config); `GX_EDGE_URL` or `--edge-url` overrides
 `storageUrl` and `--source-storage-url` overrides `sourceStorageUrl`. The
 `--stats-json` file also carries `sections_from_storage`,
-`corrections_applied`, and `hub_requests` (by route). The local cache is a directory under the platform
+`corrections_applied`, and `hub_requests` (by route), and `gpu`: after
+its image the run draws the view 60 more times as it is (`with_gas`) and
+60 times with its gas taken out (`without_gas`), each with the whole
+frame's GPU time and the parts above (`gpu_scopes`), and `image`, the
+same for the frames of the image itself, where the gas pass's lookups are
+made whole (in a still view nothing is rebuilt after them, so their time
+is there and not in `with_gas`);
+`surface_added_ms` is the median surface pass with the gas less the one
+without (what `T_l` and `E_g` cost; `V` is spent with or without gas and
+cannot be told apart), and `added_per_frame_ms` the GPU time per frame of
+everything gas and light add as far as it is timed: the gas pass, its
+rebuilds, the volumes' shares, and `surface_added_ms`. Every time is
+`null` on a device without timestamp queries. `scripts/perf-budget.sh`
+prints it per view and judges it against `gpu_added_ms` of the view in
+`perf/baseline.json` once the owner accepts one. The local cache is a directory under the platform
 cache directory by default; `--cache-dir <path>` moves it,
 `--cache-max-bytes <u64>` limits it (default 20 GB), and `--no-cache` turns
 it off. `--workers <u32>` sets the threads that run modules (default: cores
@@ -267,7 +291,9 @@ matter render tests save their images as `target/tmp/matter-render.png` and
 files. The browser build is not run in CI; it is verified by hand
 (`docs/web.md`). CI also runs the budget test in release
 (`cargo test --release -p renderer --test budget`): frame-thread step at
-4096 cells, refinement rounds, and no shape model, on synthetic worlds
+4096 cells, refinement rounds, and no shape model, on synthetic worlds,
+and the same limits with the two example gas modules as layers over a
+frame with surface tiles, no gas tile finer than level 0 computed
 (`3GIXHub/docs/architecture/rendering.md` section 5.3).
 
 ### Performance budget on a real stack
@@ -280,7 +306,11 @@ Picks the benchmark start by rule from the hub's universe
 (`gx-renderer --print-benchmark-start`, `rendering.md` section 5.1, printed
 in the first line), then runs the benchmark views B1 to B4 headless, each
 with a fresh cache, and checks them against section 5.2 and
-`perf/baseline.json` (`tools/perf-budget`). Exits non-zero on any breach.
+`perf/baseline.json` (`tools/perf-budget`). Each view's line also gives
+the GPU time per frame of gas and light and its parts (`gpu` of
+`--stats-json`, above), judged against the view's `gpu_added_ms` in the
+baseline once the owner accepts one and only reported until then. Exits
+non-zero on any breach.
 Every change that can affect what is drawn or how fast puts its overall line
 in the commit message (`rendering.md` section 6).
 

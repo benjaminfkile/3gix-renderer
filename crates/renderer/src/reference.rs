@@ -132,9 +132,15 @@ use std::sync::Arc;
 
 /// The level `L` of `rendering.md` section 9 item 3: a frame with surface
 /// tiles hides light by the tops its tiles of this level show (or coarser,
-/// where it holds none so fine). Set to 0 in this task, since level-0
-/// tiles are always held; a later task of this wave fixes it by
-/// measurement against the budget of `rendering.md` section 5.
+/// where it holds none so fine).
+///
+/// Fixed at 0 by measurement against `rendering.md` section 5: level-0
+/// tiles are always held (every selection asks for them over the whole
+/// frame), the gas pass that reads the tops is already above its GPU
+/// target of section 5.2 at level 0, and finer tops are not built for
+/// light. Shapes finer than a level-0 quad cast no shadow. The measured
+/// numbers at level 0 are in `plan.md` of the build,
+/// `docs/build/gas-light/plan.md` in the hub.
 pub const LIGHT_LEVEL: u8 = 0;
 
 /// The most the share of a disc ([`visibility`]) is off with the default

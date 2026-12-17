@@ -190,3 +190,36 @@ fn frames_are_timed_on_the_gpu_and_the_cpu() {
     }
     eprintln!("adapter {}: {t:?}", headless.adapter_name());
 }
+
+/// A run of frames times the surface pass apart, and nothing of the gas
+/// in a scene without gas (`render::gpu_timer`, `rendering.md` section
+/// 5.2).
+#[test]
+fn a_run_of_frames_times_the_surface_pass_and_no_gas_without_gas() {
+    use renderer::render::gpu::Exposure;
+    use renderer::render::gpu_timer::Scope;
+    let system = tree_system();
+    let camera = Camera::home(&system);
+    let scene = build_scene(&system, &camera, f64::from(WIDTH) / f64::from(HEIGHT));
+    let mut headless =
+        Headless::new(WIDTH, HEIGHT, None).expect("a wgpu adapter, software is fine");
+    headless.render(&scene, None).unwrap();
+    let r = headless.time_frames(&scene, Exposure::default(), 8);
+    eprintln!("adapter {}: {r:?}", headless.adapter_name());
+    if !r.timed {
+        assert_eq!((r.frames, r.added_per_frame_ms()), (0, None));
+        return;
+    }
+    // Every frame drawn after the reset is read back: the run waits.
+    assert_eq!(r.frames, 8);
+    let surface = r.scope(Scope::Surface);
+    assert_eq!(surface.runs, 8);
+    let ms = surface.p50_ms.expect("timed");
+    assert!(ms > 0.0 && ms <= r.frame_max_ms.unwrap(), "{ms}");
+    for scope in [Scope::Gas, Scope::GasLookups, Scope::VolumeLight] {
+        let t = r.scope(scope);
+        assert_eq!((t.frames, t.runs), (8, 0), "{}", scope.name());
+        assert_eq!(t.per_frame_ms, Some(0.0), "{}", scope.name());
+    }
+    assert_eq!(r.added_per_frame_ms(), Some(0.0));
+}

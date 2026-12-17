@@ -305,6 +305,67 @@ pub struct HeadlessRun {
     pub stay_seconds: f64,
     /// The loop's tuning (`crate::settings`).
     pub tuning: crate::settings::Tuning,
+    /// After the image, draw the scene this many more times to time the
+    /// GPU, then as many again with no gas, for [`HeadlessGpu`]: 0 times
+    /// nothing. `--stats-json` asks for [`GPU_TIMED_FRAMES`].
+    pub gpu_frames: u32,
+}
+
+/// Frames a headless run with `--stats-json` draws after its image to time
+/// the GPU, with the gas and without ([`HeadlessGpu`]).
+pub const GPU_TIMED_FRAMES: u32 = 60;
+
+/// The GPU time of a headless view, for `--stats-json`
+/// (`rendering.md` section 5.2: the GPU time of everything section 9
+/// adds): the scene drawn [`HeadlessRun::gpu_frames`] times as it is,
+/// then as many times with its gas taken out.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct HeadlessGpu {
+    /// The frames of the image itself: the first frames with the scene's
+    /// gas, where the gas pass's lookups are made whole, so their
+    /// rebuild's time is here.
+    pub image: crate::render::gpu_timer::GpuReport,
+    /// The frames as drawn after the image, with nothing to rebuild in a
+    /// still view.
+    pub with_gas: crate::render::gpu_timer::GpuReport,
+    /// The same frames with no gas: no gas pass, no gas lookups, and the
+    /// surfaces lit as under no gas.
+    pub without_gas: crate::render::gpu_timer::GpuReport,
+}
+
+impl HeadlessGpu {
+    /// What the gas adds to the surface pass, milliseconds: the median
+    /// surface pass with the gas less the median without it. This is
+    /// where `T_l` and `E_g` (`rendering.md` section 9 item 4) are spent;
+    /// `V` (item 3) is spent with or without gas and is not in it.
+    pub fn surface_added_ms(&self) -> Option<f64> {
+        use crate::render::gpu_timer::Scope;
+        Some(
+            self.with_gas.scope(Scope::Surface).p50_ms?
+                - self.without_gas.scope(Scope::Surface).p50_ms?,
+        )
+    }
+
+    /// As a JSON object, for `--stats-json`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "image": self.image.to_json(),
+            "with_gas": self.with_gas.to_json(),
+            "without_gas": self.without_gas.to_json(),
+            "surface_added_ms": self.surface_added_ms(),
+            "added_per_frame_ms": self.added_per_frame_ms(),
+        })
+    }
+
+    /// The GPU time per frame of everything `rendering.md` section 9 adds,
+    /// as far as it can be timed: the gas pass, its rebuilds spread over
+    /// the frames they serve, the volumes' shares, and what the gas adds
+    /// to the surface pass ([`HeadlessGpu::surface_added_ms`], taken as 0
+    /// when below 0 from noise). The number `scripts/perf-budget.sh`
+    /// compares with its limit.
+    pub fn added_per_frame_ms(&self) -> Option<f64> {
+        Some(self.with_gas.added_per_frame_ms()? + self.surface_added_ms().unwrap_or(0.0).max(0.0))
+    }
 }
 
 impl HeadlessRun {
@@ -325,6 +386,7 @@ impl HeadlessRun {
             screenshot: None,
             stay_seconds: 0.0,
             tuning: crate::settings::Tuning::default(),
+            gpu_frames: 0,
         }
     }
 
@@ -344,6 +406,11 @@ impl HeadlessRun {
             screenshot: config.screenshot.clone(),
             stay_seconds: config.stay_seconds,
             tuning: config.tuning,
+            gpu_frames: if config.stats_json.is_some() {
+                GPU_TIMED_FRAMES
+            } else {
+                0
+            },
         }
     }
 }
@@ -390,6 +457,9 @@ pub struct HeadlessStats {
     pub cells_requested_ahead: u64,
     /// The far field sprites drawn, in ascending frame id order.
     pub sprites: Vec<SpriteStats>,
+    /// The GPU time of the view, or `None` when not asked for
+    /// ([`HeadlessRun::gpu_frames`]).
+    pub gpu: Option<HeadlessGpu>,
     /// What the renderer held when the frame was drawn
     /// ([`World::memory_report`]).
     #[cfg(feature = "memory-report")]
@@ -527,7 +597,10 @@ impl HeadlessStats {
             "corrections_applied": m.corrections_applied,
             "hub_requests": self.hub_requests,
         });
-        for more in [time, budget, checks, storage] {
+        let gpu = serde_json::json!({
+            "gpu": self.gpu.map(|g| g.to_json()),
+        });
+        for more in [time, budget, checks, storage, gpu] {
             if let (Some(all), serde_json::Value::Object(more)) = (out.as_object_mut(), more) {
                 all.extend(more);
             }
@@ -699,6 +772,18 @@ pub fn render_headless_view(
         image.write_png(path)?;
         tracing::info!(path = %path.display(), "screenshot written");
     }
+    let gpu = (run.gpu_frames > 0).then(|| {
+        let image = headless.gpu_report();
+        let with_gas = headless.time_frames(&scene, exposure, run.gpu_frames);
+        let mut bare = scene.clone();
+        bare.gas.clear();
+        let without_gas = headless.time_frames(&bare, exposure, run.gpu_frames);
+        HeadlessGpu {
+            image,
+            with_gas,
+            without_gas,
+        }
+    });
     // Whether the view was ready is decided at the image, not after a stay.
     let ready = world.ready();
     if let (Some(f), true) = (fetcher.as_deref_mut(), run.stay_seconds > 0.0) {
@@ -743,6 +828,7 @@ pub fn render_headless_view(
                 .unwrap_or_default(),
             cells_requested_ahead: world.cache().requested_ahead(),
             sprites: sprite_stats(&scene, width, height),
+            gpu,
             #[cfg(feature = "memory-report")]
             memory: world.memory_report(),
         },
@@ -1249,6 +1335,7 @@ impl App {
                 }
                 let sample = crate::flight_report::Sample {
                     triangle_sizes,
+                    gpu_scopes: gfx.renderer.gpu_report(),
                     detail_factor: self.world.detail_factor(),
                     build: self.fetcher.build().build_id.clone(),
                     #[cfg(feature = "memory-report")]
