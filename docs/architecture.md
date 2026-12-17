@@ -57,6 +57,8 @@ bytes, and depends on `gx-core` (and natively `gx-module-host`) only.
 | `stream` | Cell selection (a target that asks up to three depths ahead from arrived occupancy, and the drawn selection pruned from it, `rendering.md` 3), the cell cache keyed by hash map, decode and composite, the depth transition rule, the native fetcher driving `directions`, the local cache, and the worker pool | `space-model.md` 2, 5, 7, 8; `matter-format.md` 3.5, 6 |
 | `extract` | The inputs of one drawn cell's Transvoxel extraction, the surface mesh, the extraction worker pool | `rendering.md` 2, 3.3 |
 | `volume` | Gas and plasma as 3D grids, the ray march and its CPU reference | `space-model.md` 2, `matter-format.md` 3.3 |
+| `gas` | Gas tiles held for a frame, the level they are fetched to, the gas field over the frame's tops | `matter-format.md` 14, `rendering.md` 9.2, 9.7 |
+| `reference` | The reference computation of gas and light on the CPU in `f64`: what hides a light, the share of its disc seen, the line through gas, the light at a surface | `rendering.md` 9.1, 9.3, 9.4, 9.8 |
 | `farfield` | Frames too small on screen drawn as point sprites, the transition | `space-model.md` 1 and 2, `matter-format.md` 3.3 |
 | `light` | Emitters from the light escaping each frame's depth-0 cell, point lights, the emission lookup table | `matter-format.md` 3.3 |
 | `world` | Ties stream, extract, volume, light, and farfield together for one frame | |
@@ -769,7 +771,25 @@ has come, written to `--stats-json` and the flight report.
 frame without surface tiles): per band the extinction and scattering at
 a point, each shown layer's absorption, `forward`, and temperature, from
 `gx_core::gas::density_at`, in `f64` and owning its tiles so it can be
-used off the frame thread. Nothing is drawn of the gas yet.
+used off the frame thread. Given the frame's tops
+(`GasField::set_tops`, a `reference::Tops`), the gas is only above the
+base surface and every solid and fluid sheet present, read from the
+finest tiles held at the place. Nothing is drawn of the gas yet.
+
+The reference computation of gas and light (`rendering.md` 9.1, 9.3,
+9.4, and 9.8, module `reference`) runs on the CPU in `f64` and draws
+nothing; later passes are checked against it. A `reference::Scene` holds
+each frame's matter that can hide a light (`reference::Matter`: the
+tops of the tiles of level `reference::LIGHT_LEVEL`, 0 for now, for a
+frame with surface tiles; the level set `occupancy = 0.5` of the solid
+and fluid samples of the depth-0 cell otherwise), each frame's gas
+field, and the lights. `reference::visibility` is the share of a light's
+disc seen (256 points on a sunflower spiral, error at most
+`reference::DISC_ERROR` for a straight edge), `reference::light_irradiance`
+is `E_l = (I / d^2) V T_l`, `reference::march_line` integrates the rule
+of 9.1 along a line (with `M = 0`) by the step rule in the module docs,
+and `reference::surface_irradiance` and `reference::gas_irradiance` give
+the light at a surface point (9.4). The checks are `tests/gas_light.rs`.
 
 Rhythms (`rendering.md` 7.12, `matter-format.md` 13.4, module
 `rhythm`): a sheet mesh keeps its tile's rhythm rates and own and parent

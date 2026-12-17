@@ -17,7 +17,10 @@
 //! radiates at. The density is `gx_core::gas::density_at`, so the rule of
 //! `matter-format.md` 14.3 is evaluated in one place. All in `f64`, and
 //! the field owns what it reads, so it can be used off the frame thread.
-//! It does not know where the solid and fluid matter is.
+//! Given the frame's tops ([`GasField::set_tops`]), the gas is only above
+//! the base surface and above every solid and fluid sheet present
+//! (`matter-format.md` 14.3), read from the finest tiles held at the
+//! place. What the gas does to light is [`crate::reference`].
 
 use gx_core::gas::{self, GasTile, BANDS};
 use gx_core::key::{SurfaceKey, SURFACE_FACES};
@@ -107,6 +110,7 @@ pub struct GasField {
     /// The reference ellipsoid's radius along frame z, meters.
     pub radius_z: f64,
     layers: Vec<LayerTiles>,
+    tops: Option<Arc<crate::reference::Tops>>,
 }
 
 impl GasField {
@@ -118,6 +122,7 @@ impl GasField {
             radius_xy,
             radius_z,
             layers: Vec::new(),
+            tops: None,
         }
     }
 
@@ -154,44 +159,59 @@ impl GasField {
         self.layers.iter().all(|l| l.tiles.is_empty())
     }
 
-    /// Where `p` (frame coordinates, meters) lies over the frame: the
-    /// face, the face coordinates `-1` to `1` of the foot of `p` on the
-    /// reference ellipsoid, and the height of `p` above it along its
-    /// normal. `None` at the origin.
+    /// Where `p` (frame coordinates, meters) lies over the frame
+    /// ([`place`]).
     pub fn place(&self, p: [f64; 3]) -> Option<(u8, f64, f64, f64)> {
-        let (a, c) = (self.radius_xy, self.radius_z);
-        let n = ellipsoid_normal(p, a, c)?;
-        let h = ellipsoid_height(p, a, c);
-        let foot: [f64; 3] = core::array::from_fn(|k| p[k] - h * n[k]);
-        let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-        let mut best: Option<(u8, f64)> = None;
-        for face in 0..SURFACE_FACES {
-            let dn = dot(foot, face_axes(face).0);
-            if best.is_none_or(|(_, b)| dn > b) {
-                best = Some((face, dn));
-            }
-        }
-        let (face, dn) = best?;
-        if dn <= 0.0 {
-            return None;
-        }
-        let (_, u, v) = face_axes(face);
-        let hold = |s: f64| s.clamp(-1.0, 1.0);
-        Some((face, hold(dot(foot, u) / dn), hold(dot(foot, v) / dn), h))
+        place(p, self.radius_xy, self.radius_z)
+    }
+
+    /// Sets what is below the gas (`matter-format.md` 14.3): the gas is
+    /// only above the top `tops` gives at the place, read from the
+    /// finest tile it holds there
+    /// ([`crate::reference::Tops::finest_top`]). Without it, or where it
+    /// holds no tile, the gas tiles alone say where the gas is.
+    pub fn set_tops(&mut self, tops: Arc<crate::reference::Tops>) {
+        self.tops = Some(tops);
+    }
+
+    /// The highest stored height of any tile held, meters above the
+    /// reference ellipsoid: above it there is no gas. `None` when the
+    /// field holds no tile.
+    pub fn highest(&self) -> Option<f64> {
+        let tiles = self.layers.iter().flat_map(|l| l.tiles.values());
+        tiles
+            .filter_map(|t| t.heights.last().map(|&h| f64::from(h)))
+            .reduce(f64::max)
+    }
+
+    /// The smallest gap, meters, between two neighbouring stored heights of
+    /// any tile held: how fast the density can change with height.
+    /// `None` when the field holds no tile.
+    pub fn smallest_gap(&self) -> Option<f64> {
+        let tiles = self.layers.iter().flat_map(|l| l.tiles.values());
+        tiles
+            .flat_map(|t| t.heights.windows(2).map(|w| f64::from(w[1] - w[0])))
+            .reduce(f64::min)
     }
 
     /// The gas at `p` (frame coordinates, meters): for each layer, the
     /// finest tile held at the place, read by `gx_core::gas::density_at`,
     /// and turned into extinction and scattering by
     /// `gx_core::gas::extinction` and `gx_core::gas::scattering`. A layer
-    /// with no tile there, or no gas at `p`, adds nothing.
+    /// with no tile there, or no gas at `p`, adds nothing. At or below the
+    /// frame's top ([`GasField::set_tops`]) there is no gas.
     pub fn sample(&self, p: [f64; 3]) -> GasSample {
         let mut out = GasSample::default();
         let Some((face, s, t, h)) = self.place(p) else {
             return out;
         };
+        if let Some(top) = self.tops.as_ref().and_then(|g| g.finest_top(face, s, t)) {
+            if h <= top {
+                return out;
+            }
+        }
         for l in &self.layers {
-            let Some((tile, i, j)) = finest(&l.tiles, self.frame_id, face, s, t) else {
+            let Some((tile, i, j)) = finest(&l.tiles, self.frame_id, face, s, t, GAS_LEVEL) else {
                 continue;
             };
             let density = gas::density_at(tile, i, j, h);
@@ -218,16 +238,43 @@ impl GasField {
     }
 }
 
-/// The finest tile of `tiles` holding the place at face coordinates
-/// `(s, t)` of `face`, and the place in its grid (`0` to `64` each way).
-fn finest(
-    tiles: &BTreeMap<SurfaceKey, Arc<GasTile>>,
+/// Where `p` (frame coordinates, meters) lies over the ellipsoid of radii
+/// `a` (in the x-y plane) and `c` (along z): the face, the face
+/// coordinates `-1` to `1` of the foot of `p` on the ellipsoid, and the
+/// height of `p` above it along its normal. `None` at the origin.
+pub fn place(p: [f64; 3], a: f64, c: f64) -> Option<(u8, f64, f64, f64)> {
+    let n = ellipsoid_normal(p, a, c)?;
+    let h = ellipsoid_height(p, a, c);
+    let foot: [f64; 3] = core::array::from_fn(|k| p[k] - h * n[k]);
+    let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    let mut best: Option<(u8, f64)> = None;
+    for face in 0..SURFACE_FACES {
+        let dn = dot(foot, face_axes(face).0);
+        if best.is_none_or(|(_, b)| dn > b) {
+            best = Some((face, dn));
+        }
+    }
+    let (face, dn) = best?;
+    if dn <= 0.0 {
+        return None;
+    }
+    let (_, u, v) = face_axes(face);
+    let hold = |s: f64| s.clamp(-1.0, 1.0);
+    Some((face, hold(dot(foot, u) / dn), hold(dot(foot, v) / dn), h))
+}
+
+/// The finest tile of `tiles` at `finest_level` or coarser holding the
+/// place at face coordinates `(s, t)` of `face`, and the place in its grid
+/// (`0` to `64` each way).
+pub(crate) fn finest<T>(
+    tiles: &BTreeMap<SurfaceKey, T>,
     frame_id: u64,
     face: u8,
     s: f64,
     t: f64,
-) -> Option<(&GasTile, f64, f64)> {
-    for level in (0..=GAS_LEVEL).rev() {
+    finest_level: u8,
+) -> Option<(&T, f64, f64)> {
+    for level in (0..=finest_level).rev() {
         let side = 1u64 << level;
         let cell = |c: f64| {
             let g = 0.5 * (c + 1.0) * side as f64;

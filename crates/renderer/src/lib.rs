@@ -47,6 +47,8 @@
 //! - [`farfield`]: far frames drawn as point sprites.
 //! - [`gas`]: gas tiles held for a frame, the level they are fetched to,
 //!   and the gas field they give.
+//! - [`reference`]: the reference computation of gas and light on the
+//!   CPU (`rendering.md` section 9 items 1, 3, 4, and 8).
 //! - [`light`]: lights and emission from hot matter (`matter-format.md`
 //!   section 3.3).
 //! - [`world`]: the matter pipeline from selection to drawable meshes and
@@ -148,6 +150,7 @@ pub mod plan;
 pub mod protocol;
 pub mod read_order;
 pub mod redraw;
+pub mod reference;
 pub mod render;
 pub mod rhythm;
 pub mod seen;
