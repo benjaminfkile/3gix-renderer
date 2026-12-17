@@ -198,6 +198,16 @@ impl GasField {
             .reduce(f64::max)
     }
 
+    /// The lowest stored height of any tile held, meters above the
+    /// reference ellipsoid: below it there is no gas. `None` when the field
+    /// holds no tile.
+    pub fn lowest(&self) -> Option<f64> {
+        let tiles = self.layers.iter().flat_map(|l| l.tiles.values());
+        tiles
+            .filter_map(|t| t.heights.first().map(|&h| f64::from(h)))
+            .reduce(f64::min)
+    }
+
     /// The smallest gap, meters, between two neighbouring stored heights of
     /// any tile held: how fast the density can change with height.
     /// `None` when the field holds no tile.
