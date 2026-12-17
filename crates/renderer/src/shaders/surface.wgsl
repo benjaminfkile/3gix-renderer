@@ -628,6 +628,10 @@ fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
     var whole = eg;
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
+        // A light the frame does not receive (share 0) is skipped.
+        if model.lights[i].w <= 0.0 {
+            continue;
+        }
         let to_light = model.lights[i].xyz - in.rel;
         let d2 = dot(to_light, to_light);
         if d2 <= 0.0 {
@@ -720,6 +724,10 @@ fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
     var e = gas_irradiance(under, n) * exp(-tau);
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
+        // A light the frame does not receive (share 0) is skipped.
+        if model.lights[i].w <= 0.0 {
+            continue;
+        }
         let to_light = model.lights[i].xyz - in.rel;
         let d2 = dot(to_light, to_light);
         if d2 <= 0.0 {
@@ -835,6 +843,10 @@ fn lit_through(
     var color = diffuse / PI * gas_irradiance(under, n) * exp(-depth);
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
+        // A light the frame does not receive (share 0) is skipped.
+        if model.lights[i].w <= 0.0 {
+            continue;
+        }
         let light = globals.lights[i];
         let to_light = model.lights[i].xyz - rel;
         let d2 = dot(to_light, to_light);
@@ -890,6 +902,10 @@ fn shade(in: VsOut) -> vec4<f32> {
     color += in.albedo / PI * gas_irradiance(under, n);
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
+        // A light the frame does not receive (share 0) is skipped.
+        if model.lights[i].w <= 0.0 {
+            continue;
+        }
         let light = globals.lights[i];
         let to_light = model.lights[i].xyz - in.rel;
         let d2 = dot(to_light, to_light);
@@ -930,7 +946,7 @@ const SL_HEADER: u32 = 8u;
 const SL_T_SIDE: u32 = 65u;
 const SL_T_STRIDE: u32 = 50u;
 const SL_E_SIDE: u32 = 65u;
-const SL_E_STRIDE: u32 = 9u;
+const SL_E_STRIDE: u32 = 30u;
 
 // Where a point lies in its frame's surface lookup: ok false when the
 // frame has no shown gas.
@@ -940,11 +956,13 @@ struct UnderGas {
     face: u32,
     g: vec2<f32>,
     h: f32,
-    // The point's normal is turned into frame axes by the model's columns.
+    // The ellipsoid's normal at the point, frame axes. The point's own
+    // normal is turned into frame axes by the model's columns.
+    n0: vec3<f32>,
 };
 
 fn under_gas(rel: vec3<f32>) -> UnderGas {
-    var out = UnderGas(false, 0u, 0u, vec2<f32>(0.0), 0.0);
+    var out = UnderGas(false, 0u, 0u, vec2<f32>(0.0), 0.0, vec3<f32>(0.0, 0.0, 1.0));
     let at = u32(model.morph.z);
     if at == 0u {
         return out;
@@ -956,7 +974,7 @@ fn under_gas(rel: vec3<f32>) -> UnderGas {
     if !place.ok {
         return out;
     }
-    return UnderGas(true, first, place.face, place.g, place.h);
+    return UnderGas(true, first, place.face, place.g, place.h, place.n);
 }
 
 // The grid cell around g on a grid of side per face edge: its lowest
@@ -995,41 +1013,61 @@ fn gas_through(u: UnderGas, i: u32) -> vec3<f32> {
     return exp(-exp(lg)) * globals.params.y;
 }
 
-// The least length of F (W m^-2) the lookup's logarithm is taken of: far
-// below any light a surface shows.
+// The least E_up (W m^-2) the lookup's logarithm is taken of: far below
+// any light a surface shows.
 const E_FLOOR: f32 = 1.0e-20;
 
-// E_g at the point for the unit normal n (root axes): max(0, n . F),
-// with F between the four places around the point (at their coarse tops:
-// a point above the top takes the value at it) as its length and its
-// direction apart: the length's logarithm bilinear, as E_g falls
-// exponentially past the lit side's edge, and the direction as the
-// bilinear sum of the unit directions.
+// The 9 real spherical harmonics to the second order at the unit d.
+fn sh9(d: vec3<f32>) -> array<f32, 9> {
+    return array<f32, 9>(
+        0.282095,
+        0.488603 * d.y,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        1.092548 * d.x * d.y,
+        1.092548 * d.y * d.z,
+        0.315392 * (3.0 * d.z * d.z - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.y * d.y),
+    );
+}
+
+// E_g at the point for the unit normal n (root axes), from the four
+// places around the point (at their coarse tops: a point above the top
+// takes the value at it): E_up, bilinear in its logarithm (E_g falls
+// exponentially past the lit side's edge), times S(n) / S(n0), S the sum
+// of the shape (bilinear) with the spherical harmonics at the normal and
+// at the ellipsoid's normal n0 there: exact for n0, the second order's
+// irradiance for a tilted normal.
 fn gas_irradiance(u: UnderGas, n: vec3<f32>) -> vec3<f32> {
     if !u.ok {
         return vec3<f32>(0.0);
     }
     let nf = vec3<f32>(dot(model.c0.xyz, n), dot(model.c1.xyz, n), dot(model.c2.xyz, n));
     let c = sl_cell(u.g, SL_E_SIDE);
+    let yn = sh9(nf);
+    let y0 = sh9(u.n0);
     var lg = vec3<f32>(0.0);
-    var dir: array<vec3<f32>, 3>;
+    var at_n = vec3<f32>(0.0);
+    var at_0 = vec3<f32>(0.0);
     for (var k = 0u; k < 4u; k++) {
         let ij = vec2<u32>(c.xy) + vec2<u32>(k % 2u, k / 2u);
         let base = u.first + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE
             + (u.face * SL_E_SIDE * SL_E_SIDE + ij.y * SL_E_SIDE + ij.x) * SL_E_STRIDE;
-        let wx = select(1.0 - c.z, c.z, k % 2u == 1u);
-        let wy = select(1.0 - c.w, c.w, k / 2u == 1u);
+        let w = select(1.0 - c.z, c.z, k % 2u == 1u) * select(1.0 - c.w, c.w, k / 2u == 1u);
         for (var b = 0u; b < 3u; b++) {
-            let f = vec3<f32>(surface_light[base + b * 3u], surface_light[base + b * 3u + 1u], surface_light[base + b * 3u + 2u]);
-            let len = length(f);
-            lg[b] += log(max(len, E_FLOOR)) * (wx * wy);
-            dir[b] += f / max(len, E_FLOOR) * (wx * wy);
+            let o = base + b * 10u;
+            lg[b] += log(max(surface_light[o], E_FLOOR)) * w;
+            for (var q = 0u; q < 9u; q++) {
+                let v = surface_light[o + 1u + q] * w;
+                at_n[b] += v * yn[q];
+                at_0[b] += v * y0[q];
+            }
         }
     }
     var e = vec3<f32>(0.0);
     for (var b = 0u; b < 3u; b++) {
-        let d = dir[b] / max(length(dir[b]), 1.0e-30);
-        e[b] = max(exp(lg[b]) * dot(nf, d), 0.0);
+        e[b] = exp(lg[b]) * max(at_n[b], 0.0) / max(at_0[b], 1.0e-6);
     }
     // globals.params.z: the share of the gas's light the tests keep, 1
     // otherwise.

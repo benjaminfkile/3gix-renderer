@@ -582,6 +582,10 @@ fn cs_light_map(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let li = id.x / MAP_SIDE;
     let ix = id.x % MAP_SIDE;
+    // A light the frame does not receive (share 0) is not mapped.
+    if gas.lights[li].w <= 0.0 {
+        return;
+    }
     let b = globals.blockers[gas.counts.y];
     let cf = to_frame(b, b.ball.xyz);
     let r = b.ball.w;
@@ -663,6 +667,11 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
     // camera.
     var e: array<vec4<f32>, 8>;
     for (var li = 0u; li < gas.counts.x; li++) {
+        // A light the frame does not receive (share 0) is skipped.
+        if gas.lights[li].w <= 0.0 {
+            e[li] = vec4<f32>(0.0);
+            continue;
+        }
         let to = gas.lights[li].xyz - p;
         let d2 = dot(to, to);
         let seen = light_seen(li, p);
@@ -714,6 +723,9 @@ fn picture_dir(px: vec2<f32>) -> vec4<f32> {
 // camera (zero) for the lines of the view, a point of a surface for the
 // lines of the surface lookup (cs_surface_gas).
 var<private> line_from: vec3<f32>;
+// How much coarser than the view's march a march's steps are (1 but for
+// the surface lookup's lines, cs_surface_gas).
+var<private> march_coarse: f32 = 1.0;
 
 struct March {
     t: f32,
@@ -853,7 +865,7 @@ fn march_to(m: ptr<function, March>, dir: vec3<f32>, t: f32) {
     let ka = (*m).k;
     let kmax = max(max(max(ka.r, ka.g), ka.b), max(max(b.k.r, b.k.g), b.k.b));
     let crossed = heights_crossed(dir, t0, t);
-    let wanted = max(max(kmax * len / TAU_STEP, STEPS_PER_INTERVAL * crossed), len / gas.size.w);
+    let wanted = max(max(kmax * len / TAU_STEP, STEPS_PER_INTERVAL * crossed), len / gas.size.w) / march_coarse;
     let n = u32(clamp(ceil(wanted), 1.0, f32(SUB_MAX)));
     for (var i = 1u; i < n; i++) {
         let ti = t0 + len * f32(i) / f32(n);
@@ -1181,19 +1193,30 @@ fn cs_march_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
 // grid), the height of the coarse top h0 and the height h1 above it, and
 // per light the logarithm of the optical depth per band toward the light
 // at h0 and at h1 (SL_T_STRIDE values). Then, per place of an even grid
-// of SL_E_SIDE per face edge, the vector F = integral over the directions
-// w above the ellipsoid's plane of L_g(w) w dw per band, frame axes (9
-// values): E_g = max(0, n . F).
+// of SL_E_SIDE per face edge, per band (SL_E_STRIDE values): E_up, the
+// gas's light on a surface facing the ellipsoid's normal there (exact up
+// to the directions marched), and the gas's radiance over directions as
+// spherical harmonics to the second order, in the irradiance form (each
+// order times its cosine lobe's factor, frame axes) and divided by E_up
+// (9 values): the shape. A surface with normal n takes
+// E_up S(n) / S(n0), S the shape's sum at n and at the ellipsoid's normal
+// n0 (shaders/surface.wgsl, gas_irradiance).
 const SL_HEADER: u32 = 8u;
 const SL_T_SIDE: u32 = 65u;
 const SL_T_STRIDE: u32 = 50u;
 const SL_E_SIDE: u32 = 65u;
-const SL_E_STRIDE: u32 = 9u;
-// The directions of one place's F: SL_RINGS even steps of the cosine to
-// the normal times SL_TURNS around it (one invocation each).
-const SL_RINGS: u32 = 8u;
-const SL_TURNS: u32 = 8u;
-const SL_SLICES: u32 = 32u;
+const SL_E_STRIDE: u32 = 30u;
+// The directions of one place (one invocation each): SL_UP even steps of
+// the cosine to the normal above the ellipsoid's plane and SL_DOWN below
+// it, times SL_TURNS around it.
+const SL_UP: u32 = 4u;
+const SL_DOWN: u32 = 1u;
+const SL_TURNS: u32 = 6u;
+const SL_LINES: u32 = 32u;
+// The spans of a line, and how much coarser its steps are than the view's
+// march (march_coarse): the result is an integral over directions.
+const SL_SLICES: u32 = 24u;
+const SL_COARSE: f32 = 8.0;
 
 @group(1) @binding(23) var<storage, read_write> surface_light: array<f32>;
 
@@ -1245,7 +1268,8 @@ fn cs_surface_depth(@builtin(global_invocation_id) id: vec3<u32>) {
         let rel = sl_rel(fp[0]);
         for (var li = 0u; li < 8u; li++) {
             var lg = vec3<f32>(log(TAU_MAX));
-            if li < gas.counts.x {
+            // A light the frame does not receive (share 0): none.
+            if li < gas.counts.x && gas.lights[li].w > 0.0 {
                 let to = gas.lights[li].xyz - rel;
                 let tau = table_depth(at, to * inverseSqrt(max(dot(to, to), 1.0e-30)));
                 lg = log(tau + vec3<f32>(TAU_FLOOR));
@@ -1258,37 +1282,172 @@ fn cs_surface_depth(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-var<workgroup> sl_flux: array<mat3x3<f32>, 64>;
+// The places of the E grid in the order they are made: first the even
+// places (both indices even: a grid of SL_E_EVEN per face edge), then the
+// others, which read them (sl_mean). The face and the indices (i, j).
+const SL_E_EVEN: u32 = (SL_E_SIDE + 1u) / 2u;
+fn sl_order(order: u32) -> vec3<u32> {
+    let even = SL_E_EVEN * SL_E_EVEN;
+    if order < 6u * even {
+        let r = order % even;
+        return vec3<u32>(order / even, 2u * (r % SL_E_EVEN), 2u * (r / SL_E_EVEN));
+    }
+    let q = order - 6u * even;
+    let per = SL_E_SIDE * SL_E_SIDE - even;
+    let r = q % per;
+    // Rows of even j hold SL_E_EVEN - 1 others (odd i); rows of odd j all.
+    let in_even = SL_E_EVEN * (SL_E_EVEN - 1u);
+    if r < in_even {
+        return vec3<u32>(q / per, 2u * (r % (SL_E_EVEN - 1u)) + 1u, 2u * (r / (SL_E_EVEN - 1u)));
+    }
+    let r2 = r - in_even;
+    return vec3<u32>(q / per, r2 % SL_E_SIDE, 2u * (r2 / SL_E_SIDE) + 1u);
+}
 
-// F at one place of the E grid (one workgroup), each invocation marching
-// one direction w from the place at its coarse top out of the ball around
-// the gas (render::gas_pass, "Surfaces under gas"): directions spaced
-// evenly in the cosine to the ellipsoid's normal (even in solid angle)
-// and around it, so F = (2 pi / count) sum of L_g(w) w.
-@compute @workgroup_size(64, 1, 1)
+// The most E_up may change across two places of the even grid, as the
+// ratio's logarithm, for the place between them to be their mean.
+const SL_SMOOTH: f32 = 0.2;
+
+struct SlMean {
+    ok: bool,
+    v: array<f32, 30>,
+}
+var<workgroup> sl_between: SlMean;
+
+// The mean of the even places around (i, j) on face (two along a row or
+// a column, four at a cell's middle), and whether E_up changes across
+// them by less than SL_SMOOTH in every band.
+fn sl_mean(face: u32, i: u32, j: u32) -> SlMean {
+    var out: SlMean;
+    out.ok = true;
+    var places: array<vec2<u32>, 4>;
+    var count = 2u;
+    if i % 2u == 1u && j % 2u == 1u {
+        places = array<vec2<u32>, 4>(vec2<u32>(i - 1u, j - 1u), vec2<u32>(i + 1u, j - 1u), vec2<u32>(i - 1u, j + 1u), vec2<u32>(i + 1u, j + 1u));
+        count = 4u;
+    } else if i % 2u == 1u {
+        places[0] = vec2<u32>(i - 1u, j);
+        places[1] = vec2<u32>(i + 1u, j);
+    } else {
+        places[0] = vec2<u32>(i, j - 1u);
+        places[1] = vec2<u32>(i, j + 1u);
+    }
+    let start = sl_first() + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE;
+    var lo = vec3<f32>(3.0e38);
+    var hi = vec3<f32>(-3.0e38);
+    for (var c = 0u; c < count; c++) {
+        let base = start + (face * SL_E_SIDE * SL_E_SIDE + places[c].y * SL_E_SIDE + places[c].x) * SL_E_STRIDE;
+        for (var b = 0u; b < 3u; b++) {
+            let lg = log(max(surface_light[base + b * 10u], 1.0e-20));
+            lo[b] = min(lo[b], lg);
+            hi[b] = max(hi[b], lg);
+            out.v[b * 10u] += lg / f32(count);
+            for (var q = 1u; q < 10u; q++) {
+                out.v[b * 10u + q] += surface_light[base + b * 10u + q] / f32(count);
+            }
+        }
+    }
+    for (var b = 0u; b < 3u; b++) {
+        out.ok = out.ok && hi[b] - lo[b] < SL_SMOOTH;
+        out.v[b * 10u] = exp(out.v[b * 10u]);
+    }
+    return out;
+}
+
+// Per invocation of cs_surface_gas: its direction's radiance per band
+// times the 9 spherical harmonics (27 values) and its share of E_up (3).
+var<workgroup> sl_sum: array<array<f32, 30>, SL_LINES>;
+
+// The 9 real spherical harmonics to the second order at the unit d.
+fn sh9(d: vec3<f32>) -> array<f32, 9> {
+    return array<f32, 9>(
+        0.282095,
+        0.488603 * d.y,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        1.092548 * d.x * d.y,
+        1.092548 * d.y * d.z,
+        0.315392 * (3.0 * d.z * d.z - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.y * d.y),
+    );
+}
+
+// Where the line from the frame point q along the unit d (frame axes)
+// meets the reference ellipsoid raised by the lowest top (gas.depth.y)
+// going in: a line that goes down from a surface ends at the lowest top,
+// and does not cross the body to its far side. 3e38 where it does not.
+fn sl_ground(q: vec3<f32>, d: vec3<f32>) -> f32 {
+    let a = gas.shape.x + gas.depth.y;
+    let k = a / (gas.shape.y + gas.depth.y);
+    let qs = vec3<f32>(q.xy, q.z * k);
+    let ds = vec3<f32>(d.xy, d.z * k);
+    let aa = dot(ds, ds);
+    let hb = dot(qs, ds);
+    let cc = dot(qs, qs) - a * a;
+    let root2 = hb * hb - aa * cc;
+    if hb >= 0.0 || root2 < 0.0 {
+        return 3.0e38;
+    }
+    return max((-hb - sqrt(root2)) / aa, 0.0);
+}
+
+// One place of the E grid (one workgroup), each invocation marching one
+// direction w from the place at its coarse top to where it leaves the
+// ball around the gas or meets the lowest top (render::gas_pass, "Surfaces
+// under gas"): directions spaced evenly in the cosine to the ellipsoid's
+// normal (even in solid angle) above and below its plane, and around it.
+@compute @workgroup_size(SL_LINES, 1, 1)
 fn cs_surface_gas(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) k: u32) {
     // gas.depth.w: the first place of the part made this frame.
-    let point = wg.x + u32(gas.depth.w);
-    if point >= 6u * SL_E_SIDE * SL_E_SIDE {
+    let order = wg.x + u32(gas.depth.w);
+    if order >= 6u * SL_E_SIDE * SL_E_SIDE {
         return;
     }
-    let face = point / (SL_E_SIDE * SL_E_SIDE);
-    let ij = point % (SL_E_SIDE * SL_E_SIDE);
+    let at = sl_order(order);
+    let face = at.x;
+    let ij = at.z * SL_E_SIDE + at.y;
+    let point = face * SL_E_SIDE * SL_E_SIDE + ij;
+    // A place between the even places: their mean (E_up's logarithm, the
+    // shape) where they differ by less than SL_SMOOTH in every band,
+    // marched otherwise.
+    if order >= 6u * SL_E_EVEN * SL_E_EVEN {
+        if k == 0u {
+            sl_between = sl_mean(face, at.y, at.z);
+        }
+        let mean = workgroupUniformLoad(&sl_between);
+        if mean.ok {
+            if k < 30u {
+                surface_light[sl_first() + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE + point * SL_E_STRIDE + k] = mean.v[k];
+            }
+            return;
+        }
+    }
     let g = vec2<f32>(f32(ij % SL_E_SIDE), f32(ij / SL_E_SIDE)) * (64.0 / f32(SL_E_SIDE - 1u));
     let st = g / 32.0 - vec2<f32>(1.0);
     let h0 = sl_top(face, g);
     let fp = face_point(face, st.x, st.y, h0);
     let n = fp[1];
     let e = across_dir(n);
-    let up = (f32(k / SL_TURNS) + 0.5) / f32(SL_RINGS);
-    let side = sqrt(max(1.0 - up * up, 0.0));
+    let ring = k / SL_TURNS;
+    var c = 0.0;
+    var weight = 0.0;
+    if ring < SL_UP {
+        c = (f32(ring) + 0.5) / f32(SL_UP);
+        weight = 6.28318530718 / f32(SL_UP * SL_TURNS);
+    } else {
+        c = -(f32(ring - SL_UP) + 0.5) / f32(SL_DOWN);
+        weight = 6.28318530718 / f32(SL_DOWN * SL_TURNS);
+    }
+    let side = sqrt(max(1.0 - c * c, 0.0));
     let phi = 6.28318530718 * (f32(k % SL_TURNS) + 0.5) / f32(SL_TURNS);
-    let wf = e[0] * (side * cos(phi)) + e[1] * (side * sin(phi)) + n * up;
+    let wf = e[0] * (side * cos(phi)) + e[1] * (side * sin(phi)) + n * c;
     let w = wf.x * gas.ax.xyz + wf.y * gas.ay.xyz + wf.z * gas.az.xyz;
     line_from = sl_rel(fp[0]);
-    let len = max(ball_span(line_from, w).y, 0.0);
+    march_coarse = SL_COARSE;
+    let len = min(max(ball_span(line_from, w).y, 0.0), sl_ground(fp[0], wf));
     var light = vec3<f32>(0.0);
-    if len > 0.0 {
+    if len > 0.0 && k < (SL_UP + SL_DOWN) * SL_TURNS {
         var m = march_start(w, 0.0);
         for (var i = 1u; i <= SL_SLICES; i++) {
             if max(max(m.tv.r, m.tv.g), m.tv.b) <= TV_DONE {
@@ -1297,21 +1456,35 @@ fn cs_surface_gas(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             let x = f32(i) / f32(SL_SLICES);
             march_to(&m, w, len * x * x);
         }
-        light = min(m.light, vec3<f32>(RADIANCE_MAX));
+        light = min(m.light, vec3<f32>(RADIANCE_MAX)) * weight;
     }
-    sl_flux[k] = mat3x3<f32>(wf * light.r, wf * light.g, wf * light.b);
+    let y = sh9(wf);
+    for (var b = 0u; b < 3u; b++) {
+        for (var q = 0u; q < 9u; q++) {
+            sl_sum[k][b * 9u + q] = light[b] * y[q];
+        }
+        sl_sum[k][27u + b] = light[b] * max(c, 0.0);
+    }
+    workgroupBarrier();
+    // Summed by 30 invocations, one value each.
+    if k < 30u {
+        var total = 0.0;
+        for (var i = 0u; i < SL_LINES; i++) {
+            total += sl_sum[i][k];
+        }
+        sl_sum[0][k] = total;
+    }
     workgroupBarrier();
     if k == 0u {
-        var sum = mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-        for (var i = 0u; i < SL_RINGS * SL_TURNS; i++) {
-            sum += sl_flux[i];
-        }
-        let weight = 6.28318530718 / f32(SL_RINGS * SL_TURNS);
         let base = sl_first() + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE + point * SL_E_STRIDE;
+        // The cosine lobe's factor per order: pi, 2 pi / 3, pi / 4.
+        let lobe = array<f32, 9>(3.14159265, 2.0943951, 2.0943951, 2.0943951, 0.78539816, 0.78539816, 0.78539816, 0.78539816, 0.78539816);
         for (var b = 0u; b < 3u; b++) {
-            surface_light[base + b * 3u] = sum[b].x * weight;
-            surface_light[base + b * 3u + 1u] = sum[b].y * weight;
-            surface_light[base + b * 3u + 2u] = sum[b].z * weight;
+            let up = sl_sum[0][27u + b];
+            surface_light[base + b * 10u] = up;
+            for (var q = 0u; q < 9u; q++) {
+                surface_light[base + b * 10u + 1u + q] = lobe[q] * sl_sum[0][b * 9u + q] / max(up, 1.0e-30);
+            }
         }
     }
 }

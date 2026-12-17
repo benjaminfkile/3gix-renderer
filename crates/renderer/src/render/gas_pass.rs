@@ -230,46 +230,50 @@
 //!   same values to 0.3 percent near the edge of the lit side: the grid
 //!   adds nothing measurable there.
 //! - `E_g`: over the same grid ([`SL_E_SIDE`] per face edge), at the
-//!   coarse top, `F = integral over the half space above the ellipsoid's
-//!   plane of L_g(w) w dw` per band, from [`SL_DIRECTIONS`] lines marched
-//!   by the gas pass's own march (even in solid angle) out of the ball
-//!   around the gas; a point reads `E_g = max(0, n . F)`, with `F` between
-//!   the four places around it as its length (the logarithm bilinear:
-//!   `E_g` falls exponentially past the edge of the lit side, where read
-//!   linearly it carried light into the dark, 60 percent at 95 degrees)
-//!   and its direction (the bilinear sum of the unit directions), 36
-//!   values a place. A point above the coarse top takes the value at the
-//!   top. The surface adds `(albedo / pi) E_g`; a sheet's top, and what is
-//!   below a sheet, take it through the sheet's `T` along the normal; the
-//!   mirror term does not reflect the gas.
+//!   coarse top, per band: `E_up`, the gas's light on a surface facing the
+//!   ellipsoid's normal `n0` there, and the gas's radiance over directions
+//!   as spherical harmonics to the second order in the irradiance form
+//!   (each order times its cosine lobe's factor), divided by `E_up`: the
+//!   shape (30 values a place). From [`SL_DIRECTIONS`] lines marched by
+//!   the gas pass's own march, its steps 8 times coarser (`SL_COARSE`,
+//!   24 spans: an integral over directions does not need the view's
+//!   steps), evenly in the cosine to `n0` above its plane (4 rings) and
+//!   below it (1 ring, ending at the lowest top: a line down does not
+//!   cross the body), 6 around it; 32, one group of the GPU's threads (36
+//!   cost as much as 64). A point reads `E_up` bilinear in its logarithm
+//!   (`E_g` falls exponentially past the edge of the lit side) and the
+//!   shape bilinearly, and takes `E_up S(n) / S(n0)`, `S` the shape's sum
+//!   at its own normal and at `n0`: exact for `n0`, the second order's
+//!   irradiance for a tilted normal (where `max(0, n . F)` lost 5 to 27
+//!   percent at 15 degrees away from the light and up to all of it at
+//!   30). A point above the coarse top takes the value at the top. The
+//!   surface adds `(albedo / pi) E_g`; a sheet's top, and what is below a
+//!   sheet, take it through the sheet's `T` along the normal; the mirror
+//!   term does not reflect the gas.
 //!
-//!   The vector form is exact for the ellipsoid's normal up to the
-//!   directions marched. For a tilted normal it counts the directions
-//!   below the normal's own plane (but above the ellipsoid's) with a
-//!   negative weight, and leaves out those above the normal's plane but
-//!   below the ellipsoid's; measured by the reference alone
-//!   (`tests/gas_tiles_drawn.rs`,
-//!   `the_vector_form_of_e_g_for_a_tilted_normal`, run with `--ignored`).
+//!   The places are made in two passes: the even ones (both indices even,
+//!   a grid of 33 per face edge), then the others, each the mean of the
+//!   even places around it (`E_up`'s logarithm, the shape) where `E_up`
+//!   changes across them by less than `SL_SMOOTH` (0.2 as the ratio's
+//!   logarithm) in every band, marched otherwise: only where `E_g` bends,
+//!   near the edge of a lit side, is the finer grid marched.
 //!
-//! Made whole when the optical depth table or the clearance map is made
-//! whole, or the frame's segment moved; when the clearance map is made new
-//! a part at a time (a light turned [`GRID_TURN`] as seen from the frame),
-//! the lookup is made again a part at a time too, [`SL_E_PART`] places of
-//! the gas's light grid a frame (the light grid with the first part), into
-//! a staging buffer of one segment, while the old lookup serves; copied
-//! into the segment when complete.
+//! Always made a part at a time, [`SL_E_PART`] places of the gas's light
+//! grid a frame (a part does not cross from the even places to the
+//! others), into a staging buffer of one segment: the light grid, made
+//! with the first part, is copied into the segment then; the gas's light
+//! when complete, the old one serving meanwhile; the first time surfaces
+//! go without `E_g` until it is in (34 renders, 68 frames, on the frames
+//! measured). Begun again from its first part when the optical depth table
+//! or the clearance map is made whole or the segment moved; when the
+//! clearance map is made new a part at a time (a light turned
+//! [`GRID_TURN`] as seen from the frame), begun when the one being made
+//! is done.
 //!
 //! Measured against the reference (`tests/gas_tiles_drawn.rs`,
-//! `surfaces_under_the_gas_match_the_reference`, the example gases, the
-//! surface seen from above the gas, the three groups the gas views are
-//! judged in): the lights' light within 1.4 percent, the gas's light
-//! within 2.8 percent near the edge of the lit side and 1.8 percent past
-//! it.
-//!
-//! Work: `cs_surface_depth` `6 x 65 x 65` invocations of `16 L` table
-//! lookups; `cs_surface_gas` `6 x 65 x 65 x 64` lines of the gas pass's
-//! march, each up to [`SLICES`] spans: about 160 ms of GPU time whole on
-//! the machine measured, so made whole only with the table or the map.
+//! `surfaces_under_the_gas_match_the_reference` and
+//! `the_gas_light_on_a_tilted_surface_matches_the_reference`, the example
+//! gases, the three groups the gas views are judged in).
 
 use super::scene::{GasDraw, Scene};
 use crate::blockers::FrameShade;
@@ -317,16 +321,18 @@ pub const SL_T_STRIDE: u32 = 2 + 6 * crate::light::MAX_LIGHTS as u32;
 /// (`SL_E_SIDE`): the light grid's own. 33 leaves 10 to 16 percent past
 /// the edge of the lit side, where `E_g` bends faster than its spacing.
 pub const SL_E_SIDE: u32 = 65;
-/// Places of the gas's light grid made in one frame while a surface lookup
-/// is made again (module docs, "Surfaces under gas"): about 1 ms of GPU
-/// time on the machine measured (an Apple M4; 128 measured 2 ms).
-pub const SL_E_PART: u32 = 64;
-/// Values per place of the gas's light grid (`SL_E_STRIDE`): `F` per band.
-pub const SL_E_STRIDE: u32 = 9;
+/// Places of the gas's light grid made in one frame (module docs,
+/// "Surfaces under gas"): under 1 ms of GPU time on the machine measured
+/// (an Apple M4), a whole lookup in 66 frames.
+pub const SL_E_PART: u32 = 384;
+/// Values per place of the gas's light grid (`SL_E_STRIDE`): per band
+/// `E_up` and the 9 values of the shape (module docs, "Surfaces under
+/// gas").
+pub const SL_E_STRIDE: u32 = 30;
 /// Values of the header of a frame's surface lookup (`SL_HEADER`).
 pub const SL_HEADER: u32 = 8;
-/// Directions marched per place of the gas's light grid (`SL_RINGS x
-/// SL_TURNS` in `shaders/gas.wgsl`).
+/// Directions marched per place of the gas's light grid (`(SL_UP +
+/// SL_DOWN) x SL_TURNS` in `shaders/gas.wgsl`).
 pub const SL_DIRECTIONS: u32 = 64;
 /// Values of one frame's segment of the surface lookup.
 pub const SURFACE_SEGMENT: u32 =
@@ -610,6 +616,8 @@ struct FrameGas {
     /// when done (the clearance map was made new meanwhile).
     surface_next: Option<u32>,
     surface_again: bool,
+    /// The segment the lookup being made is for.
+    surface_making: Option<u32>,
     /// Where the surface lookup is made before it is copied into the
     /// frame's segment (one segment's size, made with the first lookup).
     staging: Option<wgpu::Buffer>,
@@ -960,6 +968,7 @@ impl GasPass {
                         surface_for: None,
                         surface_next: None,
                         surface_again: false,
+                        surface_making: None,
                         staging: None,
                     },
                 );
@@ -1155,26 +1164,35 @@ impl GasPass {
                 bytemuck::cast_slice(&header),
             );
             let total = 6 * SL_E_SIDE * SL_E_SIDE;
-            let whole = remade || lookup_whole || f.surface_for != Some(first);
-            if whole {
-                f.surface_next = None;
+            // Begun again from its first part when the table or the map was
+            // made whole or the segment moved (what was being made no
+            // longer holds); when the map was made new a part at a time,
+            // begun when the one being made is done.
+            let moved = f.surface_for != Some(first) && f.surface_making != Some(first);
+            if remade || lookup_whole || moved {
+                f.surface_next = Some(0);
+                f.surface_making = Some(first);
                 f.surface_again = false;
             } else if lookup_stale {
                 if f.surface_next.is_some() {
                     f.surface_again = true;
                 } else {
                     f.surface_next = Some(0);
+                    f.surface_making = Some(first);
                 }
             }
-            // The places of the gas's light grid made this frame: all of
-            // them, or the next SL_E_PART while the old lookup serves. Made
-            // into the frame's staging buffer, copied into its segment when
-            // complete.
-            let part = if whole {
-                Some((0, total))
-            } else {
-                f.surface_next.map(|p| (p, (p + SL_E_PART).min(total)))
-            };
+            // The places of the gas's light grid made this frame, the next
+            // SL_E_PART, into the frame's staging buffer: the light grid,
+            // made with the first part, is copied into the segment then;
+            // the gas's light when complete, the old one serving (none,
+            // the first time: surfaces go without E_g until then).
+            // A part does not cross from the even places to the others,
+            // which read them.
+            let even = 6 * SL_E_SIDE.div_ceil(2) * SL_E_SIDE.div_ceil(2);
+            let part = f.surface_next.map(|p| {
+                let end = if p < even { even } else { total };
+                (p, (p + SL_E_PART).min(end))
+            });
             if let Some((from, to)) = part {
                 let staging = f.staging.get_or_insert_with(|| {
                     device.create_buffer(&wgpu::BufferDescriptor {
@@ -1235,17 +1253,28 @@ impl GasPass {
                 pass.set_bind_group(1, &e1, &[]);
                 pass.dispatch_workgroups(to - from, 1, 1);
                 drop(pass);
-                if to >= total {
+                let light_grid = 6 * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE;
+                if from == 0 {
                     encoder.copy_buffer_to_buffer(
                         staging,
                         4 * u64::from(SL_HEADER),
                         &self.surface,
                         4 * u64::from(first + SL_HEADER),
-                        4 * u64::from(SURFACE_SEGMENT - SL_HEADER),
+                        4 * u64::from(light_grid),
+                    );
+                }
+                if to >= total {
+                    encoder.copy_buffer_to_buffer(
+                        staging,
+                        4 * u64::from(SL_HEADER + light_grid),
+                        &self.surface,
+                        4 * u64::from(first + SL_HEADER + light_grid),
+                        4 * u64::from(SURFACE_SEGMENT - SL_HEADER - light_grid),
                     );
                     f.surface_for = Some(first);
                     self.lookups_made += 1;
                     f.surface_next = f.surface_again.then_some(0);
+                    f.surface_making = f.surface_again.then_some(first);
                     f.surface_again = false;
                 } else {
                     f.surface_next = Some(to);

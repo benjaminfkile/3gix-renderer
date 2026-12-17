@@ -33,6 +33,8 @@ const BODY: u64 = 4;
 const LIGHT_FRAME: u64 = 9;
 /// The frame of a second ball of matter ([`Body::other`]).
 const OTHER: u64 = 5;
+/// The frame of the first of [`Second`]'s lights (the next ones follow).
+const SECOND_FRAME: u64 = 10;
 /// Pixels a side.
 const SIZE: u32 = 96;
 /// Vertical field of view, radians.
@@ -248,6 +250,24 @@ struct Drawn {
 }
 
 fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
+    build_with(body, view, with_gas, &[])
+}
+
+/// A second light, as R8 gives a reflected light (`light::choose_frame_lights`):
+/// its own direction and distance from the camera, disc radius, and
+/// intensity, and the share of it the body's frame receives
+/// (`Scene::light_shares`; the reference is given the intensity times the
+/// share).
+struct Second {
+    dir: V3,
+    distance: f64,
+    radius: f64,
+    intensity: [f64; 3],
+    share: f32,
+}
+
+/// [`build`], with `second` as the scene's further lights (up to seven).
+fn build_with(body: &Body, view: &View, with_gas: bool, second: &[Second]) -> Drawn {
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mut t = Tops::new(BODY, RADIUS, body.radius_z);
     let faces: [Option<Vec<f32>>; 6] = core::array::from_fn(|f| Some(grid(body.top, f as u8)));
@@ -262,6 +282,13 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
     let l32 = light.map(|v| v as f32);
     let mut lights = [[0.0; 3]; MAX_LIGHTS];
     lights[0] = l32;
+    let more: Vec<V3> = second
+        .iter()
+        .map(|l| l.dir.map(|v| v * l.distance))
+        .collect();
+    for (slot, p) in lights.iter_mut().skip(1).zip(&more) {
+        *slot = p.map(|v| v as f32);
+    }
     let placed = Placed {
         matter: Arc::new(CoarseMatter::tops(BODY, RADIUS, body.radius_z, &faces).unwrap()),
         origin: view.center,
@@ -272,7 +299,7 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
         center: view.center,
         radius: RADIUS * 1.1,
         rotation: identity,
-        lights: vec![light],
+        lights: std::iter::once(light).chain(more.iter().copied()).collect(),
     };
     let mut matter = vec![placed];
     if let Some((from, radius)) = body.other {
@@ -283,7 +310,19 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
             rotation: identity,
         });
     }
-    let shade = choose(&matter, &[lit], &[LIGHT_FRAME], &[LIGHT_RADIUS]);
+    let frames: Vec<u64> = (0..=second.len() as u64)
+        .map(|n| {
+            if n == 0 {
+                LIGHT_FRAME
+            } else {
+                SECOND_FRAME + n - 1
+            }
+        })
+        .collect();
+    let radii: Vec<f64> = std::iter::once(LIGHT_RADIUS)
+        .chain(second.iter().map(|l| l.radius))
+        .collect();
+    let shade = choose(&matter, &[lit], &frames, &radii);
     let f = field(body, &tops);
     let gas = if with_gas && !body.layers.is_empty() {
         vec![GasDraw {
@@ -319,14 +358,29 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
                 field: f,
             }]
         },
-        lights: vec![Light {
+        lights: std::iter::once(Light {
             position: light,
             radius: LIGHT_RADIUS,
             intensity: INTENSITY,
-        }],
+        })
+        .chain(second.iter().zip(&more).map(|(l, &p)| Light {
+            position: p,
+            radius: l.radius,
+            intensity: l.intensity.map(|v| v * f64::from(l.share)),
+        }))
+        .collect(),
     };
+    let mut light_shares = std::collections::BTreeMap::new();
+    if !second.is_empty() {
+        let mut shares = [0.0f32; MAX_LIGHTS];
+        shares[0] = 1.0;
+        for (slot, l) in shares.iter_mut().skip(1).zip(second) {
+            *slot = l.share;
+        }
+        light_shares.insert(BODY, shares);
+    }
     let scene = Scene {
-        light_shares: Default::default(),
+        light_shares,
         mesh_mode: MeshMode::Surfaces,
         markers: Vec::new(),
         lines: Vec::new(),
@@ -340,11 +394,23 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
         tiles: Vec::new(),
         volumes: Vec::new(),
         sprites: Vec::new(),
-        lights: vec![PointLight {
+        lights: std::iter::once(PointLight {
             frame_id: LIGHT_FRAME,
             position: l32,
             intensity: INTENSITY.map(|v| v as f32),
-        }],
+        })
+        .chain(
+            second
+                .iter()
+                .zip(&more)
+                .zip(1u64..)
+                .map(|((l, p), n)| PointLight {
+                    frame_id: SECOND_FRAME + n - 1,
+                    position: p.map(|v| v as f32),
+                    intensity: l.intensity.map(|v| v as f32),
+                }),
+        )
+        .collect(),
         view_rotation,
         near: 1.0,
         fov_y: FOV,
@@ -400,6 +466,20 @@ fn on_the_edge(d: &Drawn, forward: V3, i: u32, j: u32, quality: Quality) -> bool
     hits.iter().any(|&h| h) && !hits.iter().all(|&h| h)
 }
 
+/// Renders `scene` until the gas pass asks for no more frames (its
+/// clearance map and surface lookup are made a part a frame), so a
+/// picture read after it is of what is made whole.
+fn settled(gpu: &mut Headless, scene: &Scene) {
+    gpu.render(scene, None).unwrap();
+    for _ in 0..4000 {
+        if !gpu.gas_pending() {
+            break;
+        }
+        gpu.render(scene, None).unwrap();
+    }
+    assert!(!gpu.gas_pending(), "the gas pass's parts are done");
+}
+
 /// Draws `body` from `view` with its gas drawn and not and compares every
 /// `stride`-th pixel with the reference, but for the pixels the edge of
 /// the matter crosses ([`on_the_edge`]).
@@ -415,22 +495,34 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
 
 /// [`compare`] at the pixels `pixels`.
 fn compare_at(name: &str, body: &Body, view: &View, pixels: &[(u32, u32)]) -> Compared {
+    compare_with(name, body, view, pixels, &[])
+}
+
+/// [`compare_at`] with a second light ([`build_with`]).
+fn compare_with(
+    name: &str,
+    body: &Body,
+    view: &View,
+    pixels: &[(u32, u32)],
+    second: &[Second],
+) -> Compared {
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
-    let with = build(body, view, true);
+    let with = build_with(body, view, true, second);
     // The picture behind: the surfaces lit under the gas as they are
     // drawn with it (section 9 item 4), the gas itself not drawn.
     gpu.set_gas_drawn(false);
-    gpu.render(&with.scene, None).unwrap();
+    settled(&mut gpu, &with.scene);
     let behind = gpu.read_radiance().unwrap();
     gpu.set_gas_drawn(true);
     gpu.render(&with.scene, None).unwrap();
     assert_eq!(gpu.stats().gas, usize::from(!body.layers.is_empty()));
     eprintln!("{name}: {:?}", gpu.stats().gas_work);
     let drawn = gpu.read_radiance().unwrap();
-    let quality = Quality {
-        step_scale: 1.0,
-        disc_points: 64,
-    };
+    // The reference's own disc points (`reference::DISC_ERROR`): with 64
+    // the share of the disc is off by up to 0.03, and across another
+    // frame's partly hidden band that alone moved a pixel's reference by
+    // 0.05 of the scale.
+    let quality = Quality::default();
     let mut out = Compared {
         worst: 0.0,
         compared: 0,
@@ -502,6 +594,36 @@ fn ball() -> Body {
         layers: vec![0, 1],
         other: None,
     }
+}
+
+/// Two lights of different disc radii and intensities (the second as R8
+/// gives a reflected light: a share of it, its own disc radius), from
+/// outside through the rim on the side the first light does not reach
+/// (the body hides it): the second alone lights the gas there.
+#[test]
+fn a_second_light_alone_lights_the_rim_and_matches_the_reference() {
+    let center = [0.0, 0.0, -3.0 * RADIUS];
+    let rim = [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS];
+    let view = View {
+        center,
+        forward: rim,
+        light: norm([-1.0, 0.1, 0.3]),
+    };
+    let second = Second {
+        dir: norm([1.0, 0.1, -3.0]),
+        distance: 4.0e10,
+        radius: 2.0e8,
+        intensity: [1.0e25, 0.8e25, 0.5e25],
+        share: 0.6,
+    };
+    let mut pixels = Vec::new();
+    for j in (4..SIZE).step_by(8) {
+        for i in (4..SIZE).step_by(8) {
+            pixels.push((i, j));
+        }
+    }
+    let c = compare_with("a second light alone", &ball(), &view, &pixels, &[second]);
+    assert!(c.gas_pixels > 0);
 }
 
 /// Lines through the rim from outside, toward the light and away from it.
@@ -622,10 +744,10 @@ fn a_frame_without_gas_draws_as_before() {
     };
     let d = build(&ball(), &view, false);
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
-    gpu.render(&d.scene, None).unwrap();
+    settled(&mut gpu, &d.scene);
     let a = gpu.read_radiance().unwrap();
     assert_eq!(gpu.stats().gas, 0);
-    gpu.render(&d.scene, None).unwrap();
+    settled(&mut gpu, &d.scene);
     let b = gpu.read_radiance().unwrap();
     for j in 0..SIZE {
         for i in 0..SIZE {
@@ -737,6 +859,57 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
     }
 }
 
+/// The GPU time of the gas pass at 1280 x 720 with 1, 2, and 8 lights in
+/// use (the further ones as R8 gives reflected lights: their own disc
+/// radii, half their intensity received), near the surface looking level
+/// and with the whole frame in the picture: each drawn with and without
+/// its gas once its clearance map and surface lookup are made, the 95th
+/// percentiles.
+#[test]
+fn the_gpu_time_with_more_lights_is_measured() {
+    let near = [-(RADIUS + 2.0e3), 0.0, 0.0];
+    let far = [0.0, -4.0 * RADIUS, 0.0];
+    let light = norm([0.5, 1.0, 0.3]);
+    let more: Vec<Second> = (0..7)
+        .map(|n| {
+            let a = 0.9 * f64::from(n);
+            Second {
+                dir: norm([a.cos(), a.sin(), 0.4 - 0.1 * f64::from(n)]),
+                distance: 3.0e10,
+                radius: 1.0e8,
+                intensity: [1.0e25, 1.1e25, 1.2e25],
+                share: 0.5,
+            }
+        })
+        .collect();
+    for (name, center, forward) in [
+        ("near, level", near, [0.0, 1.0, 0.0]),
+        ("whole frame", far, far),
+    ] {
+        let view = View {
+            center,
+            forward,
+            light,
+        };
+        for count in [1usize, 2, 8] {
+            let mut times = Vec::new();
+            for with_gas in [true, false] {
+                let d = build_with(&ball(), &view, with_gas, &more[..count - 1]);
+                let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+                settled(&mut gpu, &d.scene);
+                for _ in 0..STEADY_RENDERS {
+                    gpu.render(&d.scene, None).unwrap();
+                }
+                times.push(gpu.frame_times().gpu_p95_ms);
+            }
+            eprintln!(
+                "1280x720 {name}, {count} lights: GPU p95 with gas {:?} ms, without {:?} ms",
+                times[0], times[1]
+            );
+        }
+    }
+}
+
 /// The first render of a frame with gas makes its optical depth table and
 /// its clearance map whole: its GPU time is reported beside a later
 /// render's (`rendering.md` section 5.2 counts a frame, whatever it makes).
@@ -805,10 +978,9 @@ fn a_second_frame_between_the_light_and_the_gas_matches_the_reference() {
     // The second frame does hide the light: the same view without it is
     // brighter where the light is hidden.
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
-    gpu.render(&build(&body, &view, true).scene, None).unwrap();
+    settled(&mut gpu, &build(&body, &view, true).scene);
     let hidden = gpu.read_radiance().unwrap();
-    gpu.render(&build(&ball(), &view, true).scene, None)
-        .unwrap();
+    settled(&mut gpu, &build(&ball(), &view, true).scene);
     let open = gpu.read_radiance().unwrap();
     let mut darker = 0;
     for j in 0..SIZE {
@@ -901,7 +1073,12 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
         let mut d = build(&ball(), &view(light, at), true);
         let shared = packed.get_or_insert_with(|| Arc::clone(&d.scene.gas[0].gas));
         d.scene.gas[0].gas = Arc::clone(shared);
-        gpu.render(&d.scene, None).unwrap();
+        if grids.is_empty() {
+            // The first surface lookup is made a part a frame too.
+            settled(&mut gpu, &d.scene);
+        } else {
+            gpu.render(&d.scene, None).unwrap();
+        }
         assert_eq!(gpu.stats().gas, 1);
         grids.push(gpu.stats().gas_grids);
     }
@@ -916,7 +1093,8 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
     let mut d = d;
     d.scene.gas[0].gas = Arc::clone(packed.as_ref().unwrap());
     use renderer::render::gas_pass::{MAP_PART, MAP_SIDE, SL_E_PART, SL_E_SIDE};
-    let parts = MAP_SIDE.div_ceil(MAP_PART) + (6 * SL_E_SIDE * SL_E_SIDE).div_ceil(SL_E_PART);
+    // One more: a part does not cross from the even places to the others.
+    let parts = MAP_SIDE.div_ceil(MAP_PART) + (6 * SL_E_SIDE * SL_E_SIDE).div_ceil(SL_E_PART) + 1;
     for _ in 0..parts {
         if !gpu.gas_pending() {
             break;
@@ -994,7 +1172,7 @@ fn turning_by_a_pixel_does_not_shimmer() {
             },
             true,
         );
-        gpu.render(&d.scene, None).unwrap();
+        settled(&mut gpu, &d.scene);
         pictures.push(gpu.read_radiance().unwrap());
     }
     let mut worst = 0.0f64;

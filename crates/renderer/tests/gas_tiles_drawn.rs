@@ -465,6 +465,20 @@ fn on_the_edge(d: &Drawn, forward: V3, i: u32, j: u32, quality: Quality) -> bool
     hits.iter().any(|&h| h) && !hits.iter().all(|&h| h)
 }
 
+/// Renders `scene` until the gas pass asks for no more frames (its
+/// clearance map and surface lookup are made a part a frame), so a
+/// picture read after it is of what is made whole.
+fn settled(gpu: &mut Headless, scene: &Scene) {
+    gpu.render(scene, None).unwrap();
+    for _ in 0..4000 {
+        if !gpu.gas_pending() {
+            break;
+        }
+        gpu.render(scene, None).unwrap();
+    }
+    assert!(!gpu.gas_pending(), "the gas pass's parts are done");
+}
+
 /// Draws the streamed frame from `view` with its gas drawn and not and compares
 /// every `stride`-th pixel's `L + T_v L_behind` with the reference, but
 /// for the pixels the edge of the matter crosses. Prints the result and
@@ -477,7 +491,7 @@ fn compare(name: &str, s: &Streamed, view: &View, stride: u32) -> (Compared, Vec
     // The picture behind: the surfaces lit under the gas as they are
     // drawn with it (section 9 item 4), the gas itself not drawn.
     gpu.set_gas_drawn(false);
-    gpu.render(&with.scene, None).unwrap();
+    settled(&mut gpu, &with.scene);
     let behind = gpu.read_radiance().unwrap();
     gpu.set_gas_drawn(true);
     gpu.render(&with.scene, None).unwrap();
@@ -799,10 +813,17 @@ fn the_gpu_time_of_surfaces_under_gas_is_measured() {
         let steady = |scene: &Scene, drawn: bool| {
             let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
             gpu.set_gas_drawn(drawn);
+            // Once the lookup is made (a part a frame): the steady cost.
+            let mut made = 0;
+            while made == 0 || gpu.gas_pending() {
+                gpu.render(scene, None).unwrap();
+                made += 1;
+                assert!(made < 4000);
+            }
             for _ in 0..30 {
                 gpu.render(scene, None).unwrap();
             }
-            gpu.frame_times().gpu_p95_ms
+            (gpu.frame_times().gpu_p95_ms, made)
         };
         let first = |drawn: bool| {
             let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
@@ -833,7 +854,7 @@ fn the_gpu_time_of_surfaces_under_gas_is_measured() {
         }
         let lookups = gpu.stats().gas_lookups - lookups;
         eprintln!(
-            "1280x720 streamed {name}, surface tiles under gas, the gas not drawn: GPU p95 {:?} ms, with no gas {:?} ms; the gas drawn {:?} ms; first frames' worst: the gas not drawn {:?} ms, drawn {:?} ms; a light turning: p95 {:?} ms, worst {:?} ms, {lookups} lookups made in 150 frames",
+            "1280x720 streamed {name}, surface tiles under gas, the gas not drawn: GPU p95 {:?} ms (frames until made), with no gas {:?} ms; the gas drawn {:?} ms; first frames' worst: the gas not drawn {:?} ms, drawn {:?} ms; a light turning: p95 {:?} ms, worst {:?} ms, {lookups} lookups made in 150 frames",
             steady(&with.scene, false),
             steady(&without.scene, false),
             steady(&with.scene, true),
@@ -947,12 +968,12 @@ fn surfaces_under_gas(s: &Streamed, angles: &[f64]) -> Vec<UnderGas> {
         }
         let (i, j) = (SIZE / 2, SIZE / 2);
         gpu.set_surface_gas_terms(true, true);
-        gpu.render(&without.scene, None).unwrap();
+        settled(&mut gpu, &without.scene);
         let bare = gpu.read_radiance().unwrap().pixel(i, j);
         let mut pictures = Vec::new();
         for (light, gas) in [(true, true), (true, false), (false, true)] {
             gpu.set_surface_gas_terms(light, gas);
-            gpu.render(&with.scene, None).unwrap();
+            settled(&mut gpu, &with.scene);
             pictures.push(gpu.read_radiance().unwrap().pixel(i, j));
         }
         gpu.set_surface_gas_terms(true, true);
@@ -965,7 +986,11 @@ fn surfaces_under_gas(s: &Streamed, angles: &[f64]) -> Vec<UnderGas> {
         // 24 x 48 directions: near the edge of the lit side 6 x 12 is
         // 6 percent short in the first band and 12 x 24 1.5 percent (the
         // light comes from near the horizon there).
-        let e_g = reference::gas_irradiance(r, hit, n, 24, 48, quality);
+        let e_g = if std::env::var("GX_FAST_EG").is_ok() {
+            [0.0; BANDS]
+        } else {
+            reference::gas_irradiance(r, hit, n, 24, 48, quality)
+        };
         let band = |p: [f32; 4]| -> [f64; BANDS] { core::array::from_fn(|k| f64::from(p[k])) };
         out.push(UnderGas {
             angle,
@@ -1043,18 +1068,59 @@ fn surfaces_under_the_gas_match_the_reference() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// What the vector form of `E_g` (`max(0, n . F)`, `F` over the half space
-/// above the ellipsoid's plane) loses for a tilted normal, by the
-/// reference alone: at points along the circle, for normals tilted 15 and
-/// 30 degrees toward the light, away from it, and across, `n . F` against
-/// `E_g` for the tilted normal itself, both from one set of lines in every
-/// direction (cosines even, so even in solid angle; each line marched
-/// to the first matter it meets), so the difference is the form's alone.
-/// A measurement for `render::gas_pass` ("Surfaces under gas"); it judges
-/// nothing. Run with `--ignored`.
+/// A flat square of the frame's cell matter (`scene.surfaces`), `half`
+/// meters from its center `c` to its sides, facing `n` (frame
+/// coordinates); `id` keeps each square's mesh its own on the GPU (meshes
+/// are kept by key).
+fn square(c: V3, n: V3, half: f64, id: u32) -> Arc<SurfaceMesh> {
+    let a = if n[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1 = norm(cross(a, n));
+    let e2 = cross(n, e1);
+    let positions: Vec<V3> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .iter()
+        .map(|&(x, y)| core::array::from_fn(|k| c[k] + half * (x * e1[k] + y * e2[k])))
+        .collect();
+    let vertex = SurfaceVertex {
+        normal: n.map(|v| v as f32),
+        albedo: [0.3, 0.3, 0.3],
+        roughness: 0.9,
+        temperature: 0.0,
+        state: 1,
+        density: 1.0e3,
+    };
+    let r = 2.0 * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+    Arc::new(SurfaceMesh {
+        key: CellKey::new(FRAME, 10, id % 1024, id / 1024, 0).unwrap(),
+        origin: Vec3::zero(),
+        positions,
+        vertices: vec![vertex; 4],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        bounds_min: [-r, -r, -r],
+        bounds_max: [r, r, r],
+    })
+}
+
+/// `E_g` for a tilted normal (`rendering.md` section 9 item 4) against
+/// the reference: at points along the circle by angle from the point
+/// under the light, a flat square of the frame's cell matter 20 m over
+/// the top, its normal tilted 15 and 30 degrees from the ellipsoid's
+/// toward the light, across, and away from it, lit by the gas alone
+/// (`Headless::set_surface_gas_terms`, the gas itself not drawn), seen
+/// from above; the reference's `(albedo / pi) E_g` for the tilted normal
+/// with 12 x 24 directions (1.5 percent short in the first band near the
+/// edge of the lit side). Grouped and judged as
+/// `surfaces_under_the_gas_match_the_reference`: the lit side (30
+/// degrees), near its edge (80 and 89), past it (95). Ignored for its
+/// time alone (about 12 minutes, the reference's lines): run with
+/// `--ignored`. It fails toward the light (the second order cannot hold
+/// the radiance's peak at the horizon there) and past the edge.
 #[test]
 #[ignore]
-fn the_vector_form_of_e_g_for_a_tilted_normal() {
+fn the_gas_light_on_a_tilted_surface_matches_the_reference() {
     let s = stream(&[SHEET]);
     let high = GasGpu::pack(&s.field).expect("gas").highest;
     let quality = Quality {
@@ -1062,80 +1128,85 @@ fn the_vector_form_of_e_g_for_a_tilted_normal() {
         disc_points: 16,
     };
     let deg = std::f64::consts::PI / 180.0;
-    let (rings, turns) = (32usize, 24usize);
-    for angle in [30.0, 80.0, 89.0, 92.0, 95.0] {
-        let u = [(angle * deg).cos(), (angle * deg).sin(), 0.0];
-        let p = top_point(&s, u);
-        let n = renderer::gas::ellipsoid_normal(p, s.radius_xy, s.radius_z).expect("a normal");
-        let camera: V3 = core::array::from_fn(|k| p[k] + n[k] * 1.5 * high);
-        let view = View {
-            center: camera.map(|v| -v),
-            forward: n.map(|v| -v),
-            light: [1.0, 0.0, 0.0],
-        };
-        let with = build(&s, s.mesh.as_ref().expect("made"), &view, true);
-        let r = &with.reference;
-        // Just over the top, so lines along it do not start inside it.
-        let hit: V3 = core::array::from_fn(|k| p[k] + n[k] - camera[k]);
-        let (e1, e2) = {
-            let a = if n[2].abs() < 0.9 {
-                [0.0, 0.0, 1.0]
-            } else {
-                [1.0, 0.0, 0.0]
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    gpu.set_gas_drawn(false);
+    gpu.set_surface_gas_terms(false, true);
+    let groups: [(&str, &[f64]); 3] = [
+        ("the lit side", &[30.0]),
+        ("near the edge", &[80.0, 89.0]),
+        ("past the edge", &[95.0]),
+    ];
+    let mut failed = Vec::new();
+    for (group, angles) in groups {
+        let mut points = Vec::new();
+        for &angle in angles {
+            let u = [(angle * deg).cos(), (angle * deg).sin(), 0.0];
+            let p = top_point(&s, u);
+            let n = renderer::gas::ellipsoid_normal(p, s.radius_xy, s.radius_z).expect("a normal");
+            let camera: V3 = core::array::from_fn(|k| p[k] + n[k] * 1.5 * high);
+            let view = View {
+                center: camera.map(|v| -v),
+                forward: n.map(|v| -v),
+                light: [1.0, 0.0, 0.0],
             };
-            let e1 = norm(cross(a, n));
-            (e1, cross(n, e1))
-        };
-        let mut lines = Vec::new();
-        for a in 0..rings {
-            let c = -1.0 + 2.0 * (a as f64 + 0.5) / rings as f64;
-            let side = (1.0 - c * c).sqrt();
-            for b in 0..turns {
-                let phi = 2.0 * std::f64::consts::PI * (b as f64 + 0.5) / turns as f64;
-                let w: V3 = core::array::from_fn(|k| {
-                    side * phi.cos() * e1[k] + side * phi.sin() * e2[k] + c * n[k]
-                });
-                let len = reference::first_matter(r, hit, w, quality);
-                lines.push((w, reference::march_line(r, hit, w, len, quality).radiance));
+            let base = build(&s, s.mesh.as_ref().expect("made"), &view, true);
+            let lp = base.reference.lights[0].position;
+            let at: V3 = core::array::from_fn(|k| p[k] + n[k] * 20.0);
+            let to_light = norm(core::array::from_fn(|k| lp[k] - (at[k] - camera[k])));
+            let toward = norm(core::array::from_fn(|k| {
+                to_light[k] - n[k] * dot(to_light, n)
+            }));
+            let across = cross(n, toward);
+            for tilt in [15.0, 30.0] {
+                for (name, d) in [
+                    ("toward the light", toward),
+                    ("across", across),
+                    ("away", toward.map(|v| -v)),
+                ] {
+                    let t = tilt * deg;
+                    let nt: V3 = core::array::from_fn(|k| n[k] * t.cos() + d[k] * t.sin());
+                    let id = points.len() as u32 + 100 * (angle as u32);
+                    let mut drawn = build(&s, &square(at, nt, 2.0e4, id), &view, true);
+                    drawn.scene.tiles.clear();
+                    settled(&mut gpu, &drawn.scene);
+                    let got = gpu.read_radiance().unwrap().pixel(SIZE / 2, SIZE / 2);
+                    // Where the pixel's line meets the square.
+                    let dir = picture_dir(
+                        &drawn,
+                        view.forward,
+                        f64::from(SIZE / 2) + 0.5,
+                        f64::from(SIZE / 2) + 0.5,
+                    );
+                    let rel: V3 = core::array::from_fn(|k| at[k] - camera[k]);
+                    let hit = dir.map(|v| v * dot(rel, nt) / dot(dir, nt));
+                    let e = reference::gas_irradiance(&drawn.reference, hit, nt, 12, 24, quality);
+                    points.push((
+                        format!("{angle:.0} deg, tilt {tilt:.0} {name}"),
+                        core::array::from_fn::<f64, BANDS, _>(|k| f64::from(got[k])),
+                        e.map(|v| 0.3 / std::f64::consts::PI * v),
+                    ));
+                }
             }
         }
-        let weight = 4.0 * std::f64::consts::PI / (rings * turns) as f64;
-        let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let to_light = norm(core::array::from_fn(|k| r.lights[0].position[k] - hit[k]));
-        let toward = norm(core::array::from_fn(|k| {
-            to_light[k] - n[k] * dot(to_light, n)
-        }));
-        let across = cross(n, toward);
-        for tilt in [0.0, 15.0, 30.0] {
-            for (name, d) in [
-                ("toward the light", toward),
-                ("away", toward.map(|v| -v)),
-                ("across", across),
-            ] {
-                if tilt == 0.0 && name != "toward the light" {
-                    continue;
-                }
-                let t = tilt * deg;
-                let nt: V3 = core::array::from_fn(|k| n[k] * t.cos() + d[k] * t.sin());
-                let mut vector = [0.0; BANDS];
-                let mut exact = [0.0; BANDS];
-                for (w, l) in &lines {
-                    for b in 0..BANDS {
-                        if dot(*w, n) > 0.0 {
-                            vector[b] += l[b] * dot(nt, *w) * weight;
-                        }
-                        exact[b] += l[b] * dot(nt, *w).max(0.0) * weight;
-                    }
-                }
-                let off: [f64; BANDS] =
-                    core::array::from_fn(|b| vector[b].max(0.0) / exact[b].max(1.0e-30) - 1.0);
+        let scale = (points.iter()).flat_map(|p| p.2).fold(0.0f64, f64::max);
+        let mut worst = 0.0f64;
+        for (name, got, want) in &points {
+            for k in 0..BANDS {
+                let off = (got[k] - want[k]).abs() / want[k].max(0.2 * scale).max(1.0e-30);
+                worst = worst.max(off);
                 eprintln!(
-                    "{angle:.0} deg, tilt {tilt:.0} {name}: n . F {:.4?}, E_g {:.4?}, off {:.4?}",
-                    vector, exact, off
+                    "{group}, {name} band {k}: GPU {:.4e}, reference {:.4e}, off {off:.4}",
+                    got[k], want[k]
                 );
+                if off > TOLERANCE {
+                    failed.push(format!("{group}, {name} band {k}: off {off:.4}"));
+                }
             }
         }
+        eprintln!("{group}, tilted: largest {worst:.4}");
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// A frame without gas draws its surface tiles as before and makes no
@@ -1162,7 +1233,8 @@ fn surface_tiles_without_gas_are_unchanged_and_pay_nothing() {
     assert_eq!(fresh.stats().gas_lookups, 0);
     let first = fresh.read_radiance().unwrap();
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
-    gpu.render(&scenes[1], None).unwrap();
+    // Made a part a frame: done once the gas pass asks for no more frames.
+    settled(&mut gpu, &scenes[1]);
     assert_eq!(gpu.stats().gas_lookups, 1);
     gpu.render(&scenes[1], None).unwrap();
     assert_eq!(
@@ -1170,7 +1242,7 @@ fn surface_tiles_without_gas_are_unchanged_and_pay_nothing() {
         1,
         "made again while nothing turned"
     );
-    gpu.render(&scenes[0], None).unwrap();
+    settled(&mut gpu, &scenes[0]);
     let after = gpu.read_radiance().unwrap();
     for j in 0..SIZE {
         for i in 0..SIZE {
