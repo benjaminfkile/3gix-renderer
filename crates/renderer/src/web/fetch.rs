@@ -139,6 +139,9 @@ pub struct WebFetcher {
     /// Compact surface tiles to build, largest projected size first
     /// ([`WebFetcher::build_surfaces`]).
     builds: Vec<crate::tiles::BuildRequest>,
+    /// Frames' gas to pack in the build slice
+    /// ([`WebFetcher::pack_gas`]).
+    gas_packs: Vec<crate::gas::GasPack>,
     out: Vec<FetchEvent>,
     started: f64,
     wanted_utc_ms: Option<i64>,
@@ -236,6 +239,7 @@ impl WebFetcher {
             extents: BTreeMap::new(),
             completed: VecDeque::new(),
             builds: Vec::new(),
+            gas_packs: Vec::new(),
             out: Vec::new(),
             started: now_seconds(),
             wanted_utc_ms: None,
@@ -349,6 +353,7 @@ impl WebFetcher {
                 });
             }
             self.builds.clear();
+            self.gas_packs.clear();
             let map = self.build.layer_map(&build);
             self.coordinator.switch_layers(
                 &map,
@@ -460,6 +465,18 @@ impl WebFetcher {
         }
         self.builds.extend(builds);
         crate::tiles::sort_builds(&mut self.builds);
+    }
+
+    /// Queues frames' gas to pack (`rendering.md` section 4): packed in
+    /// [`WebFetcher::drain_until`]'s build slice after the tile builds, at
+    /// least one a call, and each result arrives as
+    /// [`FetchEvent::GasPacked`], as natively. A newer pack of a frame
+    /// replaces one still queued.
+    pub fn pack_gas(&mut self, packs: Vec<crate::gas::GasPack>) {
+        for pack in packs {
+            self.gas_packs.retain(|p| p.frame_id != pack.frame_id);
+            self.gas_packs.push(pack);
+        }
     }
 
     /// Queues a request for a surface tile; the result arrives as
@@ -1008,6 +1025,13 @@ impl WebFetcher {
             if crate::clock::now_seconds() > until {
                 break;
             }
+        }
+        // Gas packs share the build slice: one a call at least.
+        let mut packed = false;
+        while !self.gas_packs.is_empty() && (!packed || crate::clock::now_seconds() <= until) {
+            let pack = self.gas_packs.remove(0);
+            self.out.push(FetchEvent::GasPacked(pack.pack()));
+            packed = true;
         }
         let events = std::mem::take(&mut self.out);
         self.tally.record(&events);

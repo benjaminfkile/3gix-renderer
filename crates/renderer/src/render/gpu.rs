@@ -3581,12 +3581,17 @@ impl Renderer {
         self.gas.pending()
     }
 
-    /// Bytes of mesh and tile buffers on the GPU now, and what the gas
-    /// pass holds ([`super::gas_pass::GasPass::bytes`]: the packed gas,
-    /// the light grids, the lattice, the copy of the picture, and the list
-    /// of pixels that march their own line).
+    /// Bytes of mesh and tile buffers on the GPU now, what the gas pass
+    /// holds ([`super::gas_pass::GasPass::bytes`]: the packed gas, the
+    /// light grids and clearance maps, the lattice, the copy of the
+    /// picture, and the list of pixels that march their own line), the
+    /// share textures of gas in cells
+    /// ([`super::volume_light::VolumeLightPass::bytes`]), and the storage
+    /// buffer of the frames' coarse matter ([`crate::blockers`]).
     pub fn gpu_cache_bytes(&self) -> u64 {
         self.gas.bytes()
+            + self.volume_light.bytes()
+            + self.blocker_data.size()
             + self.tiles.values().map(GpuTile::bytes).sum::<u64>()
             + self
                 .meshes

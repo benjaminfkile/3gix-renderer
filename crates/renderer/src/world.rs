@@ -224,6 +224,12 @@ pub struct World {
     /// again only when that changes: a gas tile arrives or a layer is
     /// shown or hidden.
     gas: BTreeMap<u64, (Vec<usize>, Option<Arc<crate::gas::GasGpu>>)>,
+    /// Each frame's gas being packed off the frame thread, by what it is
+    /// packed from (`rendering.md` section 4): the held gas serves until
+    /// the pack comes back ([`World::complete_gas_pack`]).
+    gas_packing: BTreeMap<u64, Vec<usize>>,
+    /// Gas packs not yet handed to the fetcher ([`World::take_gas_packs`]).
+    gas_packs: Vec<crate::gas::GasPack>,
     /// The set drawn now ([`Shown`]); `None` until the first selection
     /// whose cells are all extracted.
     shown: Option<Shown>,
@@ -299,6 +305,8 @@ impl World {
             surfaces: crate::tiles::Surfaces::new(),
             coarse: BTreeMap::new(),
             gas: BTreeMap::new(),
+            gas_packing: BTreeMap::new(),
+            gas_packs: Vec::new(),
             shown: None,
             shown_switches: 0,
             layer_view: crate::layers::LayerView::default(),
@@ -623,7 +631,8 @@ impl World {
     }
 
     /// The bytes held after the latest eviction pass: surface tiles,
-    /// cells, and meshes, as the budget counts them.
+    /// cells, meshes, and the packed gas and coarse matter
+    /// ([`World::gas_memory`]), as the budget counts them.
     pub fn held_bytes(&self) -> u64 {
         self.held
     }
@@ -662,7 +671,34 @@ impl World {
         if cells {
             self.cell_bytes = self.cache.held_bytes() + self.mesh_bytes();
         }
-        self.surfaces.held_bytes() + self.cell_bytes
+        self.surfaces.held_bytes() + self.cell_bytes + self.gas_held_bytes()
+    }
+
+    /// Bytes of the packed gas and coarse matter of the frames held
+    /// ([`crate::gas::GasGpu::heap_bytes`],
+    /// [`crate::blockers::CoarseMatter::heap_bytes`]).
+    pub fn gas_held_bytes(&self) -> u64 {
+        let packed = (self.gas.values()).filter_map(|(_, g)| g.as_ref().map(|g| g.heap_bytes()));
+        let coarse = (self.coarse.values()).filter_map(|(_, m)| m.as_ref().map(|m| m.heap_bytes()));
+        packed.chain(coarse).sum()
+    }
+
+    /// The packed gas and coarse matter of the frames held
+    /// (`crate::memory::GasMemory`), each frame's once.
+    #[cfg(feature = "memory-report")]
+    pub fn gas_memory(&self) -> crate::memory::GasMemory {
+        let packed: Vec<u64> = (self.gas.values())
+            .filter_map(|(_, g)| g.as_ref().map(|g| g.heap_bytes()))
+            .collect();
+        let coarse: Vec<u64> = (self.coarse.values())
+            .filter_map(|(_, m)| m.as_ref().map(|m| m.heap_bytes()))
+            .collect();
+        crate::memory::GasMemory {
+            packed: packed.len(),
+            packed_bytes: packed.iter().sum(),
+            coarse: coarse.len(),
+            coarse_bytes: coarse.iter().sum(),
+        }
     }
 
     /// Evicts against the memory budget (`crate::budget`, `docs/architecture.md`,
@@ -1424,6 +1460,7 @@ impl World {
             && self.cache.at_target()
             && self.cache.selection().iter().all(|s| self.drawable(&s.key))
             && self.cache.pinned().all(|k| self.arrived(k))
+            && !self.gas_packing()
     }
 
     /// What keeps [`World::ready`] false, for logs: the first unmet
@@ -1445,6 +1482,8 @@ impl World {
             Some("selection not drawable")
         } else if !self.cache.pinned().all(|k| self.arrived(k)) {
             Some("pinned cells")
+        } else if self.gas_packing() {
+            Some("gas being packed")
         } else {
             None
         }
@@ -1666,13 +1705,17 @@ impl World {
     }
 
     /// The packed gas of every frame with surface tiles and shown gas
-    /// ([`DrawList::gas`]), each packed again only when its shown layers'
-    /// tiles changed.
+    /// ([`DrawList::gas`]). A frame whose shown layers' tiles changed is
+    /// packed again off the frame thread (`rendering.md` section 4): its
+    /// field is queued ([`World::take_gas_packs`]) and the gas held before
+    /// is drawn until the pack comes back ([`World::complete_gas_pack`]).
     fn gas_matter(&mut self) -> Vec<Arc<crate::gas::GasGpu>> {
         let mut out = Vec::new();
         let mut seen_frames = Vec::new();
         if self.surfaces.gas_layers().is_empty() {
             self.gas.clear();
+            self.gas_packing.clear();
+            self.gas_packs.clear();
             return out;
         }
         let frames: Vec<u64> = self.surfaces.frames_with_surface().collect();
@@ -1685,20 +1728,56 @@ impl World {
                 continue;
             }
             seen_frames.push(frame);
-            let held = self.gas.get(&frame).filter(|(k, _)| *k == signature);
-            let packed = match held {
-                Some((_, g)) => g.clone(),
-                None => {
-                    let built = crate::gas::GasGpu::pack(&field).map(Arc::new);
-                    self.gas.insert(frame, (signature, built.clone()));
-                    built
-                }
-            };
-            out.extend(packed);
+            let current = self.gas.get(&frame).is_some_and(|(k, _)| *k == signature);
+            let asked = self.gas_packing.get(&frame) == Some(&signature);
+            if !current && !asked {
+                self.gas_packing.insert(frame, signature.clone());
+                self.gas_packs.retain(|p| p.frame_id != frame);
+                self.gas_packs.push(crate::gas::GasPack {
+                    frame_id: frame,
+                    signature,
+                    field,
+                });
+            }
+            out.extend(self.gas.get(&frame).and_then(|(_, g)| g.clone()));
         }
         self.gas.retain(|f, _| seen_frames.contains(f));
+        self.gas_packing.retain(|f, _| seen_frames.contains(f));
+        self.gas_packs.retain(|p| seen_frames.contains(&p.frame_id));
         out.sort_by_key(|g| g.frame_id);
         out
+    }
+
+    /// The frames' gas to pack since the last call ([`World::gas_matter`]),
+    /// for the fetcher to pack off the frame thread.
+    pub fn take_gas_packs(&mut self) -> Vec<crate::gas::GasPack> {
+        std::mem::take(&mut self.gas_packs)
+    }
+
+    /// Swaps in a frame's packed gas when it is what the frame's gas is
+    /// being packed from; a pack overtaken by a newer one is dropped.
+    pub fn complete_gas_pack(&mut self, packed: crate::gas::GasPacked) {
+        if self.gas_packing.get(&packed.frame_id) != Some(&packed.signature) {
+            return;
+        }
+        self.gas_packing.remove(&packed.frame_id);
+        self.gas
+            .insert(packed.frame_id, (packed.signature, packed.gas));
+    }
+
+    /// Packs every queued frame's gas on this thread: for tests and tools
+    /// that drive a world without a fetcher. The packed gas is drawn from
+    /// the next step.
+    pub fn pack_gas_now(&mut self) {
+        for pack in self.take_gas_packs() {
+            self.complete_gas_pack(pack.pack());
+        }
+    }
+
+    /// True while a frame's gas is being packed
+    /// ([`World::take_gas_packs`]).
+    pub fn gas_packing(&self) -> bool {
+        !self.gas_packing.is_empty()
     }
 
     /// Every frame's coarse matter, the balls around the frames' depth-0
@@ -1860,7 +1939,8 @@ impl World {
 
     /// What the renderer holds now (`docs/architecture.md`, "Memory
     /// report"): the allocator's counters, surface tiles, cells, meshes
-    /// (each `Arc` counted once), and the decode timings.
+    /// (each `Arc` counted once), the packed gas and coarse matter, and
+    /// the decode timings.
     #[cfg(feature = "memory-report")]
     pub fn memory_report(&self) -> crate::memory::MemoryReport {
         let ptr = |m: &Arc<SurfaceMesh>| Arc::as_ptr(m) as usize;
@@ -1883,6 +1963,7 @@ impl World {
                 shown: shown.len(),
                 shown_bytes: shown.values().sum(),
             },
+            gas: self.gas_memory(),
             budget: crate::memory::BudgetMemory {
                 budget: self.budget,
                 held: self.held,
