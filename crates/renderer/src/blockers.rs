@@ -30,7 +30,10 @@
 //! # The share of the disc on the GPU
 //!
 //! The shader does not test lines to many points of the disc. It follows
-//! the one line from the point to the light's center, and at each point
+//! the one line from the point to the light's center, through the ball
+//! around the frame's matter widened by the cone's radius at its far side
+//! (a line that passes just outside the matter but within one cone radius
+//! of it still has part of the disc behind the matter), and at each point
 //! along it at distance `s` takes the clearance `c` (the height above the
 //! top for a frame with surface tiles, the signed distance for a cell)
 //! over the radius `r = R' s / d` of the cone of lines from the point to
@@ -774,7 +777,13 @@ pub fn visibility(blockers: &[Placed], mask: u32, p: V3, light: V3, radius: f64)
             continue;
         }
         let (center, r) = placed.ball();
-        let Some((s0, s1)) = clip_ball(p, u, d, center, r) else {
+        // The ball around the frame's matter widened by the cone's radius
+        // at its far side: a line that passes just outside the matter but
+        // within one cone radius of it still has part of the disc behind
+        // the matter (without this a frame whose cone at the matter is
+        // wider than the ball's margin lost its outer penumbra).
+        let reach = r + disc * (length(sub(p, center)) + r).min(d) / d;
+        let Some((s0, s1)) = clip_ball(p, u, d, center, reach) else {
             continue;
         };
         let spacing = placed.matter.spacing();

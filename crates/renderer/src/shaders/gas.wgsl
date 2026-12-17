@@ -896,7 +896,21 @@ fn cs_lattice(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let marched = t1 > t0;
     // The column's stretch: where it ends, for the pixels that read it.
-    textureStore(column_end_out, id.xy, vec4<u32>(bitcast<u32>(select(t0, t1, marched)), 0u, 0u, 0u));
+    // Where the column's own line meets a surface: the distance there from
+    // the four pixels around the column's line (0 where any sees none).
+    let at_px = vec2<i32>((vec2<f32>(id.xy) + 0.5) * c);
+    var own = 0.0;
+    var held = 0u;
+    for (var n = 0u; n < 4u; n++) {
+        let q = clamp(at_px - vec2<i32>(i32(n % 2u), i32(n / 2u)), vec2<i32>(0), vec2<i32>(gas.size.xy) - 1);
+        let depth = textureLoad(surface_depth, q, 0);
+        if depth > 0.0 {
+            own += gas.forward.w / depth * picture_dir(vec2<f32>(q) + 0.5).w;
+            held++;
+        }
+    }
+    own = select(0.0, own * 0.25, held == 4u);
+    textureStore(column_end_out, id.xy, vec4<u32>(bitcast<u32>(select(t0, t1, marched)), bitcast<u32>(own), 0u, 0u));
     var m = March(t0, vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     if marched {
         m = march_start(dir, t0);
@@ -925,18 +939,34 @@ fn stretch_z(t_in: f32, len: f32, d: f32) -> f32 {
     return sqrt(clamp((d - t_in) / max(len, 1.0e-30), 0.0, 1.0)) * f32(gas.lattice.y);
 }
 
-@group(1) @binding(21) var column_end_out: texture_storage_2d<r32uint, write>;
+@group(1) @binding(21) var column_end_out: texture_storage_2d<rg32uint, write>;
 @group(1) @binding(22) var column_end: texture_2d<u32>;
 
 // Where the column of cell starts and how long its stretch is: from where
 // its line enters the ball around the gas (or the camera) to the end it
-// stored (closed form but for that end).
-fn column_stretch(cell: vec2<i32>) -> vec2<f32> {
+// stored (closed form but for that end); and where its own line meets a
+// surface (0 where it meets none).
+fn column_stretch(cell: vec2<i32>) -> vec3<f32> {
     let c = f32(gas.lattice.x);
     let dir = picture_dir((vec2<f32>(cell) + 0.5) * c).xyz;
     let t_in = max(ball_span(vec3<f32>(0.0), dir).x, 0.0);
-    let t_end = bitcast<f32>(textureLoad(column_end, cell, 0).r);
-    return vec2<f32>(t_in, max(t_end - t_in, 0.0));
+    let ends = textureLoad(column_end, cell, 0);
+    let t_end = bitcast<f32>(ends.r);
+    return vec3<f32>(t_in, max(t_end - t_in, 0.0), bitcast<f32>(ends.g));
+}
+
+// The slice of a column's stretch st (column_stretch) a pixel reads at:
+// at its own distance d, or, for a pixel whose line ends at a surface
+// (surface true), at where the column's own line meets its surface, so
+// the four columns are read down to their surfaces alike (at the pixel's
+// distance a column's line can lie tens of kilometers above its own
+// surface where the surface is seen at a slant, short of the densest gas,
+// and all four short alike).
+fn read_z(st: vec3<f32>, d: f32, surface: bool) -> f32 {
+    if surface && st.z > 0.0 {
+        return stretch_z(st.x, st.y, st.z);
+    }
+    return stretch_z(st.x, st.y, d);
 }
 
 @group(1) @binding(6) var lattice_light: texture_3d<f32>;
@@ -966,9 +996,8 @@ fn pixel_march(dir: vec3<f32>, t0: f32, t1: f32) -> GasRead {
 
 // The lattice read for cell's column at the distance d along its line,
 // within its own stretch.
-fn read_at(cell: vec2<i32>, d: f32) -> GasRead {
-    let st = column_stretch(cell);
-    return cell_read(cell, stretch_z(st.x, st.y, d));
+fn read_at(cell: vec2<i32>, d: f32, surface: bool) -> GasRead {
+    return cell_read(cell, read_z(column_stretch(cell), d, surface));
 }
 
 // The lattice read for one cell at the slice z (fractional): between the
@@ -1031,10 +1060,20 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     var hi = vec3<f32>(0.0);
     // Each column read at the pixel's depth within its own stretch.
     var zs: array<f32, 4>;
+    var lo_d = vec3<f32>(3.0e38);
+    var hi_d = vec3<f32>(0.0);
     for (var n = 0u; n < 4u; n++) {
         let st = column_stretch(corners[n]);
-        zs[n] = stretch_z(st.x, st.y, d);
+        zs[n] = read_z(st, d, depth > 0.0);
         v[n] = cell_read(corners[n], zs[n]);
+        if depth > 0.0 {
+            // The four columns are also judged as read at the pixel's own
+            // distance: where they disagree there the pixel marches too.
+            let at_d = cell_read(corners[n], stretch_z(st.x, st.y, d));
+            let seen_d = at_d.light + at_d.share * back.rgb;
+            lo_d = min(lo_d, seen_d);
+            hi_d = max(hi_d, seen_d);
+        }
         seen[n] = v[n].light + v[n].share * back.rgb;
         lo = min(lo, seen[n]);
         hi = max(hi, seen[n]);
@@ -1054,20 +1093,21 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     for (var n = 0u; n < 2u && differ; n++) {
         // Along x on row n (corners 2n, 2n + 1).
         let row = corners[2u * n].y;
-        let before = read_at(vec2<i32>(lo_x, row), d);
-        let after = read_at(vec2<i32>(hi_x, row), d);
+        let before = read_at(vec2<i32>(lo_x, row), d, depth > 0.0);
+        let after = read_at(vec2<i32>(hi_x, row), d, depth > 0.0);
         let sa = seen[2u * n] - (before.light + before.share * back.rgb);
         let sb = (after.light + after.share * back.rgb) - seen[2u * n + 1u];
         kink = max(kink, abs(seen[2u * n + 1u] - seen[2u * n] - 0.5 * (sa + sb)));
         // Along y on column n (corners n, n + 2).
         let col = corners[n].x;
-        let below = read_at(vec2<i32>(col, lo_y), d);
-        let above = read_at(vec2<i32>(col, hi_y), d);
+        let below = read_at(vec2<i32>(col, lo_y), d, depth > 0.0);
+        let above = read_at(vec2<i32>(col, hi_y), d, depth > 0.0);
         let ta = seen[n] - (below.light + below.share * back.rgb);
         let tb = (above.light + above.share * back.rgb) - seen[n + 2u];
         kink = max(kink, abs(seen[n + 2u] - seen[n] - 0.5 * (ta + tb)));
     }
-    if any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
+    let differ_d = depth > 0.0 && any(hi_d - lo_d > FLAG * hi_d + FLAG_FLOOR);
+    if differ_d || any(kink > FLAG * hi + FLAG_FLOOR) || any(hi - lo > FLAG_WIDE * hi + FLAG_FLOOR) {
         // Marched by cs_march_pixels: listed, and left as it is meanwhile.
         let n = atomicAdd(&flagged.count, 1u);
         flagged.pixels[n] = u32(ip.x) | (u32(ip.y) << 16u);

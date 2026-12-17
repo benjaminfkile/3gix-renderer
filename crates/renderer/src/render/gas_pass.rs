@@ -18,8 +18,8 @@
 //!    swapped in when done;
 //! 2. the march (`cs_lattice`) on the lattice of the view ("The lattice"
 //!    below) into two `Rgba16Float` 3D textures of `cells x 33` texels
-//!    (30 MB together at 1280 x 720) and an `R32Uint` texture of where
-//!    each column's stretch ends: per cell and slice, the gas's own
+//!    (30 MB together at 1280 x 720) and an `Rg32Uint` texture of where
+//!    each column's stretch ends and where its own line meets a surface: per cell and slice, the gas's own
 //!    radiance from the camera to the slice and the share `T_v` let
 //!    through;
 //! 3. the picture so far copied (8 bytes a pixel, [`GasPass::bytes`]
@@ -125,11 +125,20 @@
 //! or the far end of the gas) in the four cells around it: in each, the
 //! two slices of that column's stretch around the depth, the share
 //! falling exponentially between them; then bilinear between the cells'
-//! centers. Because the depth is the pixel's own, an edge of a
-//! surface in front of gas stays sharp at full resolution. Before that it
-//! compares what the four columns around it give at that depth (behind
-//! times share plus radiance, per band): where they differ by more than
-//! [`FLAG`] of the largest (and more than [`FLAG_FLOOR`]), the pixel
+//! centers. A pixel whose line ends at a surface reads each column at
+//! where that column's own line meets its surface (stored with the
+//! column's end, from the four pixels around its line), so the four are
+//! read down to their surfaces alike: at the pixel's distance a column's
+//! line can lie tens of kilometers above its own surface where the
+//! surface is seen at a slant, short of the densest gas, and all four
+//! short alike, which no comparison of the four reveals (measured on the
+//! whole body seen from four radii, `tests/gas_drawn.rs`: 8 percent).
+//! Because the depth is the pixel's own, an edge of a surface in front of
+//! gas stays sharp at full resolution. Before that it compares what the
+//! four columns around it give (behind times share plus radiance, per
+//! band), as read and also as read at the pixel's own distance: where
+//! they differ by more than [`FLAG`] of the largest (and more than
+//! [`FLAG_FLOOR`]) in either, the pixel
 //! marches its own line with the same slices of its own stretch and the
 //! same steps instead (cutting it into 8 pieces, as it stores nothing per
 //! slice, was measured: 3 to 7 percent off on the streamed tiles). That is
@@ -545,7 +554,7 @@ struct LatticeTargets {
 
 impl LatticeTargets {
     fn bytes(&self) -> u64 {
-        grid_bytes(&self.light) + grid_bytes(&self.share) + map_bytes(&self.end) / 2
+        grid_bytes(&self.light) + grid_bytes(&self.share) + map_bytes(&self.end)
     }
 }
 
@@ -689,7 +698,7 @@ impl GasPass {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R32Uint,
+                format: wgpu::TextureFormat::Rg32Uint,
                 usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
@@ -1107,13 +1116,23 @@ impl GasPass {
                 ],
             });
             {
+                // The work is counted in a pass of its own, so the count
+                // is written before the dispatch reads it as its
+                // arguments (WebGPU orders the uses of a buffer between
+                // passes).
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("gas marching pixels"),
+                    label: Some("gas marching work"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.args_pipeline);
                 pass.set_bind_group(1, &a1, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gas marching pixels"),
+                    timestamp_writes: None,
+                });
                 pass.set_pipeline(&self.march_pipeline);
                 pass.set_bind_group(0, &m0, &[]);
                 pass.set_bind_group(1, &m1, &[]);

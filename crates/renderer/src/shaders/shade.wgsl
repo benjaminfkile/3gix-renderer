@@ -280,7 +280,11 @@ fn visible(rel: vec3<f32>, light_pos: vec3<f32>, radius: f32, mask: u32) -> f32 
         let b = globals.blockers[bi];
         let mc = p - b.ball.xyz;
         let hb = dot(mc, u);
-        let cc = dot(mc, mc) - b.ball.w * b.ball.w;
+        // The ball around the frame's matter widened by the cone's radius
+        // at its far side: a line passing just outside the matter still
+        // has part of the disc behind it (blockers::visibility).
+        let reach = b.ball.w + disc * min(length(mc) + b.ball.w, d) / d;
+        let cc = dot(mc, mc) - reach * reach;
         let root2 = hb * hb - cc;
         if root2 < 0.0 {
             continue;

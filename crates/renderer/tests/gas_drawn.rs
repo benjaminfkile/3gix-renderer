@@ -767,6 +767,20 @@ fn the_gpu_time_of_the_first_frame_with_gas_is_measured() {
 /// and partly out to two thirds. The whole body is in view, so the
 /// picture holds gas in the hidden disc, in the partly hidden ring, and
 /// in full light.
+/// The whole body seen from four radii with the light behind the camera,
+/// every third pixel against the reference: the same view as the test of
+/// a second frame below, without it.
+#[test]
+fn the_whole_body_from_four_radii_matches_the_reference() {
+    let center = [0.0, -4.0 * RADIUS, 0.0];
+    let view = View {
+        center,
+        forward: center,
+        light: norm([0.5, 1.0, 0.3]),
+    };
+    compare("the same view, no second frame", &ball(), &view, 3);
+}
+
 #[test]
 fn a_second_frame_between_the_light_and_the_gas_matches_the_reference() {
     let center = [0.0, -4.0 * RADIUS, 0.0];
@@ -780,7 +794,6 @@ fn a_second_frame_between_the_light_and_the_gas_matches_the_reference() {
         forward: center,
         light,
     };
-    compare("the same view, no second frame", &ball(), &view, 3);
     let c = compare("a second frame in line with the light", &body, &view, 3);
     assert!(c.gas_pixels > 200, "{} pixels through gas", c.gas_pixels);
     // The second frame does hide the light: the same view without it is
