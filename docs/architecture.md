@@ -822,6 +822,22 @@ of 9.1 along a line (with `M = 0`) by the step rule in the module docs,
 and `reference::surface_irradiance` and `reference::gas_irradiance` give
 the light at a surface point (9.4). The checks are `tests/gas_light.rs`.
 
+Light scattered more than once (`rendering.md` 9.6): the reference is
+`reference::scattered_more`, random walks with a fixed seed and their
+standard error. The estimate is module `multiple`, on the CPU in `f64`
+(built for wasm too): after Hillaire (2020), everything after the first
+scattering spread evenly over directions, `M = L_2 / (1 - f)` from the
+light scattered twice and the share scattered again, along 64 lines
+from each point, from the frame's own gas tiles and coarse tops.
+`multiple::Table` holds `M` per unit of a light's irradiance with
+nothing in the way by place, height, the light's cosine from the normal,
+and its direction around the normal, so it does not depend on where a
+light is (`multiple::GPU_SIZE`: 3.0 MiB a frame, 8 filtered reads a
+light); it is made in parts. `reference::march_line_with` and
+`reference::gas_irradiance_with` add `k_s M` from the tables, the CPU
+result the GPU port matches. The checks and the measured errors are
+`tests/scattered_more.rs`.
+
 Rhythms (`rendering.md` 7.12, `matter-format.md` 13.4, module
 `rhythm`): a sheet mesh keeps its tile's rhythm rates and own and parent
 terms (`SheetMesh::rhythms`, `None` without rhythms). Each tick

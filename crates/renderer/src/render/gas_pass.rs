@@ -275,6 +275,7 @@
 //! `the_gas_light_on_a_tilted_surface_matches_the_reference`, the example
 //! gases, the three groups the gas views are judged in).
 
+use super::gpu_timer::{GpuTimer, Scope};
 use super::scene::{GasDraw, Scene};
 use crate::blockers::FrameShade;
 use crate::gas::GasGpu;
@@ -907,6 +908,7 @@ impl GasPass {
         blockers: &wgpu::Buffer,
         size: (u32, u32),
         pre: f32,
+        timer: &GpuTimer,
     ) -> bool {
         self.frame += 1;
         let frame = self.frame;
@@ -1063,7 +1065,7 @@ impl GasPass {
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas optical depth table"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_compute(Scope::GasLookups),
                 });
                 pass.set_pipeline(&self.table_pipeline);
                 pass.set_bind_group(0, &t0, &[]);
@@ -1110,7 +1112,7 @@ impl GasPass {
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas clearance map"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_compute(Scope::GasLookups),
                 });
                 if from == 0 {
                     pass.set_pipeline(&self.map_start_pipeline);
@@ -1240,7 +1242,7 @@ impl GasPass {
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas surface lookup"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_compute(Scope::GasLookups),
                 });
                 if from == 0 {
                     pass.set_pipeline(&self.depth_lookup_pipeline);
@@ -1302,6 +1304,7 @@ impl GasPass {
         radiance: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         size: (u32, u32),
+        timer: &GpuTimer,
     ) -> usize {
         if scene.gas.is_empty() {
             return 0;
@@ -1389,7 +1392,7 @@ impl GasPass {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas lattice"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_compute(Scope::Gas),
                 });
                 pass.set_pipeline(&self.lattice_pipeline);
                 pass.set_bind_group(0, &g0, &[]);
@@ -1441,7 +1444,7 @@ impl GasPass {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_render(Scope::Gas),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1477,7 +1480,7 @@ impl GasPass {
                 // passes).
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas marching work"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_compute(Scope::Gas),
                 });
                 pass.set_pipeline(&self.args_pipeline);
                 pass.set_bind_group(1, &a1, &[]);
@@ -1486,7 +1489,7 @@ impl GasPass {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gas marching pixels"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.scope_compute(Scope::Gas),
                 });
                 pass.set_pipeline(&self.march_pipeline);
                 pass.set_bind_group(0, &m0, &[]);

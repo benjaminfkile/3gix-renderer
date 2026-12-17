@@ -7,6 +7,14 @@
 # one line per view and one overall line for the commit message, and exits
 # non-zero on any breach.
 #
+# Each view's line also gives the GPU time per frame of gas and light
+# (rendering.md sections 5.2 and 9: the gas pass, its rebuilds, the
+# volumes' shares, and what the gas adds to the surface pass), from the
+# "gpu" object of --stats-json, which times the view's frames with its gas
+# and without. It is judged against "gpu_added_ms" of the view in the
+# baseline once the owner accepts one, and only reported until then. A
+# device without timestamp queries reports "-".
+#
 # The hub comes from the environment like the renderer's own settings:
 # GX_HUB_URL, GX_API_KEY, GX_SPACE_ID (and GX_BUILD_ID if set). The views'
 # frame and direction are picked by rule from whatever universe the hub
@@ -28,7 +36,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keep) keep=$2; shift ;;
         --baseline) baseline=$2; shift ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         *) echo "perf-budget: unknown argument $1" >&2; exit 2 ;;
     esac
     shift

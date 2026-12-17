@@ -34,6 +34,8 @@ use renderer::protocol::{Attachment, Routes};
 use renderer::reference::{
     self, GasFrame, Light, Matter, Placement, Quality, Scene as RefScene, Tops,
 };
+use renderer::render::gpu::Exposure;
+use renderer::render::gpu_timer::Scope;
 use renderer::render::headless::Headless;
 use renderer::render::scene::{GasDraw, MeshMode, Scene, SurfaceDraw, TileDraw};
 use renderer::stream::{FetchEvent, Fetcher, FetcherOptions};
@@ -769,10 +771,16 @@ fn the_gpu_time_over_the_streamed_tiles_is_measured() {
         for with_gas in [true, false] {
             let d = build(&s, mesh, &view, with_gas);
             let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
-            for _ in 0..30 {
-                gpu.render(&d.scene, None).unwrap();
+            gpu.render(&d.scene, None).unwrap();
+            // The parts timed apart (`render::gpu_timer`): the gas pass
+            // runs in every frame with gas and in none without.
+            let r = gpu.time_frames(&d.scene, Exposure::default(), 30);
+            if r.timed {
+                let gas = r.scope(Scope::Gas);
+                assert_eq!(gas.runs, if with_gas { r.frames } else { 0 }, "{name}");
             }
-            times.push(gpu.frame_times().gpu_p95_ms);
+            eprintln!("1280x720 streamed {name}, gas {with_gas}: {}", r.to_json());
+            times.push(r.frame_p95_ms);
         }
         eprintln!(
             "1280x720 streamed {name}: GPU p95 with gas {:?} ms, without {:?} ms",

@@ -2385,6 +2385,29 @@ impl Renderer {
         self.stats
     }
 
+    /// The GPU time of the frames drawn since the last
+    /// [`Renderer::reset_gpu_times`] (or since the start): the whole frame
+    /// and each timed part ([`super::gpu_timer::Scope`]), as far as read
+    /// back.
+    pub fn gpu_report(&self) -> super::gpu_timer::GpuReport {
+        self.gpu_timer.report()
+    }
+
+    /// Forgets the GPU times recorded so far ([`Renderer::gpu_report`]),
+    /// after waiting for the frames in flight.
+    pub fn reset_gpu_times(&mut self) {
+        self.finish_gpu_times();
+        self.gpu_timer.reset_times();
+    }
+
+    /// Waits for the GPU to finish every frame submitted and takes their
+    /// times in ([`Renderer::gpu_report`]): for runs that time a set
+    /// number of frames, not for the frame loop.
+    pub fn finish_gpu_times(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.gpu_timer.collect();
+    }
+
     /// Every timed frame's GPU time and every frame's recording time so
     /// far, milliseconds, for a flight report.
     pub fn frame_time_samples(&self) -> (&crate::clock::StepTimes, &crate::clock::StepTimes) {
@@ -3183,6 +3206,7 @@ impl Renderer {
                 &self.blocker_data,
                 (self.width, self.height),
                 pre,
+                &self.gpu_timer,
             );
             if remade {
                 self.rebind_surface();
@@ -3208,7 +3232,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: self.gpu_timer.start(),
+                timestamp_writes: self.gpu_timer.start_surface(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3352,6 +3376,7 @@ impl Renderer {
                 &self.surface_globals,
                 &self.blocker_data,
                 self.frame,
+                &self.gpu_timer,
             );
             stats.volume_shares = self.volume_light.made;
             let depth_view = &self.targets.depth;
@@ -3446,6 +3471,7 @@ impl Renderer {
                 &self.targets.radiance,
                 &self.targets.depth,
                 (self.width, self.height),
+                &self.gpu_timer,
             );
             stats.gas_work = self.gas.work;
         }

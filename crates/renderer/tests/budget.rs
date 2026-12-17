@@ -38,6 +38,17 @@
 //!   and across three faces, timed over 50 runs each; the median and 95th
 //!   percentile are printed, no limit is asserted yet.
 //!
+//! - **Gas layers.** A frame with surface tiles, with and without the core
+//!   library's two example gas modules as layers over it (`rendering.md`
+//!   section 9 items 2 and 7): with them, the frame step at 1280 x 720
+//!   over a moving camera keeps the limits of section 5.2 (95th
+//!   percentile at most 4 ms, maximum at most 16 ms; release only, as
+//!   above), the view settles in as many selection rounds as without
+//!   them, and no gas layer computes a tile finer than
+//!   [`renderer::gas::GAS_LEVEL`]: the uneven module, whose tiles go
+//!   finer, computes only its level-0 tiles, and its finer keys are taken
+//!   as ended.
+//!
 //! The watertightness proof of section 2.5 belongs to surface extraction
 //! and comes with it.
 //!
@@ -46,6 +57,9 @@
 //! around the boundary, so the 0.5 level is exactly the shape's surface
 //! (`matter-format.md` section 3.3). Nothing here is shaped like any
 //! particular body.
+
+#[path = "common/universe.rs"]
+mod universe;
 
 use gx_core::frames::FrameSystem;
 use gx_core::key::CellKey;
@@ -1169,4 +1183,196 @@ fn sheets_at_4096_tiles() {
         assert!(p95 <= 4.0, "sheet arrivals p95 {p95:.3} ms, at most 4 ms");
         assert!(max <= 16.0, "sheet arrivals max {max:.3} ms, at most 16 ms");
     }
+}
+
+const GAS_MODULE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/example-module-gas/module.wasm"
+));
+const UNEVEN_GAS_MODULE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/example-module-gas-uneven/module.wasm"
+));
+
+/// The frame with surface tiles of the gas test.
+const GAS_BODY: u64 = 3;
+/// Its reference radius, meters: made up.
+const GAS_RADIUS: f64 = 41_300.0;
+
+/// A root, a solid frame with a rolling surface to level 4, and a light,
+/// with the two example gas modules as layers over the surface frame
+/// when `with_gas`. Every value is made up.
+fn gas_universe(with_gas: bool) -> universe::Universe {
+    use renderer::mock_hub::{MockLayer, SectionMaker as Maker};
+    use renderer::protocol::Attachment;
+    use universe::{rolling, Body, Matter, SurfaceSpec, Universe};
+    let mut body = Body::new(GAS_BODY, 1, 4.0 * GAS_RADIUS, 1.0e3, [0.0; 3]);
+    body.matter = Matter::Solid(0.5 * GAS_RADIUS);
+    body.surface = Some(SurfaceSpec {
+        radius_xy: GAS_RADIUS,
+        radius_z: GAS_RADIUS,
+        height: rolling(700.0),
+        max_height: 700.0,
+        max_level: 4,
+        temperature: 260.0,
+    });
+    let mut light = Body::new(9, 1, 3000.0, 1.0, [9.0 * GAS_RADIUS, 0.0, 2.0 * GAS_RADIUS]);
+    light.matter = Matter::Hot(1100.0, 6100.0);
+    let bodies = vec![
+        Body::new(
+            1,
+            gx_core::registry::ROOT_PARENT,
+            40.0 * GAS_RADIUS,
+            0.0,
+            [0.0; 3],
+        ),
+        body,
+        light,
+    ];
+    let gas_layer = |id: &str, module: &[u8]| -> MockLayer {
+        let mut l = stored_layer(id, 4, Maker(Arc::new(|_| Vec::new())));
+        l.module = module.to_vec();
+        l.stored = None;
+        l.sheet = true;
+        l.attachment = Attachment::Frames(vec![GAS_BODY]);
+        l
+    };
+    let extra = if with_gas {
+        vec![
+            gas_layer("zgas-a", GAS_MODULE),
+            gas_layer("zgas-b", UNEVEN_GAS_MODULE),
+        ]
+    } else {
+        Vec::new()
+    };
+    Universe::start_with(bodies, extra)
+}
+
+/// A camera over the gas frame at `height` meters above its reference
+/// radius, at `angle` radians around its z axis, looking along the
+/// surface and down.
+fn gas_camera(height: f64, angle: f64) -> Camera {
+    let (s, c) = angle.sin_cos();
+    let r = GAS_RADIUS + height;
+    let position = Vec3::new(r * c, r * s, 0.0);
+    let ahead = Vec3::new(-s, c, 0.0).scale(4.0 * height);
+    let down = Vec3::new(c, s, 0.0).scale(-1.5 * height);
+    Camera {
+        frame_id: GAS_BODY,
+        ..camera(position, position + ahead + down)
+    }
+}
+
+/// Settles `u` at `cam` in rounds as [`settle_in_rounds`] does: a step
+/// applies what arrived and starts a selection, the selection lands, a
+/// second step asks for what it needs, and everything asked for arrives.
+/// Returns the selection rounds it took.
+fn settle_gas_in_rounds(u: &mut universe::Universe, cam: &Camera) -> u64 {
+    let seen = Seen::instant(u.sim.system(), cam);
+    for _ in 0..64 {
+        u.t += 0.016;
+        matter_step(&mut u.world, &mut u.fetcher, &seen, VIEW, u.t);
+        u.world.wait_selection();
+        matter_step(&mut u.world, &mut u.fetcher, &seen, VIEW, u.t);
+        if u.world.ready() {
+            return u.world.selection_rounds();
+        }
+        let start = Instant::now();
+        while u.fetcher.busy() {
+            u.fetcher.wait_for_events(Duration::from_millis(5));
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "the fetcher hangs"
+            );
+        }
+    }
+    panic!("the view over the gas did not settle in 64 rounds");
+}
+
+/// Gas layers over a frame with surface tiles (module docs).
+#[test]
+fn gas_layers_keep_the_step_limits_and_the_rounds() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let height = 3000.0;
+    let mut rounds = Vec::new();
+    for with_gas in [false, true] {
+        let mut u = gas_universe(with_gas);
+        let n = settle_gas_in_rounds(&mut u, &gas_camera(height, 0.0));
+        println!("budget: over the gas frame, gas layers {with_gas}: {n} rounds");
+        rounds.push(n);
+        if !with_gas {
+            continue;
+        }
+        // The gas arrived, at level 0 only.
+        let gas = u.world.surfaces().gas_counts();
+        assert!(gas.arrived > 0 && gas.failed == 0, "{gas:?}");
+        // The camera moves every step along the surface.
+        let before = u.world.step_times().count();
+        let steps = 200usize;
+        for i in 0..steps {
+            u.t += 1.0 / 60.0;
+            let cam = gas_camera(height, 0.002 * i as f64);
+            let seen = Seen::instant(u.sim.system(), &cam);
+            matter_step(&mut u.world, &mut u.fetcher, &seen, VIEW, u.t);
+            u.fetcher.wait_for_events(Duration::from_millis(1));
+        }
+        assert_eq!((u.world.step_times().count() - before) as usize, steps);
+        let times = u.world.step_times();
+        let p95 = times.recent_percentile(steps, 95.0).unwrap();
+        let max = times.recent_percentile(steps, 100.0).unwrap();
+        println!(
+            "budget: frame step over the gas, {steps} steps: p50 {:.3} ms, p95 {p95:.3} ms, max {max:.3} ms, {} gas tiles held",
+            times.recent_percentile(steps, 50.0).unwrap(),
+            gas.arrived
+        );
+        if cfg!(debug_assertions) {
+            println!("budget: debug build, the frame step over the gas is not timed");
+        } else {
+            assert!(
+                p95 <= 4.0,
+                "frame step p95 {p95:.3} ms over the gas, at most 4 ms"
+            );
+            assert!(
+                max <= 16.0,
+                "frame step max {max:.3} ms over the gas, at most 16 ms"
+            );
+        }
+        // Let everything asked for finish, then count what each gas layer
+        // computed: its registry section and its level-0 tiles of the six
+        // faces at most, nothing finer, and the finer keys the surface
+        // asked for taken as ended.
+        let start = Instant::now();
+        while u.fetcher.busy() {
+            u.fetcher.wait_for_events(Duration::from_millis(5));
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "the fetcher hangs"
+            );
+        }
+        let layers = u.fetcher.worker_stats().layer_times();
+        let computed = |id: &str| {
+            (layers.iter())
+                .find(|(l, _)| l == id)
+                .map_or(0, |(_, t)| t.sections)
+        };
+        assert_eq!(renderer::gas::GAS_LEVEL, 0);
+        for id in ["zgas-a", "zgas-b"] {
+            println!("budget: gas layer {id}: {} sections computed", computed(id));
+        }
+        for id in ["zgas-a", "zgas-b"] {
+            let n = computed(id);
+            assert!(
+                (2..=7).contains(&n),
+                "{id}: {n} sections computed, only its registry section and the six level-0 tiles may be"
+            );
+        }
+        assert!(
+            u.fetcher.stats().directions.layers_ended > 0,
+            "the surface's finer keys were asked for, and their gas taken as ended"
+        );
+    }
+    assert_eq!(
+        rounds[0], rounds[1],
+        "the gas layers change the selection rounds"
+    );
 }

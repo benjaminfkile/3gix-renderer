@@ -26,6 +26,13 @@
 //! - `{"kind":"second", ...}`: one per second ([`second_line`]).
 //! - `{"kind":"summary", ...}`: the whole flight, written as it ends.
 //!
+//! The GPU time is `gpu_ms` per frame and `gpu_scopes`, the whole
+//! flight's times of the parts the GPU timer times apart
+//! (`crate::render::gpu_timer::GpuReport::to_json`): the surface pass, and
+//! the gas pass, its rebuilds, and the volumes' shares that `rendering.md`
+//! section 9 adds, each with `per_frame_ms`, its time spread over every
+//! frame timed.
+//!
 //! Times are milliseconds unless the name says seconds. A list of times
 //! is given as `{"n", "p50", "p95", "max"}`.
 
@@ -66,6 +73,10 @@ pub struct Sample {
     pub draw_cpu_ms: Vec<f64>,
     /// Each timed frame on the GPU.
     pub gpu_ms: Vec<f64>,
+    /// The GPU time of the whole flight so far, the frame's and each timed
+    /// part's (`crate::render::gpu_timer::Scope`): what `rendering.md`
+    /// section 9 adds, beside the surface pass.
+    pub gpu_scopes: crate::render::gpu_timer::GpuReport,
     /// Each drawn frame's wait for the display.
     pub display_wait_ms: Vec<f64>,
     /// Time from each drawn frame to the next.
@@ -402,6 +413,7 @@ pub fn second_line(s: &Sample) -> Value {
         "matter_ms": spread(&s.matter_ms),
         "draw_cpu_ms": spread(&s.draw_cpu_ms),
         "gpu_ms": spread(&s.gpu_ms),
+        "gpu_scopes": s.gpu_scopes.to_json(),
         "display_wait_ms": spread(&s.display_wait_ms),
         "phases_ms": phases(&s.phases),
         "tile_triangles": triangle_sizes(&s.triangle_sizes),
@@ -621,6 +633,7 @@ impl Writer {
             "matter_ms": whole(&self.matter),
             "draw_cpu_ms": whole(&self.draw_cpu),
             "gpu_ms": whole(&self.gpu),
+            "gpu_scopes": self.last.as_ref().map(|s| s.gpu_scopes.to_json()),
             "display_wait_ms": whole(&self.display_wait),
             "draw_gap_ms": whole(&self.draw_gap),
             "computed": m.sections_computed,

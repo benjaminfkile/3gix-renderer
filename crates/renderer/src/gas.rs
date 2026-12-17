@@ -35,8 +35,15 @@ use std::sync::Arc;
 /// (`rendering.md` section 9 item 7, `G`). Every key of a gas layer at a
 /// finer level is taken as arrived and empty at once, as below a tile
 /// flagged ENDS: never asked for, read, computed, or uploaded, and nothing
-/// waits for it. Set to 0 for now: a later task of this wave fixes it by
-/// measurement against the budget of `rendering.md` section 5.
+/// waits for it.
+///
+/// Fixed at 0 by measurement against `rendering.md` section 5, for three
+/// reasons: nothing in this wave emits gas finer than level 0 to draw;
+/// the gas pass is already above its GPU target of section 5.2 at level 0,
+/// so finer gas has no room in the budget; and the levels above 0 are not
+/// built (the selection asks for the level-0 keys over the whole frame
+/// and nothing finer). The measured numbers at level 0 are in `plan.md` of
+/// the build, `docs/build/gas-light/plan.md` in the hub.
 ///
 /// The tiles of levels 0 to `GAS_LEVEL` are wanted over the whole frame:
 /// at 0 these are the level-0 surface keys of all six faces, which every
@@ -196,6 +203,16 @@ impl GasField {
         tiles
             .filter_map(|t| t.heights.last().map(|&h| f64::from(h)))
             .reduce(f64::max)
+    }
+
+    /// The lowest stored height of any tile held, meters above the
+    /// reference ellipsoid: below it there is no gas. `None` when the field
+    /// holds no tile.
+    pub fn lowest(&self) -> Option<f64> {
+        let tiles = self.layers.iter().flat_map(|l| l.tiles.values());
+        tiles
+            .filter_map(|t| t.heights.first().map(|&h| f64::from(h)))
+            .reduce(f64::min)
     }
 
     /// The smallest gap, meters, between two neighbouring stored heights of
