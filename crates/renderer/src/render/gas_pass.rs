@@ -46,8 +46,13 @@
 //! of `GasField::sample`, tested in `gas.rs` on points across face edges).
 //! For the example gases of the tests: 41 levels, 8.3 MB.
 //!
+//! Steps 1 and the surface lookup ("Surfaces under gas") run in
+//! [`GasPass::prepare`], before the surface pass; steps 2 to 4 in
+//! [`GasPass::draw`], after it.
+//!
 //! A frame without gas draws nothing here and costs nothing: no pass is
-//! begun and nothing is made.
+//! begun and nothing is made (the surface lookup's buffer is 16 bytes and
+//! a surface draw reads one word of its model to know it has no gas).
 //!
 //! # The light arriving at a step sample
 //!
@@ -194,6 +199,55 @@
 //! or cosines changed nothing. Size `8 x 96 x 32 x 150` texels of 8 bytes,
 //! 29.5 MB.
 
+//! # Surfaces under gas
+//!
+//! `rendering.md` section 9 item 4 on surface tiles, sheets' tops, and
+//! what lies below a sheet (`shaders/surface.wgsl`, `under_gas`,
+//! `gas_through`, `gas_irradiance`). Per frame with gas, one segment of
+//! the surface lookup ([`GasPass::surface_light`], [`SURFACE_SEGMENT`]
+//! values, 5.3 MB), made by `cs_surface_depth` and `cs_surface_gas` when
+//! the optical depth table is made or the clearance map is made new (so
+//! when a light has turned [`GRID_TURN`] as seen from the frame, the rule
+//! of section 4 for a change of light), its header (the frame's origin
+//! relative to the camera, its radii) written each frame:
+//!
+//! - `T_l`: over the coarse tops' own grid ([`SL_T_SIDE`] per face edge),
+//!   at the coarse top `h0` and at `h1`, an eighth of the gas above it,
+//!   per light the logarithm of the optical depth toward the light, read
+//!   from the optical depth table (8 filtered reads each). A surface point
+//!   reads it bilinearly between the four places around it, exponential
+//!   in height between `h0` and `h1` (a point below the top taken as on
+//!   it): 4 x (2 + 6) values per light. Every light's irradiance at the
+//!   point is multiplied by it.
+//! - `E_g`: over a coarser grid ([`SL_E_SIDE`] per face edge), at the
+//!   coarse top, `F = integral over the half space above the ellipsoid's
+//!   plane of L_g(w) w dw` per band, from [`SL_DIRECTIONS`] lines marched
+//!   by the gas pass's own march (even in solid angle) out of the ball
+//!   around the gas; a point reads `E_g = max(0, n . F)`, bilinear between
+//!   the four places around it (36 values). This is exact for the
+//!   ellipsoid's normal up to the directions marched; for a tilted normal
+//!   it counts the directions below its own plane with a negative weight
+//!   and leaves out those below the ellipsoid's plane. A point above the
+//!   coarse top takes the value at the top. The surface adds
+//!   `(albedo / pi) E_g`; a sheet's top, and what is below a sheet, take
+//!   it through the sheet's `T` along the normal; the mirror term does not
+//!   reflect the gas.
+//!
+//! Measured against the reference (`tests/gas_tiles_drawn.rs`,
+//! `surfaces_under_the_gas_match_the_reference`, the example gases, the
+//! surface seen from above the gas): in full light within 1.8 percent;
+//! near the edge of the lit side and past it the coarse `E_g` grid is off
+//! (15 to 36 percent at 80 to 89 degrees from the point under the light,
+//! 17 to 190 percent past the edge where only the gas lights the surface,
+//! with 33 places per face edge; 54 to 700 percent with 17): `E_g` falls
+//! faster across the edge than the grid's spacing, and bilinear reading
+//! carries light into the dark side. A finer grid near the edge, or one
+//! that follows the light, is left to do.
+//!
+//! Work: `cs_surface_depth` `6 x 65 x 65` invocations of `16 L` table
+//! lookups; `cs_surface_gas` `6 x 33 x 33 x 64` lines of the gas pass's
+//! march, each up to [`SLICES`] spans. Both only when a light has turned.
+
 use super::scene::{GasDraw, Scene};
 use crate::blockers::FrameShade;
 use crate::gas::GasGpu;
@@ -228,6 +282,27 @@ pub const GRID_TURN: f64 = 1.0 / 512.0;
 /// Rows of the clearance map (of its [`MAP_SIDE`]) made again in one frame
 /// while the old map serves: the map is made again over 32 frames.
 pub const MAP_PART: u32 = 8;
+/// Places per face edge of the surface lookup's light grid (`SL_T_SIDE`
+/// in the shaders; module docs, "Surfaces under gas"): the coarse tops'
+/// own grid.
+pub const SL_T_SIDE: u32 = 65;
+/// Values per place of the light grid (`SL_T_STRIDE`): the heights `h0`
+/// and `h1`, and per light the logarithm of the optical depth per band at
+/// each.
+pub const SL_T_STRIDE: u32 = 2 + 6 * crate::light::MAX_LIGHTS as u32;
+/// Places per face edge of the surface lookup's grid of the gas's light
+/// (`SL_E_SIDE`).
+pub const SL_E_SIDE: u32 = 33;
+/// Values per place of the gas's light grid (`SL_E_STRIDE`): `F` per band.
+pub const SL_E_STRIDE: u32 = 9;
+/// Values of the header of a frame's surface lookup (`SL_HEADER`).
+pub const SL_HEADER: u32 = 8;
+/// Directions marched per place of the gas's light grid (`SL_RINGS x
+/// SL_TURNS` in `shaders/gas.wgsl`).
+pub const SL_DIRECTIONS: u32 = 64;
+/// Values of one frame's segment of the surface lookup.
+pub const SURFACE_SEGMENT: u32 =
+    SL_HEADER + 6 * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE + 6 * SL_E_SIDE * SL_E_SIDE * SL_E_STRIDE;
 /// The format of the gas pass's targets and tables.
 const GAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// No blocker is the frame's own (`NO_BLOCKER` in `shaders/gas.wgsl`).
@@ -499,6 +574,9 @@ struct FrameGas {
     grid_key: Option<GridKey>,
     next: Option<Rebuild>,
     last_drawn: u64,
+    /// The first value of the segment of [`GasPass::surface_light`] its
+    /// surface lookup was made into, if made.
+    surface_for: Option<u32>,
 }
 
 /// A clearance map being made again a part at a time ([`MAP_PART`] rows a
@@ -519,7 +597,17 @@ pub struct GasPass {
     map_start_pipeline: wgpu::ComputePipeline,
     map_pipeline: wgpu::ComputePipeline,
     table_pipeline: wgpu::ComputePipeline,
+    depth_lookup_pipeline: wgpu::ComputePipeline,
+    gas_lookup_pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
+    /// The surface lookup of every frame with gas, one segment of
+    /// [`SURFACE_SEGMENT`] values each (module docs, "Surfaces under
+    /// gas"); 16 bytes when no frame has gas.
+    surface: wgpu::Buffer,
+    /// The segments [`GasPass::surface`] holds.
+    surface_count: usize,
+    /// Surface lookups made since the pass was built.
+    pub lookups_made: u64,
     /// The list of pixels that march their own line and the work it makes
     /// (`cs_march_args`), kept while the picture's size holds.
     marching: Option<(wgpu::Buffer, wgpu::Buffer, (u32, u32))>,
@@ -604,6 +692,8 @@ impl GasPass {
         let map_start_pipeline = compute("cs_map_start");
         let map_pipeline = compute("cs_light_map");
         let table_pipeline = compute("cs_depth_table");
+        let depth_lookup_pipeline = compute("cs_surface_depth");
+        let gas_lookup_pipeline = compute("cs_surface_gas");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gas grid"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -618,7 +708,12 @@ impl GasPass {
             map_start_pipeline,
             map_pipeline,
             table_pipeline,
+            depth_lookup_pipeline,
+            gas_lookup_pipeline,
             sampler,
+            surface: surface_buffer(device, 0),
+            surface_count: 0,
+            lookups_made: 0,
             marching: None,
             lattice: None,
             behind: None,
@@ -657,7 +752,24 @@ impl GasPass {
             })
             .sum();
         let marching = (self.marching.as_ref()).map_or(0, |(l, a, _)| l.size() + a.size());
-        targets + behind + marching + frames
+        targets + behind + marching + frames + self.surface.size()
+    }
+
+    /// The surface lookup's buffer, read by the surface pass (binding 3 of
+    /// its group 0).
+    pub fn surface_light(&self) -> &wgpu::Buffer {
+        &self.surface
+    }
+
+    /// Holds `count` segments in the surface lookup's buffer; true when it
+    /// was made again.
+    fn surface_segments(&mut self, device: &wgpu::Device, count: usize) -> bool {
+        if count == self.surface_count {
+            return false;
+        }
+        self.surface = surface_buffer(device, count);
+        self.surface_count = count;
+        true
     }
 
     fn lattice(&mut self, device: &wgpu::Device, lattice: Lattice) -> &LatticeTargets {
@@ -731,13 +843,16 @@ impl GasPass {
         self.frames.values().any(|f| f.next.is_some())
     }
 
-    /// Draws the gas of `scene` (module docs) into `radiance` (the texture
-    /// `radiance_texture`, which can be copied from), the lines ending at
-    /// `depth`. `globals` and `blockers` are the surface pass's uniforms
+    /// Readies the gas of `scene` before the surface pass (module docs,
+    /// "Order" steps 1 and "Surfaces under gas"): each frame's packed gas,
+    /// optical depth table, clearance map, and surface lookup, and its
+    /// uniform. `globals` and `blockers` are the surface pass's uniforms
     /// and coarse matter, written for this frame; `size` is the picture's
-    /// size and `pre` the pre-exposure. Returns the frames drawn.
+    /// size and `pre` the pre-exposure. Returns true when the surface
+    /// lookup's buffer was made again (the surface pass's bind group must
+    /// then be made again, [`GasPass::surface_light`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(
+    pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -745,12 +860,9 @@ impl GasPass {
         scene: &Scene,
         globals: &wgpu::Buffer,
         blockers: &wgpu::Buffer,
-        radiance_texture: &wgpu::Texture,
-        radiance: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
         size: (u32, u32),
         pre: f32,
-    ) -> usize {
+    ) -> bool {
         self.frame += 1;
         let frame = self.frame;
         self.work = GasWork::default();
@@ -759,40 +871,15 @@ impl GasPass {
             self.lattice = None;
             self.behind = None;
             self.marching = None;
-            return 0;
+            return self.surface_segments(device, 0);
         }
+        let remade = self.surface_segments(device, scene.gas.len());
         let tan_y = f64::from((0.5 * scene.fov_y).tan());
         let lattice = (scene.gas.iter())
             .map(|d| Lattice::for_gas(size, tan_y, &d.gas, d.origin))
             .min_by_key(|l| l.cell)
             .expect("gas is not empty");
         let light_count = scene.lights.len().min(crate::light::MAX_LIGHTS);
-        let behind = self.behind(device, size);
-        if self.marching.as_ref().is_none_or(|(_, _, s)| *s != size) {
-            let list = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gas marching pixels"),
-                size: 16 + 4 * u64::from(size.0) * u64::from(size.1),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let args = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gas marching work"),
-                size: 12,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
-                mapped_at_creation: false,
-            });
-            self.marching = Some((list, args, size));
-        }
-        let (list, args, _) = self.marching.clone().expect("made above");
-        let behind_view = behind.create_view(&wgpu::TextureViewDescriptor::default());
-        let targets = self.lattice(device, lattice);
-        let light_view = (targets.light).create_view(&wgpu::TextureViewDescriptor::default());
-        let share_view = (targets.share).create_view(&wgpu::TextureViewDescriptor::default());
-        let end_view = (targets.end).create_view(&wgpu::TextureViewDescriptor::default());
-        self.work.cell = lattice.cell;
-        self.work.slices = lattice.slices;
-        self.work.cells = u64::from(lattice.cells.0) * u64::from(lattice.cells.1);
-        let mut drawn = 0;
         for draw in &scene.gas {
             let id = draw.gas.frame_id;
             let data_of = Arc::as_ptr(&draw.gas) as usize;
@@ -833,6 +920,7 @@ impl GasPass {
                         grid_key: None,
                         next: None,
                         last_drawn: frame,
+                        surface_for: None,
                     },
                 );
             }
@@ -842,13 +930,8 @@ impl GasPass {
             let shade = scene.shade.frames.get(&id).cloned().unwrap_or_default();
             let mut uniform =
                 globals_for(scene, draw, &shade, own, light_count, size, pre, lattice);
-            let marched = lattice.cells_meeting(scene, draw, size);
-            self.work.marched += marched;
-            self.work.step_samples += marched * u64::from(lattice.slices + 1);
-            self.work.reads_per_sample = self
-                .work
-                .reads_per_sample
-                .max(reads_per_sample(&draw.gas, light_count));
+            let first = surface_first_of(scene, id);
+            uniform.depth[2] = first as f32;
             let f = self.frames.get_mut(&id).expect("inserted above");
             f.last_drawn = frame;
             let lights = light_count.max(1);
@@ -916,6 +999,7 @@ impl GasPass {
                     ],
                 })
             };
+            let mut lookup_stale = f.table_low != Some(draw.low);
             if f.table_low != Some(draw.low) {
                 // The optical depth table: made when the gas or the frame's
                 // lowest top changes, never when a light turns.
@@ -996,9 +1080,11 @@ impl GasPass {
                 }
                 if whole {
                     f.grid_key = Some(key);
+                    lookup_stale = true;
                 } else if let Some(r) = f.next.as_mut() {
                     r.done = to;
                     if to >= layers {
+                        lookup_stale = true;
                         // Done: swapped in, and drawn from this frame on.
                         let r = f.next.take().expect("held above");
                         f.map = Some(r.map);
@@ -1006,6 +1092,167 @@ impl GasPass {
                     }
                 }
             }
+            // The surface lookup (module docs, "Surfaces under gas"): its
+            // header each frame; the rest when the optical depth table or
+            // the clearance map is made new, or its place in the buffer
+            // moved.
+            let header = [
+                draw.origin[0] as f32,
+                draw.origin[1] as f32,
+                draw.origin[2] as f32,
+                draw.gas.radius_xy as f32,
+                draw.gas.radius_z as f32,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            queue.write_buffer(
+                &self.surface,
+                4 * u64::from(first),
+                bytemuck::cast_slice(&header),
+            );
+            if remade || lookup_stale || f.surface_for != Some(first) {
+                f.surface_for = Some(first);
+                self.lookups_made += 1;
+                let map_view = (f.map.as_ref().expect("made above"))
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                // The optical depths read the gas's uniform, the coarse
+                // tops, and the table (filtered) alone.
+                let d0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas surface depths globals"),
+                    layout: &self.depth_lookup_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        buffer_entry(0, globals),
+                        buffer_entry(1, &f.uniform),
+                        buffer_entry(2, blockers),
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                });
+                let d1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas surface depths"),
+                    layout: &self.depth_lookup_pipeline.get_bind_group_layout(1),
+                    entries: &[
+                        texture_entry(19, &table_view),
+                        buffer_entry(23, &self.surface),
+                    ],
+                });
+                let e0 = group0(self.gas_lookup_pipeline.get_bind_group_layout(0));
+                let e1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas surface light"),
+                    layout: &self.gas_lookup_pipeline.get_bind_group_layout(1),
+                    entries: &[
+                        texture_entry(15, &map_view),
+                        buffer_entry(16, &f.dirs),
+                        texture_entry(19, &table_view),
+                        buffer_entry(23, &self.surface),
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gas surface lookup"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.depth_lookup_pipeline);
+                pass.set_bind_group(0, &d0, &[]);
+                pass.set_bind_group(1, &d1, &[]);
+                pass.dispatch_workgroups(SL_T_SIDE.div_ceil(8), (6 * SL_T_SIDE).div_ceil(8), 1);
+                pass.set_pipeline(&self.gas_lookup_pipeline);
+                pass.set_bind_group(0, &e0, &[]);
+                pass.set_bind_group(1, &e1, &[]);
+                pass.dispatch_workgroups(6 * SL_E_SIDE * SL_E_SIDE, 1, 1);
+            }
+        }
+        self.frames.retain(|_, f| f.last_drawn == frame);
+        remade
+    }
+
+    /// Draws the gas of `scene` (module docs) into `radiance` (the texture
+    /// `radiance_texture`, which can be copied from), the lines ending at
+    /// `depth`, after [`GasPass::prepare`] readied it this frame.
+    /// `globals` and `blockers` are the surface pass's uniforms and coarse
+    /// matter; `size` is the picture's size. Returns the frames drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        globals: &wgpu::Buffer,
+        blockers: &wgpu::Buffer,
+        radiance_texture: &wgpu::Texture,
+        radiance: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        size: (u32, u32),
+    ) -> usize {
+        if scene.gas.is_empty() {
+            return 0;
+        }
+        let tan_y = f64::from((0.5 * scene.fov_y).tan());
+        let lattice = (scene.gas.iter())
+            .map(|d| Lattice::for_gas(size, tan_y, &d.gas, d.origin))
+            .min_by_key(|l| l.cell)
+            .expect("gas is not empty");
+        let light_count = scene.lights.len().min(crate::light::MAX_LIGHTS);
+        let behind = self.behind(device, size);
+        if self.marching.as_ref().is_none_or(|(_, _, s)| *s != size) {
+            let list = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gas marching pixels"),
+                size: 16 + 4 * u64::from(size.0) * u64::from(size.1),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let args = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gas marching work"),
+                size: 12,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            self.marching = Some((list, args, size));
+        }
+        let (list, args, _) = self.marching.clone().expect("made above");
+        let behind_view = behind.create_view(&wgpu::TextureViewDescriptor::default());
+        let targets = self.lattice(device, lattice);
+        let light_view = (targets.light).create_view(&wgpu::TextureViewDescriptor::default());
+        let share_view = (targets.share).create_view(&wgpu::TextureViewDescriptor::default());
+        let end_view = (targets.end).create_view(&wgpu::TextureViewDescriptor::default());
+        self.work.cell = lattice.cell;
+        self.work.slices = lattice.slices;
+        self.work.cells = u64::from(lattice.cells.0) * u64::from(lattice.cells.1);
+        let mut drawn = 0;
+        for draw in &scene.gas {
+            let id = draw.gas.frame_id;
+            let marched = lattice.cells_meeting(scene, draw, size);
+            self.work.marched += marched;
+            self.work.step_samples += marched * u64::from(lattice.slices + 1);
+            self.work.reads_per_sample = self
+                .work
+                .reads_per_sample
+                .max(reads_per_sample(&draw.gas, light_count));
+            let Some(f) = self.frames.get(&id) else {
+                continue;
+            };
+            let table_view = (f.table).create_view(&wgpu::TextureViewDescriptor::default());
+            let volume_view = (f.volume).create_view(&wgpu::TextureViewDescriptor::default());
+            let sampler = &self.sampler;
+            let group0 = |layout: wgpu::BindGroupLayout| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas globals"),
+                    layout: &layout,
+                    entries: &[
+                        buffer_entry(0, globals),
+                        buffer_entry(1, &f.uniform),
+                        buffer_entry(2, blockers),
+                        buffer_entry(3, &f.data),
+                        texture_entry(4, &volume_view),
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                })
+            };
             let map_view = (f.map.as_ref().expect("made above"))
                 .create_view(&wgpu::TextureViewDescriptor::default());
             let g0 = group0(self.lattice_pipeline.get_bind_group_layout(0));
@@ -1121,9 +1368,38 @@ impl GasPass {
             }
             drawn += 1;
         }
-        self.frames.retain(|_, f| f.last_drawn == frame);
         drawn
     }
+}
+
+/// The surface lookup's buffer of `count` segments (at least 16 bytes).
+fn surface_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gas surface lookup"),
+        size: (4 * SURFACE_SEGMENT as u64 * count as u64).max(16),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// The first value of frame `id`'s segment of the surface lookup: its
+/// place among the frames with gas in order of frame id.
+fn surface_first_of(scene: &Scene, id: u64) -> u32 {
+    let below = scene.gas.iter().filter(|d| d.gas.frame_id < id).count();
+    below as u32 * SURFACE_SEGMENT
+}
+
+/// What a surface draw of frame `id` puts in its model's `morph.z`
+/// (`shaders/surface.wgsl`): one more than the first value of the frame's
+/// segment of the surface lookup, 0 when the frame has no shown gas or
+/// the gas pass does not run (module docs, "Surfaces under gas").
+pub fn surface_lookup_of(scene: &Scene, id: u64) -> f32 {
+    if scene.mesh_mode != super::scene::MeshMode::Surfaces
+        || !scene.gas.iter().any(|d| d.gas.frame_id == id)
+    {
+        return 0.0;
+    }
+    (surface_first_of(scene, id) + 1) as f32
 }
 
 fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
