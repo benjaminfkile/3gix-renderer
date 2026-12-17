@@ -40,7 +40,10 @@
 //!   [`SETTLE_SECONDS`] (five adaptation time constants).
 //!
 //! Window events (resize, the system asking for a redraw, any key or
-//! button) force a draw.
+//! button) force a draw, and so does a light grid of the gas pass still
+//! being made again over several frames
+//! ([`crate::render::gpu::Renderer::gas_pending`]): the window loops draw
+//! until it is swapped in, so the swap is drawn like any other change.
 
 use crate::render::gpu::{Exposure, ADAPTATION_SECONDS};
 use crate::render::scene::Scene;

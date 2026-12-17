@@ -5,9 +5,10 @@
 // For one frame with shown gas, three entry points:
 //
 // - cs_light_grid: the light let through to the points of a coarse grid
-//   over the gas, per light: T_l per band (rgb), the share that crosses
-//   the gas between the light and the point, and V (a), the share of the
-//   light's disc that the coarse matter leaves seen. The grid has, per
+//   over the gas, per light: the optical depth per band (rgb; T_l, the
+//   share that crosses the gas between the light and the point, is the
+//   exponential of minus it), and V (a), the share of the light's disc that the
+//   coarse matter leaves seen. The grid has, per
 //   face, GRID_SIDE x GRID_SIDE places at the vertices of an even grid
 //   over the face (edges included) and GRID_HEIGHTS heights from the
 //   frame's lowest coarse top to the gas's highest stored height, spaced
@@ -32,16 +33,19 @@
 //   1 there and from shade.wgsl's visible at the sample elsewhere
 //   (light_seen). Stores, per slice, the gas's own radiance
 //   (pre-exposed) and the share T_v of what is behind that crosses it.
-// - fs_composite: each pixel at its own depth reads the lattice (or,
-//   where the columns around it disagree, marches its own line) and
+// - fs_composite: each pixel at its own depth reads the lattice and
 //   writes what is behind (a copy of the picture) times the share plus
-//   the radiance.
+//   the radiance; where the columns around it disagree it lists the
+//   pixel instead, and cs_march_args and cs_march_pixels march the
+//   listed pixels' own lines in whole workgroups and write them.
 //
 // The density of a layer at a point is the rule of matter-format.md 14.3
-// read from the packed tiles (gas::GasGpu, layer_density): bilinear at
-// each stored height, the exponential between two heights, the first
-// value below the first height, none above the last, and none at or
-// below the frame's coarse top (the frame's own blocker).
+// read from the packed gas (gas::GasVolume; packed, layer_density): one
+// filtered read per four layers, bilinear between vertices, linear
+// between height levels spaced by gas::VOLUME_SPACING of the gas's
+// steepest e-folding height, the first value below the first height,
+// none above a tile's last, and none at or below the frame's coarse top
+// (the frame's own blocker).
 
 // The most optical depth (in the band of the largest extinction) one
 // step of the march spans (render::gas_pass::TAU_STEP).
@@ -50,7 +54,7 @@ const TAU_STEP: f32 = 0.25;
 // edge to 1/1024 of the step.
 const EDGE_HALVINGS: u32 = 10u;
 // The most steps between two slices (render::gas_pass::SUB_MAX).
-const SUB_MAX: u32 = 16u;
+const SUB_MAX: u32 = 4u;
 // A filtered V within this of 0 or 1 is taken as the grid's places
 // agreeing (one of the reference's 512 points over half the disc).
 const V_SNAP: f32 = 0.001953125;
@@ -60,6 +64,8 @@ const FLAG: f32 = 0.04;
 // Below this difference of pre-exposed radiance a pixel never marches
 // (render::gas_pass::FLAG_FLOOR).
 const FLAG_FLOOR: f32 = 0.0005;
+// Pixels per workgroup of cs_march_pixels.
+const MARCH_GROUP: u32 = 64u;
 const LIGHT_STEPS: u32 = 32u;
 const GRID_SIDE: u32 = 64u;
 const GRID_HEIGHTS: u32 = 48u;
@@ -68,7 +74,10 @@ const RADIANCE_MAX: f32 = 60000.0;
 // up to 65504); e^-TAU_MAX is 0 in any band.
 const TAU_MAX: f32 = 60000.0;
 const NO_BLOCKER: u32 = 255u;
-const FACE_HEADER: u32 = 11u;
+// Words of gas_data before the first layer's constants, and per layer
+// and face (gas::TABLE_HEADER, gas::TABLE_STRIDE).
+const TABLE_HEADER: u32 = 8u;
+const TABLE_STRIDE: u32 = 12u;
 
 struct GasGlobals {
     // xyz: the frame's origin relative to the camera, root axes, meters;
@@ -92,7 +101,8 @@ struct GasGlobals {
     // Per light (four to a vector), the bits of globals.blockers its
     // points test against.
     shade: array<vec4<u32>, 2>,
-    // x: lights in use; y: the frame's own blocker (NO_BLOCKER: none).
+    // x: lights in use; y: the frame's own blocker (NO_BLOCKER: none);
+    // z, w: the light grid's layers made this frame (cs_light_grid).
     counts: vec4<u32>,
     // xy: the picture's size, pixels; z: the pre-exposure; w: the
     // longest step, meters.
@@ -110,6 +120,8 @@ struct GasGlobals {
 @group(0) @binding(1) var<uniform> gas: GasGlobals;
 @group(0) @binding(2) var<storage, read> blocker_data: array<f32>;
 @group(0) @binding(3) var<storage, read> gas_data: array<u32>;
+@group(0) @binding(4) var gas_volume: texture_3d<f32>;
+@group(0) @binding(5) var grid_sampler: sampler;
 
 fn word(i: u32) -> f32 {
     return bitcast<f32>(gas_data[i]);
@@ -120,50 +132,53 @@ fn to_gas_frame(p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(gas.ax.xyz, d), dot(gas.ay.xyz, d), dot(gas.az.xyz, d));
 }
 
-// Layer l's density at a place (gas::GasGpu::density).
-fn layer_density(at: u32, g: vec2<f32>, h: f32) -> f32 {
-    let m = gas_data[at];
-    let heights = at + FACE_HEADER;
-    let block = heights + m;
-    let x = clamp(g, vec2<f32>(0.0), vec2<f32>(64.0));
-    let x0 = min(floor(x), vec2<f32>(63.0));
-    let f = x - x0;
-    let corner = u32(x0.x) + 65u * u32(x0.y);
-    if h > word(heights + m - 1u) {
+// The densities of layers 4 s to 4 s + 3 at a place, each divided by its
+// scale: one filtered read of the packed gas (gas::GasVolume, its
+// density): bilinear between the tile's vertices, linear between the
+// height levels, the level clamped to the grid.
+fn packed(s: u32, at: Place) -> vec4<f32> {
+    let levels = gas_data[1];
+    let slabs = f32(gas_data[4]);
+    let lv = clamp((at.h - word(2u)) / word(3u), 0.0, f32(levels - 1u));
+    let g = clamp(at.g, vec2<f32>(0.0), vec2<f32>(64.0));
+    let x = (f32(s) * 65.0 + g.x + 0.5) / (65.0 * slabs);
+    let y = (g.y + 0.5) / 65.0;
+    let z = (f32(at.face * levels) + lv + 0.5) / (6.0 * f32(levels));
+    return textureSampleLevel(gas_volume, grid_sampler, vec3<f32>(x, y, z), 0.0);
+}
+
+// The first word of layer l's constants on a face in gas_data
+// (gas::GasVolume, its table).
+fn layer_at(l: u32, face: u32) -> u32 {
+    return TABLE_HEADER + (l * 6u + face) * TABLE_STRIDE;
+}
+
+// Layer l's density at a place, kg/m^3, from its share of the texel t:
+// none above its tile's last stored height or where it has no tile.
+fn layer_density(t: vec4<f32>, l: u32, base: u32, h: f32) -> f32 {
+    let top = gas_data[base + 11u];
+    if top == 0u || h > bitcast<f32>(top) {
         return 0.0;
     }
-    var b = 1u;
-    if h > word(heights) {
-        while b < m - 1u && h >= word(heights + b) {
-            b++;
-        }
-    }
-    let ka = block + (b - 1u) * 4225u + corner;
-    let kb = block + b * 4225u + corner;
-    let da = mix(mix(word(ka), word(ka + 1u), f.x), mix(word(ka + 65u), word(ka + 66u), f.x), f.y);
-    if h <= word(heights) {
-        return da;
-    }
-    let db = mix(mix(word(kb), word(kb + 1u), f.x), mix(word(kb + 65u), word(kb + 66u), f.x), f.y);
-    let ha = word(heights + b - 1u);
-    let hb = word(heights + b);
-    let t = clamp((h - ha) / (hb - ha), 0.0, 1.0);
-    if da > 0.0 && db > 0.0 {
-        return da * exp(t * log(db / da));
-    }
-    return da + (db - da) * t;
+    return t[l % 4u] * word(base + 7u);
 }
 
 // Where a camera-relative point lies over the frame, with ok false where
 // there is no gas: off the ellipsoid, at or below the coarse top, or
 // above the highest stored height.
 fn gas_place(rel: vec3<f32>) -> Place {
+    return gas_place_cut(rel, true);
+}
+
+// gas_place, with the frame's coarse top cutting the gas or not (cut
+// false: the gas below a top read as at it, for cs_light_grid).
+fn gas_place_cut(rel: vec3<f32>, cut: bool) -> Place {
     var at = surface_place(to_gas_frame(rel), gas.shape.x, gas.shape.y);
     if !at.ok || at.h > gas.shape.z {
         at.ok = false;
         return at;
     }
-    if gas.counts.y != NO_BLOCKER {
+    if cut && gas.counts.y != NO_BLOCKER {
         let top = top_at(globals.blockers[gas.counts.y], at);
         if top.y > 0.5 && at.h <= top.x {
             at.ok = false;
@@ -175,19 +190,25 @@ fn gas_place(rel: vec3<f32>) -> Place {
 // The extinction per band summed over the layers at a camera-relative
 // point.
 fn extinction_at(rel: vec3<f32>) -> vec3<f32> {
-    let at = gas_place(rel);
+    return extinction_cut(rel, true);
+}
+
+// extinction_at, with the frame's coarse top cutting the gas or not.
+fn extinction_cut(rel: vec3<f32>, cut: bool) -> vec3<f32> {
+    let at = gas_place_cut(rel, cut);
     var k = vec3<f32>(0.0);
     if !at.ok {
         return k;
     }
     let n = gas_data[0];
+    var t = vec4<f32>(0.0);
     for (var l = 0u; l < n; l++) {
-        let face = gas_data[1u + 6u * l + at.face];
-        if face == 0u {
-            continue;
+        if l % 4u == 0u {
+            t = packed(l / 4u, at);
         }
-        let d = layer_density(face, at.g, at.h);
-        k += d * vec3<f32>(word(face + 1u), word(face + 2u), word(face + 3u));
+        let base = layer_at(l, at.face);
+        let d = layer_density(t, l, base, at.h);
+        k += d * vec3<f32>(word(base), word(base + 1u), word(base + 2u));
     }
     return k;
 }
@@ -231,22 +252,14 @@ fn grid_point(face: u32, iu: u32, iv: u32, ih: u32) -> vec3<f32> {
     return foot + n * h;
 }
 
-@group(1) @binding(0) var light_grid_out: texture_storage_3d<rgba16float, write>;
-
-@compute @workgroup_size(4, 4, 4)
-fn cs_light_grid(@builtin(global_invocation_id) id: vec3<u32>) {
-    let lights = gas.counts.x;
-    if id.x >= GRID_SIDE * lights || id.y >= GRID_SIDE || id.z >= 6u * GRID_HEIGHTS {
-        return;
-    }
-    let li = id.x / GRID_SIDE;
-    let face = id.z / GRID_HEIGHTS;
-    let q = grid_point(face, id.x % GRID_SIDE, id.y, id.z % GRID_HEIGHTS);
-    let rel = gas.origin.xyz + q.x * gas.ax.xyz + q.y * gas.ay.xyz + q.z * gas.az.xyz;
-    let light_pos = gas.lights[li].xyz;
-    let v = visible(rel, light_pos, globals.lights[li].position.w, gas.shade[li / 4u][li % 4u]);
-    // T_l is integrated whether or not the disc is hidden, so it is smooth
-    // across the edge of the lit side and filters between places.
+// The optical depth per band of the gas between the camera-relative point
+// rel and the light at light_pos, integrated with LIGHT_STEPS steps spaced
+// as the square of an even step from the point (closer near it, where the
+// gas is densest along a line that rises) up to where the line leaves the
+// ball around the gas; with the frame's coarse top cutting the gas or not
+// (cs_light_grid). The light grid holds it at its places; a step sample in
+// the band where the disc is partly hidden takes it at its own point.
+fn light_depth(rel: vec3<f32>, light_pos: vec3<f32>, cut: bool) -> vec3<f32> {
     let to = light_pos - rel;
     let d = length(to);
     let u = to / d;
@@ -258,21 +271,49 @@ fn cs_light_grid(@builtin(global_invocation_id) id: vec3<u32>) {
         let w = f32(i) / f32(LIGHT_STEPS);
         let s = len * w * w;
         let mid = 0.5 * (prev + s);
-        tau += extinction_at(rel + u * mid) * (s - prev);
+        tau += extinction_cut(rel + u * mid, cut) * (s - prev);
         prev = s;
     }
+    return tau;
+}
+
+@group(1) @binding(0) var light_grid_out: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_light_grid(@builtin(global_invocation_id) id: vec3<u32>) {
+    let lights = gas.counts.x;
+    // The part of the grid's layers made this frame: counts.z to counts.w.
+    let gz = id.z + gas.counts.z;
+    if id.x >= GRID_SIDE * lights || id.y >= GRID_SIDE || gz >= min(gas.counts.w, 6u * GRID_HEIGHTS) {
+        return;
+    }
+    let li = id.x / GRID_SIDE;
+    let face = gz / GRID_HEIGHTS;
+    let q = grid_point(face, id.x % GRID_SIDE, id.y, gz % GRID_HEIGHTS);
+    let rel = gas.origin.xyz + q.x * gas.ax.xyz + q.y * gas.ay.xyz + q.z * gas.az.xyz;
+    let light_pos = gas.lights[li].xyz;
+    let v = visible(rel, light_pos, globals.lights[li].position.w, gas.shade[li / 4u][li % 4u]);
+    // T_l is integrated whether or not the disc is hidden, so it is smooth
+    // across the edge of the lit side and filters between places. Where
+    // the disc is wholly hidden the line toward the light runs through
+    // the matter, where there is no gas, and its optical depth would fall
+    // as the line passes lower; it matters there only to the places
+    // filtered beside it, so there the gas is read as if no top cut it,
+    // and the optical depth keeps growing as the line passes lower.
+    let cut = v > 0.0;
+    let tau = light_depth(rel, light_pos, v > 0.0);
     // The optical depth is stored, not T_l: it is far closer to linear
     // between places than its exponential, which linear filtering would
     // overestimate where the line toward the light grazes dense gas.
-    textureStore(light_grid_out, id, vec4<f32>(min(tau, vec3<f32>(TAU_MAX)), v));
+    // (Its logarithm was measured too: no better on the tests.)
+    textureStore(light_grid_out, vec3<u32>(id.xy, gz), vec4<f32>(min(tau, vec3<f32>(TAU_MAX)), v));
 }
 
 @group(1) @binding(1) var light_grid: texture_3d<f32>;
-@group(1) @binding(2) var grid_sampler: sampler;
 @group(1) @binding(3) var surface_depth: texture_depth_2d;
 
-// The optical depth toward light li (rgb, T_l its exponential) and V (a)
-// at a place, trilinear in the grid of its face.
+// The optical depth toward light li (rgb, T_l the exponential of minus
+// it) and V (a) at a place, trilinear in the grid of its face.
 fn light_share(li: u32, at: Place) -> vec4<f32> {
     let side = f32(GRID_SIDE);
     let span = max(gas.shape.z - gas.shape.w, 1.0e-30);
@@ -337,23 +378,31 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
         let d2 = dot(to, to);
         let grid = light_share(li, at);
         let v = light_seen(li, p, grid.a);
+        // In the band where the disc is partly hidden the line toward the
+        // light grazes the matter, and T_l changes faster than the grid
+        // resolves: taken at the point, as V is.
+        var tau = grid.rgb;
+        if grid.a > V_SNAP && grid.a < 1.0 - V_SNAP && v > 0.0 {
+            tau = light_depth(p, gas.lights[li].xyz, true);
+        }
         let c = dot(-to * inverseSqrt(d2), -dir);
-        e[li] = vec4<f32>(globals.lights[li].intensity.rgb / d2 * exp(-grid.rgb) * v, c);
+        e[li] = vec4<f32>(globals.lights[li].intensity.rgb / d2 * exp(-tau) * v, c);
     }
     let n = gas_data[0];
+    var t = vec4<f32>(0.0);
     for (var l = 0u; l < n; l++) {
-        let face = gas_data[1u + 6u * l + at.face];
-        if face == 0u {
-            continue;
+        if l % 4u == 0u {
+            t = packed(l / 4u, at);
         }
-        let d = layer_density(face, at.g, at.h);
+        let base = layer_at(l, at.face);
+        let d = layer_density(t, l, base, at.h);
         if d <= 0.0 {
             continue;
         }
-        let kl = d * vec3<f32>(word(face + 1u), word(face + 2u), word(face + 3u));
-        let albedo = vec3<f32>(word(face + 4u), word(face + 5u), word(face + 6u));
-        let g = word(face + 7u);
-        let b = vec3<f32>(word(face + 8u), word(face + 9u), word(face + 10u));
+        let kl = d * vec3<f32>(word(base), word(base + 1u), word(base + 2u));
+        let albedo = vec3<f32>(word(base + 4u), word(base + 5u), word(base + 6u));
+        let g = word(base + 3u);
+        let b = vec3<f32>(word(base + 8u), word(base + 9u), word(base + 10u));
         var scattered = vec3<f32>(0.0);
         for (var li = 0u; li < gas.counts.x; li++) {
             scattered += phase(g, e[li].w) * e[li].rgb;
@@ -672,13 +721,60 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         lo = min(lo, seen);
         hi = max(hi, seen);
     }
-    var g: GasRead;
     if any(hi - lo > FLAG * hi + FLAG_FLOOR) {
-        g = pixel_march(r.xyz, t0, min(span.y, d));
-    } else {
-        let light = mix(mix(v[0].light, v[1].light, w.x), mix(v[2].light, v[3].light, w.x), w.y);
-        let share = mix(mix(v[0].share, v[1].share, w.x), mix(v[2].share, v[3].share, w.x), w.y);
-        g = GasRead(light, share);
+        // Marched by cs_march_pixels: listed, and left as it is meanwhile.
+        let n = atomicAdd(&flagged.count, 1u);
+        flagged.pixels[n] = u32(ip.x) | (u32(ip.y) << 16u);
+        return back;
     }
-    return vec4<f32>(back.rgb * g.share + g.light, back.a);
+    let light = mix(mix(v[0].light, v[1].light, w.x), mix(v[2].light, v[3].light, w.x), w.y);
+    let share = mix(mix(v[0].share, v[1].share, w.x), mix(v[2].share, v[3].share, w.x), w.y);
+    return vec4<f32>(back.rgb * share + light, back.a);
+}
+
+// The pixels that march their own line, listed by fs_composite.
+struct Flagged {
+    count: atomic<u32>,
+    pad: array<u32, 3>,
+    // x in the low 16 bits, y in the high.
+    pixels: array<u32>,
+};
+
+@group(1) @binding(10) var<storage, read_write> flagged: Flagged;
+@group(1) @binding(11) var<storage, read_write> march_args: array<u32, 3>;
+@group(1) @binding(12) var radiance_out: texture_storage_2d<rgba16float, write>;
+
+// The work of cs_march_pixels: one workgroup per MARCH_GROUP pixels
+// listed.
+@compute @workgroup_size(1, 1, 1)
+fn cs_march_args() {
+    let n = atomicLoad(&flagged.count);
+    march_args[0] = (n + MARCH_GROUP - 1u) / MARCH_GROUP;
+    march_args[1] = 1u;
+    march_args[2] = 1u;
+}
+
+// Each pixel listed by fs_composite marches its own line, packed into
+// whole workgroups here rather than beside the pixels that read the
+// lattice in the fragment stage, and writes what is behind times the
+// share plus the radiance.
+@compute @workgroup_size(64, 1, 1)
+fn cs_march_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= atomicLoad(&flagged.count) {
+        return;
+    }
+    let word_px = flagged.pixels[id.x];
+    let ip = vec2<i32>(i32(word_px & 0xffffu), i32(word_px >> 16u));
+    let px = vec2<f32>(ip) + 0.5;
+    let back = textureLoad(behind, ip, 0);
+    let r = picture_dir(px);
+    let span = ball_span(vec3<f32>(0.0), r.xyz);
+    let t0 = max(span.x, 0.0);
+    let depth = textureLoad(surface_depth, ip, 0);
+    var d = 3.0e38;
+    if depth > 0.0 {
+        d = gas.forward.w / depth * r.w;
+    }
+    let g = pixel_march(r.xyz, t0, min(span.y, d));
+    textureStore(radiance_out, ip, vec4<f32>(back.rgb * g.share + g.light, back.a));
 }

@@ -230,6 +230,12 @@ impl GpuTimer {
         &self.times
     }
 
+    /// The longest of the latest frames' GPU time, milliseconds, or `None`
+    /// before the first read or on a device that cannot time.
+    pub fn worst_ms(&self) -> Option<f64> {
+        self.times.recent_percentile(OVERLAY_STEPS, 100.0)
+    }
+
     /// 95th percentile of the latest frames' GPU time, milliseconds, or
     /// `None` before the first read or on a device that cannot time.
     pub fn p95_ms(&self) -> Option<f64> {

@@ -181,6 +181,18 @@ impl Headless {
         self.renderer.stats()
     }
 
+    /// The longest GPU time of the latest frames, milliseconds
+    /// ([`crate::render::gpu::Renderer::gpu_worst_ms`]).
+    pub fn gpu_worst_ms(&self) -> Option<f64> {
+        self.renderer.gpu_worst_ms()
+    }
+
+    /// True while the gas pass is making a light grid again over several
+    /// frames ([`crate::render::gpu::Renderer::gas_pending`]).
+    pub fn gas_pending(&self) -> bool {
+        self.renderer.gas_pending()
+    }
+
     /// How long the latest frames took on the GPU and to record.
     pub fn frame_times(&self) -> crate::render::gpu::FrameTimes {
         self.renderer.frame_times()

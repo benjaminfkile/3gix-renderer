@@ -464,6 +464,10 @@ impl WebApp {
             ..Default::default()
         });
         gfx.renderer.render(&view, &scene, Some(&overlay), exposure);
+        // A light grid still being made again: draw again until it is in.
+        if gfx.renderer.gas_pending() {
+            self.force_draw = true;
+        }
         gfx.queue.present(texture);
         self.redraw.drawn(scene, overlay, exposure, t, need);
     }

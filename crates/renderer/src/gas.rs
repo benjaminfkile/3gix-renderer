@@ -261,10 +261,12 @@ const GPU_HEADER: usize = 1;
 /// and the band radiance of the temperature (three).
 const FACE_HEADER: usize = 11;
 
-/// The gas of one frame in the form `shaders/gas.wgsl` samples
-/// (`rendering.md` section 9 item 1): every shown gas layer's tiles of
-/// level 0 (all [`GAS_LEVEL`] holds now) one after another in one array
-/// of 32-bit words, read by the shader from a storage buffer.
+/// The gas of one frame packed for the gas pass (`rendering.md` section 9
+/// item 1): [`GasVolume`], what `shaders/gas.wgsl` reads (one filtered
+/// texture read per four layers and a table of constants), and every
+/// shown gas layer's tiles of level 0 (all [`GAS_LEVEL`] holds now) one
+/// after another in one array of 32-bit words, the exact reading on the
+/// CPU ([`GasGpu::density`]) the volume is checked beside.
 ///
 /// Layout, in words (floats stored by their bits):
 ///
@@ -278,9 +280,9 @@ const FACE_HEADER: usize = 11;
 ///   densities planar by height (`matter-format.md` 14.3).
 ///
 /// Each face block carries its own heights and constants, since those hold
-/// per tile. The shader reads the density by the rule of 14.3 as
-/// `gx_core::gas::density_at` does, in `f32`: [`GasGpu::density`] is the
-/// same reading on the CPU, checked against [`GasField::sample`]. Built
+/// per tile. [`GasGpu::density`] reads the density by the rule of 14.3 as
+/// `gx_core::gas::density_at` does, in `f32`, checked against
+/// [`GasField::sample`]. Built
 /// from a [`GasField`] by [`GasGpu::pack`], which owns nothing the frame
 /// thread holds, so it can be built anywhere.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -309,6 +311,315 @@ pub struct GasGpu {
     pub layers: Vec<usize>,
     /// The words (type docs).
     pub data: Vec<u32>,
+    /// The gas as `shaders/gas.wgsl` samples it ([`GasVolume`]).
+    pub volume: GasVolume,
+}
+
+/// Levels of the height grid of [`GasVolume`] at most: six faces of them
+/// stacked fit WebGPU's least 3D texture depth of 2048.
+pub const VOLUME_LEVELS: usize = 160;
+
+/// The height spacing of [`GasVolume`] as a share of the shortest
+/// e-folding height of the gas's stored densities: the density is read
+/// linearly between levels, which is within `(1/8)^2 / 8`, about 0.2
+/// percent, of the exponential of `matter-format.md` 14.3 between them
+/// (measured: a quarter left 1.9 percent of the largest extinction where
+/// the rule changes at a stored height, an eighth under 1.5).
+pub const VOLUME_SPACING: f64 = 0.125;
+
+/// The gas of one frame packed for filtered reads (`render::gas_pass`):
+/// per layer the density at every vertex of its level-0 tile of each face
+/// (so linear filtering between texel centers is the bilinear rule of
+/// `matter-format.md` 14.3 exactly) at `levels` heights from `base`,
+/// `spacing` apart, read linearly between them. Four layers share a texel
+/// (`Rgba16Float`), each divided by its largest density (its `scale`) so
+/// half precision keeps its relative precision. The texture is
+/// `65 * slabs` texels wide (slab `s` holds layers `4 s` to `4 s + 3`),
+/// 65 high, and `6 * levels` deep (face `f`'s levels at `f * levels`).
+///
+/// [`GasVolume::extinction`] is the shader's read on the CPU; its
+/// difference from [`GasField::sample`] is tested (the heights between
+/// levels and half precision; `VOLUME_SPACING` bounds the first).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GasVolume {
+    /// The height of level 0, meters above the ellipsoid: the lowest
+    /// first stored height of any tile (below it every tile keeps its
+    /// first value).
+    pub base: f64,
+    /// Meters between two levels.
+    pub spacing: f64,
+    /// Levels of the height grid.
+    pub levels: u32,
+    /// Texels of four layers across.
+    pub slabs: u32,
+    /// Per layer its largest density, kg/m^3: what a texel is multiplied
+    /// by.
+    pub scale: Vec<f32>,
+    /// The texels, half floats, four to a texel, x fastest, then y, then
+    /// the face's levels.
+    pub texels: Vec<u16>,
+    /// The words `shaders/gas.wgsl` reads beside the texels
+    /// (`gas_data` there): the layer count, the levels, the base and the
+    /// spacing (bits), the slabs, three words unused, then per layer and
+    /// face 12 words: the attenuation per band, `forward`, the albedo per
+    /// band, the layer's scale, the band radiance of its temperature per
+    /// band, and the tile's last stored height (above it the layer has no
+    /// gas: the texels there keep the value at that height, so the cut is
+    /// made by the read and not smeared by the filtering); all 0 where the
+    /// layer has no tile on the face.
+    pub table: Vec<u32>,
+}
+
+/// Words of [`GasVolume::table`] before the first layer's.
+pub const TABLE_HEADER: usize = 8;
+/// Words of [`GasVolume::table`] per layer and face.
+pub const TABLE_STRIDE: usize = 12;
+
+impl GasVolume {
+    /// The texture's size in texels: width, height, depth.
+    pub fn size(&self) -> [u32; 3] {
+        [
+            gas::TILE_VERTICES as u32 * self.slabs,
+            gas::TILE_VERTICES as u32,
+            6 * self.levels,
+        ]
+    }
+
+    /// Bytes the texels take.
+    pub fn bytes(&self) -> u64 {
+        (self.texels.len() * 2) as u64
+    }
+
+    fn texel(&self, slab: usize, i: usize, j: usize, z: usize) -> [f32; 4] {
+        let [w, h, _] = self.size().map(|v| v as usize);
+        let at = 4 * (slab * gas::TILE_VERTICES + i + w * (j + h * z));
+        core::array::from_fn(|c| f16_to_f32(self.texels[at + c]))
+    }
+
+    /// Layer `l`'s density, kg/m^3, at the grid place `(i, j)` (0 to 64)
+    /// of `face`, `h` meters above the ellipsoid, read as the shader reads
+    /// it (`packed` in `shaders/gas.wgsl`): bilinear between vertices and
+    /// linear between levels, the level clamped to the grid. Above the
+    /// gas's highest stored height the shader reads no gas at all.
+    pub fn density(&self, l: usize, face: u8, i: f32, j: f32, h: f32) -> f32 {
+        if self.levels == 0 || l >= self.scale.len() {
+            return 0.0;
+        }
+        let at = TABLE_HEADER + (l * 6 + usize::from(face)) * TABLE_STRIDE;
+        if self.table[at + 11] == 0 || h > f32::from_bits(self.table[at + 11]) {
+            return 0.0;
+        }
+        let levels = self.levels as usize;
+        let z = ((f64::from(h) - self.base) / self.spacing).clamp(0.0, (levels - 1) as f64) as f32;
+        let cell = |x: f32, n: usize| {
+            let x = x.clamp(0.0, n as f32);
+            let x0 = (x.floor() as usize).min(n.saturating_sub(1));
+            (x0, x - x0 as f32)
+        };
+        let ((i0, fi), (j0, fj)) = (
+            cell(i, gas::TILE_VERTICES - 1),
+            cell(j, gas::TILE_VERTICES - 1),
+        );
+        let (z0, fz) = if levels > 1 {
+            cell(z, levels - 1)
+        } else {
+            (0, 0.0)
+        };
+        let z1 = (z0 + 1).min(levels - 1);
+        let base = usize::from(face) * levels;
+        let read = |ii: usize, jj: usize, zz: usize| self.texel(l / 4, ii, jj, base + zz)[l % 4];
+        let plane = |zz: usize| {
+            let low = read(i0, j0, zz) * (1.0 - fi) + read(i0 + 1, j0, zz) * fi;
+            let high = read(i0, j0 + 1, zz) * (1.0 - fi) + read(i0 + 1, j0 + 1, zz) * fi;
+            low * (1.0 - fj) + high * fj
+        };
+        (plane(z0) * (1.0 - fz) + plane(z1) * fz) * self.scale[l]
+    }
+
+    /// The extinction per band, per meter, summed over the layers at the
+    /// grid place `(i, j)` of `face`, `h` meters above the ellipsoid, as
+    /// the shader sums it from the texels and the table.
+    pub fn extinction(&self, face: u8, i: f32, j: f32, h: f32) -> [f32; BANDS] {
+        let mut out = [0.0; BANDS];
+        for l in 0..self.scale.len() {
+            let at = TABLE_HEADER + (l * 6 + usize::from(face)) * TABLE_STRIDE;
+            let d = self.density(l, face, i, j, h);
+            for (b, o) in out.iter_mut().enumerate() {
+                *o += d * f32::from_bits(self.table[at + b]);
+            }
+        }
+        out
+    }
+
+    /// The volume of `field`'s level-0 tiles of the layers in order (the
+    /// type docs), up to the height `highest`.
+    fn build(field: &GasField, highest: f64) -> GasVolume {
+        let n = field.layers.len();
+        let side = gas::TILE_VERTICES;
+        let key = |face: u8| SurfaceKey {
+            frame_id: field.frame_id,
+            face,
+            level: 0,
+            x: 0,
+            y: 0,
+        };
+        let tiles = || {
+            (field.layers.iter())
+                .flat_map(|l| (0..SURFACE_FACES).filter_map(move |f| l.tiles.get(&key(f))))
+        };
+        let base = tiles()
+            .filter_map(|t| t.heights.first().map(|&h| f64::from(h)))
+            .reduce(f64::min)
+            .unwrap_or(0.0)
+            .min(highest);
+        // The spacing: a share of the shortest e-folding height between
+        // two stored heights over every vertex, and no more than half the
+        // smallest gap (a change of rule between two stored heights).
+        let mut spacing = field.smallest_gap().unwrap_or(highest - base).max(1e-3) / 2.0;
+        for t in tiles() {
+            for k in 1..t.heights.len() {
+                let gap = f64::from(t.heights[k] - t.heights[k - 1]);
+                let (a, b) = (k - 1, k);
+                let mut steepest = 0.0f64;
+                for v in 0..gas::VERTEX_COUNT {
+                    let (da, db) = (
+                        t.density[a * gas::VERTEX_COUNT + v],
+                        t.density[b * gas::VERTEX_COUNT + v],
+                    );
+                    if da > 0.0 && db > 0.0 {
+                        steepest = steepest.max((f64::from(db) / f64::from(da)).ln().abs());
+                    }
+                }
+                if steepest > 0.0 {
+                    spacing = spacing.min(VOLUME_SPACING * gap / steepest);
+                }
+            }
+        }
+        let span = (highest - base).max(0.0);
+        let levels = ((span / spacing).ceil() as usize + 1).clamp(2, VOLUME_LEVELS);
+        let spacing = (span / (levels - 1) as f64).max(1e-6);
+        let slabs = n.div_ceil(4).max(1);
+        let width = side * slabs;
+        let mut texels = vec![0u16; 4 * width * side * 6 * levels];
+        let mut scale = vec![1.0f32; n];
+        let mut table = vec![0u32; TABLE_HEADER + n * 6 * TABLE_STRIDE];
+        table[0] = n as u32;
+        table[1] = levels as u32;
+        table[2] = (base as f32).to_bits();
+        table[3] = (spacing as f32).to_bits();
+        table[4] = slabs as u32;
+        for (l, layer) in field.layers.iter().enumerate() {
+            let most = (layer.tiles.values())
+                .flat_map(|t| t.density.iter().copied())
+                .fold(0.0f32, f32::max);
+            if most > 0.0 {
+                scale[l] = most;
+            }
+            for face in 0..SURFACE_FACES {
+                let Some(t) = layer.tiles.get(&key(face)) else {
+                    continue;
+                };
+                let at = TABLE_HEADER + (l * 6 + usize::from(face)) * TABLE_STRIDE;
+                let b = band_radiance(Kelvin::new(f64::from(t.temperature)));
+                let words = [
+                    t.attenuation[0].to_bits(),
+                    t.attenuation[1].to_bits(),
+                    t.attenuation[2].to_bits(),
+                    t.forward.to_bits(),
+                    t.albedo[0].to_bits(),
+                    t.albedo[1].to_bits(),
+                    t.albedo[2].to_bits(),
+                    scale[l].to_bits(),
+                    (b[0] as f32).to_bits(),
+                    (b[1] as f32).to_bits(),
+                    (b[2] as f32).to_bits(),
+                    t.heights[t.heights.len() - 1].to_bits(),
+                ];
+                table[at..at + TABLE_STRIDE].copy_from_slice(&words);
+                let m = t.heights.len();
+                let top = f64::from(t.heights[m - 1]);
+                for z in 0..levels {
+                    let h = (base + spacing * z as f64).min(top);
+                    let plane = usize::from(face) * levels + z;
+                    for v in 0..gas::VERTEX_COUNT {
+                        let d = |k: usize| f64::from(t.density[k * gas::VERTEX_COUNT + v]);
+                        let hk = |k: usize| f64::from(t.heights[k]);
+                        // matter-format.md 14.3 at a vertex (gx_core's
+                        // density_at with no bilinear part).
+                        let value = if h <= hk(0) {
+                            d(0)
+                        } else {
+                            let b = (1..m).find(|&k| h < hk(k)).unwrap_or(m - 1);
+                            let a = b - 1;
+                            let w = ((h - hk(a)) / (hk(b) - hk(a))).clamp(0.0, 1.0);
+                            if d(a) > 0.0 && d(b) > 0.0 {
+                                d(a) * (w * (d(b) / d(a)).ln()).exp()
+                            } else {
+                                d(a) + (d(b) - d(a)) * w
+                            }
+                        };
+                        let (i, j) = (v % side, v / side);
+                        let at = 4 * ((l / 4) * side + i + width * (j + side * plane)) + l % 4;
+                        texels[at] = f32_to_f16((value / f64::from(scale[l])) as f32);
+                    }
+                }
+            }
+        }
+        GasVolume {
+            base,
+            spacing,
+            levels: levels as u32,
+            slabs: slabs as u32,
+            scale,
+            texels,
+            table,
+        }
+    }
+}
+
+/// `x` as an IEEE half float, rounded to the nearest (ties to even), with
+/// half subnormals; above the largest half it is the largest.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let a = x.abs();
+    if a.is_nan() {
+        return 0x7e00;
+    }
+    if a >= 65504.0 {
+        return sign | 0x7bff;
+    }
+    if a < 6.103_515_6e-5 {
+        // Subnormal: units of 2^-24.
+        let q = (a * 16_777_216.0).round_ties_even() as u16;
+        return sign | q;
+    }
+    let exp = ((a.to_bits() >> 23) & 0xff) as i32 - 127;
+    let mant = a.to_bits() & 0x7f_ffff;
+    let mut h = (((exp + 15) as u32) << 10) | (mant >> 13);
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && (h & 1) == 1) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
+/// An IEEE half float as `f32`.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
 }
 
 impl GasGpu {
@@ -357,6 +668,7 @@ impl GasGpu {
             densest,
             layers: field.layers(),
             data,
+            volume: GasVolume::build(field, highest),
         })
     }
 
@@ -671,5 +983,98 @@ mod tests {
         }
         assert!(worst < 1e-4, "{worst}");
         assert_eq!(GasGpu::pack(&GasField::new(9, 1.0, 1.0)), None);
+    }
+
+    /// A made-up gas tile whose density changes from vertex to vertex as
+    /// a smooth function of the direction from the frame's center (so it
+    /// agrees along shared face edges) and falls off steeply with height.
+    fn varying(key: SurfaceKey) -> Arc<GasTile> {
+        let side = gx_core::gas::TILE_VERTICES;
+        let heights = vec![0.0f32, 3.0e3, 1.2e4, 2.0e4];
+        let falls = [1.0f32, 0.35, 0.02, 0.0];
+        let mut density = Vec::with_capacity(heights.len() * VERTEX_COUNT);
+        let (n, u, v) = face_axes(key.face);
+        for f in falls {
+            for j in 0..side {
+                for i in 0..side {
+                    let s = 2.0 * i as f64 / 64.0 - 1.0;
+                    let t = 2.0 * j as f64 / 64.0 - 1.0;
+                    let d: [f64; 3] = core::array::from_fn(|k| n[k] + s * u[k] + t * v[k]);
+                    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    let w = 1.0 + 0.6 * (3.0 * d[0] / l).sin() * (2.0 * d[2] / l).cos();
+                    density.push(0.04 * w as f32 * f);
+                }
+            }
+        }
+        Arc::new(GasTile {
+            key,
+            attenuation: [0.002, 0.004, 0.009],
+            albedo: [0.8, 0.8, 0.8],
+            forward: 0.2,
+            temperature: 150.0,
+            heights,
+            density,
+        })
+    }
+
+    /// The packed volume reads as the field does, by the rule of
+    /// matter-format.md 14.3, within 1.5 percent of the largest extinction
+    /// (the heights between levels, `VOLUME_SPACING`, and half
+    /// precision), on points over every face, close to the face edges
+    /// and across them, and between stored heights.
+    #[test]
+    fn the_packed_volume_reads_as_the_field_does() {
+        let mut field = GasField::new(9, 5.0e5, 4.0e5);
+        for face in 0..SURFACE_FACES {
+            field.insert(2, varying(root(face)));
+            field.insert(4, tile(root(face), 0.01 * f32::from(face + 1)));
+        }
+        let packed = GasGpu::pack(&field).unwrap();
+        let vol = &packed.volume;
+        assert_eq!(vol.slabs, 1);
+        let mut largest = 0.0f64;
+        let mut worst = 0.0f64;
+        let mut edges = 0;
+        for n in 0..4000 {
+            let f = f64::from(n);
+            // Directions spread over every face, every eighth one pushed
+            // onto a face edge.
+            let mut dir = [(f * 0.37).sin(), (f * 0.71).cos(), (f * 0.13).sin() - 0.2];
+            if n % 8 == 0 {
+                let big = (dir[0].abs()).max(dir[1].abs());
+                dir[2] = big.copysign(dir[2]) * (1.0 + 1e-4 * (f * 0.5).sin());
+                edges += 1;
+            }
+            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            let h = 2.1e4 * ((f * 0.29).sin() * 0.5 + 0.5) - 100.0;
+            // The point h above the ellipsoid along its normal.
+            let p = dir.map(|d| d / len * 4.5e5);
+            let Some((_, _, _, below)) = field.place(p) else {
+                continue;
+            };
+            let nrm = ellipsoid_normal(p, 5.0e5, 4.0e5).unwrap();
+            let q: [f64; 3] = core::array::from_fn(|k| p[k] + nrm[k] * (h - below));
+            let Some((face3, s3, t3, h3)) = field.place(q) else {
+                continue;
+            };
+            let want = field.sample(q);
+            let (i, j) = (32.0 * (s3 + 1.0), 32.0 * (t3 + 1.0));
+            let got = vol.extinction(face3, i as f32, j as f32, h3 as f32);
+            for (g, w) in got.iter().zip(want.extinction) {
+                largest = largest.max(w);
+                worst = worst.max((f64::from(*g) - w).abs());
+            }
+        }
+        assert!(edges > 400);
+        assert!(worst <= 0.015 * largest, "{worst} of {largest}");
+    }
+
+    #[test]
+    fn half_floats_round_to_the_nearest() {
+        for x in [0.0f32, 1.0, 0.333_333, 6.0e-5, 1.0e-7, 0.5, 65504.0, 1.0e-3] {
+            let back = f16_to_f32(f32_to_f16(x));
+            let tol = if x < 6.1e-5 { 3.0e-8 } else { x / 2048.0 };
+            assert!((back - x).abs() <= tol, "{x} {back}");
+        }
     }
 }

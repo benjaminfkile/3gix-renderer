@@ -39,6 +39,9 @@ const RADIUS: f64 = 6.0e5;
 const LIGHT_DISTANCE: f64 = 1.0e11;
 const LIGHT_RADIUS: f64 = 5.0e8;
 const INTENSITY: [f64; 3] = [2.0e25, 2.2e25, 2.4e25];
+/// Frames timed while a light turns (the GPU timer keeps the latest 300,
+/// so the first frame, which makes the grid whole, falls outside them).
+const TURNING_FRAMES: usize = 300;
 /// Renders (two frames each) timed for the steady cost of a place.
 const STEADY_RENDERS: usize = 30;
 /// The most a pixel may differ from the reference: 5 percent.
@@ -164,6 +167,20 @@ fn top_point(body: &Body, tops: &Tops, u: V3) -> V3 {
         }
     }
     u.map(|x| x * 0.5 * (lo + hi))
+}
+
+/// [`mesh`], made once per body shape (its radius and tops).
+fn cached_mesh(body: &Body, tops: &Tops) -> Arc<SurfaceMesh> {
+    type Held = Vec<(u64, usize, Arc<SurfaceMesh>)>;
+    static HELD: std::sync::Mutex<Held> = std::sync::Mutex::new(Vec::new());
+    let key = (body.radius_z.to_bits(), body.top as usize);
+    let mut held = HELD.lock().unwrap();
+    if let Some((_, _, m)) = held.iter().find(|(r, t, _)| (*r, *t) == key) {
+        return Arc::clone(m);
+    }
+    let m = mesh(body, tops);
+    held.push((key.0, key.1, Arc::clone(&m)));
+    m
 }
 
 /// The body's surface as a mesh of its tops (frame coordinates).
@@ -297,7 +314,7 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
         markers: Vec::new(),
         lines: Vec::new(),
         surfaces: vec![SurfaceDraw {
-            mesh: mesh(body, &tops),
+            mesh: cached_mesh(body, &tops),
             offset: view.center.map(|v| v as f32),
             rotation: identity.map(|c| c.map(|v| v as f32)),
             weight: 1.0,
@@ -370,6 +387,17 @@ fn on_the_edge(d: &Drawn, forward: V3, i: u32, j: u32, quality: Quality) -> bool
 /// `stride`-th pixel with the reference, but for the pixels the edge of
 /// the matter crosses ([`on_the_edge`]).
 fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
+    let mut pixels = Vec::new();
+    for j in (stride / 2..SIZE).step_by(stride as usize) {
+        for i in (stride / 2..SIZE).step_by(stride as usize) {
+            pixels.push((i, j));
+        }
+    }
+    compare_at(name, body, view, &pixels)
+}
+
+/// [`compare`] at the pixels `pixels`.
+fn compare_at(name: &str, body: &Body, view: &View, pixels: &[(u32, u32)]) -> Compared {
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
     let with = build(body, view, true);
     let without = build(body, view, false);
@@ -393,8 +421,8 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
     // is judged on the scale of the light it would get unhidden.
     let mut wanted = Vec::new();
     let mut edge = 0;
-    for j in (stride / 2..SIZE).step_by(stride as usize) {
-        for i in (stride / 2..SIZE).step_by(stride as usize) {
+    for &(i, j) in pixels {
+        {
             if on_the_edge(&with, view.forward, i, j, quality) {
                 edge += 1;
                 continue;
@@ -625,17 +653,20 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
             light,
         };
         let mut times = Vec::new();
-        let mut first = None;
+        let mut turning = (None, None);
         for with_gas in [true, false] {
             let d = build(&ball(), &view, with_gas);
             if with_gas {
-                // The frames that make the light grid (made again only
-                // when a light turns by 1/512 rad as seen from the frame):
-                // timed apart, the light turned by 3/512 rad about the
-                // frame's z axis before every render.
+                // A light turning by 3/512 rad about the frame's z axis and
+                // back on every other render, so the light grid is always
+                // being made again (over several frames, the old one
+                // serving) under the same light:
+                // the worst single frame of the latest TURNING_FRAMES, after
+                // the grid was first made whole outside them.
                 let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
-                for n in 0..STEADY_RENDERS {
-                    let (sn, cs) = (n as f64 * 3.0 / 512.0).sin_cos();
+                let packed = Arc::clone(&d.scene.gas[0].gas);
+                for n in 0..TURNING_FRAMES / 2 + 4 {
+                    let (sn, cs) = ((n % 2) as f64 * 3.0 / 512.0).sin_cos();
                     let turned = View {
                         center,
                         forward,
@@ -645,10 +676,11 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
                             light[2],
                         ],
                     };
-                    gpu.render(&build(&ball(), &turned, true).scene, None)
-                        .unwrap();
+                    let mut t = build(&ball(), &turned, true);
+                    t.scene.gas[0].gas = Arc::clone(&packed);
+                    gpu.render(&t.scene, None).unwrap();
                 }
-                first = gpu.frame_times().gpu_p95_ms;
+                turning = (gpu.frame_times().gpu_p95_ms, gpu.gpu_worst_ms());
             }
             let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
             // The steady cost: enough frames that the 95th percentile is
@@ -668,10 +700,11 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
             times.push(gpu.frame_times());
         }
         eprintln!(
-            "1280x720 {name}: GPU p95 with gas {:?} ms, without {:?} ms, with the light grid made every other frame {:?} ms (timed: {}, adapter: {})",
+            "1280x720 {name}: GPU p95 with gas {:?} ms, without {:?} ms; a light turning: p95 {:?} ms, worst frame {:?} ms (timed: {}, adapter: {})",
             times[0].gpu_p95_ms,
             times[1].gpu_p95_ms,
-            first,
+            turning.0,
+            turning.1,
             times[0].gpu_timed,
             Headless::new(4, 4, None)
                 .expect("a GPU adapter")
@@ -726,7 +759,8 @@ fn the_reference_steps_a_line_entering_the_gas_from_outside() {
 
 /// The light grid is made once and again only when the light has turned
 /// by more than 1/512 rad as seen from the frame (`rendering.md` section
-/// 4); the camera moving alone does not make it again.
+/// 4); the camera moving alone does not make it again. Made again, it is
+/// made over several frames and frames are asked for until it is in.
 #[test]
 fn the_light_grid_is_made_again_only_when_the_light_turns() {
     let view = |light: V3, center: V3| View {
@@ -764,6 +798,22 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
         grids.push(gpu.stats().gas_grids);
     }
     assert_eq!(grids, vec![1, 1, 1, 1, 2]);
+    // The grid made again over several frames while the old one serves:
+    // frames are asked for until it is swapped in, and then no more.
+    assert!(gpu.gas_pending());
+    let d = build(&ball(), &view(turned(3.0 / 512.0), center), true);
+    let mut d = d;
+    d.scene.gas[0].gas = Arc::clone(packed.as_ref().unwrap());
+    let parts = (6 * renderer::render::gas_pass::GRID_HEIGHTS)
+        .div_ceil(renderer::render::gas_pass::GRID_PART) as usize;
+    for _ in 0..parts {
+        if !gpu.gas_pending() {
+            break;
+        }
+        gpu.render(&d.scene, None).unwrap();
+    }
+    assert!(!gpu.gas_pending());
+    assert_eq!(gpu.stats().gas_grids, 2);
 }
 
 /// A surface edge in front of gas: from inside the gas looking level, the
@@ -855,4 +905,42 @@ fn turning_by_a_pixel_does_not_shimmer() {
     }
     eprintln!("turned by a pixel: largest difference {worst:.4}");
     assert!(worst < TOLERANCE, "largest difference {worst:.4}");
+}
+
+/// The pixels right above the edge of the matter toward a light low over
+/// it: the view of the band where the light is partly hidden, every pixel
+/// of the five just past the edge (the picture's horizontal is the
+/// frame's outward direction there) on several lines across, against the
+/// reference. The lines from them toward the light graze the matter far
+/// ahead, so the light reaching them is the most sensitive to the light
+/// grid of any in the picture.
+#[test]
+fn the_pixels_just_above_the_edge_toward_a_low_light_match_the_reference() {
+    let dip = (2.0 * 2.0e3 / RADIUS).sqrt();
+    let view = View {
+        center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        light: norm([-dip, 1.0, 0.0]),
+    };
+    // The edge: the first pixel along the middle line whose line misses
+    // the matter.
+    let d = build(&ball(), &view, true);
+    let quality = Quality {
+        step_scale: 1.0,
+        disc_points: 64,
+    };
+    let edge = (0..SIZE)
+        .find(|&i| {
+            let dir = pixel_dir(&d, view.forward, i, SIZE / 2);
+            !reference::first_matter(&d.reference, [0.0; 3], dir, quality).is_finite()
+        })
+        .expect("the edge is in the picture");
+    let mut pixels = Vec::new();
+    for j in (3..SIZE).step_by(12) {
+        for i in edge..(edge + 5).min(SIZE) {
+            pixels.push((i, j));
+        }
+    }
+    let c = compare_at("just above the edge, low light", &ball(), &view, &pixels);
+    assert!(c.gas_pixels > 0);
 }

@@ -2049,7 +2049,10 @@ impl Renderer {
             RADIANCE_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                // The gas pass writes the pixels that march their own
+                // line (`super::gas_pass`).
+                | wgpu::TextureUsages::STORAGE_BINDING,
         );
         let radiance = radiance_texture.create_view(&wgpu::TextureViewDescriptor::default());
         // The exposure pass reads every second pixel each way.
@@ -3417,9 +3420,27 @@ impl Renderer {
         }
     }
 
-    /// Bytes of mesh and tile buffers on the GPU now.
+    /// The longest GPU time of the latest frames (as many as the overlay's
+    /// percentiles cover), milliseconds, or `None` where it is not timed.
+    pub fn gpu_worst_ms(&self) -> Option<f64> {
+        self.gpu_timer.worst_ms()
+    }
+
+    /// True while the gas pass is making a light grid again over several
+    /// frames ([`super::gas_pass::GasPass::pending`]): the window loops
+    /// draw another frame then, even when nothing else changed, so the new
+    /// grid is finished and drawn.
+    pub fn gas_pending(&self) -> bool {
+        self.gas.pending()
+    }
+
+    /// Bytes of mesh and tile buffers on the GPU now, and what the gas
+    /// pass holds ([`super::gas_pass::GasPass::bytes`]: the packed gas,
+    /// the light grids, the lattice, the copy of the picture, and the list
+    /// of pixels that march their own line).
     pub fn gpu_cache_bytes(&self) -> u64 {
-        self.tiles.values().map(GpuTile::bytes).sum::<u64>()
+        self.gas.bytes()
+            + self.tiles.values().map(GpuTile::bytes).sum::<u64>()
             + self
                 .meshes
                 .values()

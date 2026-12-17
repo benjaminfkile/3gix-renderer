@@ -1432,6 +1432,10 @@ impl App {
         let text = (!overlay.is_empty()).then_some(overlay.as_str());
         let mut waited = wait_started.elapsed();
         gfx.renderer.render(&view, &scene, text, exposure);
+        // A light grid still being made again: draw again until it is in.
+        if gfx.renderer.gas_pending() {
+            self.force_draw = true;
+        }
         gfx.window.pre_present_notify();
         let present_started = Instant::now();
         gfx.queue.present(texture);
