@@ -185,6 +185,83 @@ impl Headless {
         self.renderer.set_surface_gas_terms(light, gas);
     }
 
+    /// For the tests: frame `frame`'s table of light scattered more than
+    /// once as the GPU made it, `M` per band at each value in the order of
+    /// `crate::multiple::Table::index`; `None` until it is complete.
+    pub fn read_more_table(&self, frame: u64) -> Result<Option<Vec<[f32; 3]>>> {
+        use crate::render::gas_pass::{MT_AROUND, MT_COS, MT_HEIGHTS, MT_PLACES};
+        let Some(texture) = self.renderer.more_table(frame) else {
+            return Ok(None);
+        };
+        let size = texture.size();
+        let row = 8 * size.width;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback of the table of M"),
+            size: u64::from(row * size.height * size.depth_or_array_layers),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback of the table of M"),
+            });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(size.height),
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| anyhow!("waiting for the GPU: {e}"))?;
+        rx.recv()
+            .context("readback callback dropped")?
+            .map_err(|e| anyhow!("mapping the readback buffer: {e}"))?;
+        let texel = |b: &[u8], i: usize| -> [f32; 3] {
+            core::array::from_fn(|k| {
+                f16_to_f32(u16::from_le_bytes([b[8 * i + 2 * k], b[8 * i + 2 * k + 1]]))
+            })
+        };
+        let mut out = Vec::new();
+        {
+            let data = buffer
+                .get_mapped_range(..)
+                .map_err(|e| anyhow!("reading the readback buffer: {e:?}"))?;
+            let (w, h) = (size.width as usize, size.height as usize);
+            let places = 6 * (MT_PLACES * MT_PLACES) as usize;
+            for place in 0..places {
+                for a in 0..MT_AROUND as usize {
+                    for k in 0..MT_HEIGHTS as usize {
+                        for c in 0..MT_COS as usize {
+                            let x = a * MT_COS as usize + c;
+                            out.push(texel(&data, (place * h + k) * w + x));
+                        }
+                    }
+                }
+            }
+        }
+        buffer.unmap();
+        Ok(Some(out))
+    }
+
+    /// For the tests: whether light scattered more than once is drawn
+    /// ([`crate::render::gpu::Renderer::set_more`]).
+    pub fn set_more(&mut self, on: bool) {
+        self.renderer.set_more(on);
+    }
+
     /// For the tests: whether the gas itself is drawn
     /// ([`crate::render::gpu::Renderer::set_gas_drawn`]).
     pub fn set_gas_drawn(&mut self, drawn: bool) {

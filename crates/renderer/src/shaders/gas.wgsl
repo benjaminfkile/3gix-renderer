@@ -27,7 +27,7 @@
 //   k the log mean of the ends' extinction and J the mean of theirs,
 //   with M = 0; T_l from the optical depth table, V from the clearance map against
 //   the frame's own matter and from shade.wgsl's visible against any
-//   other frame's (light_seen). Stores, per slice, the gas's own radiance
+//   other frame's (light_seen_apart). Stores, per slice, the gas's own radiance
 //   (pre-exposed) and the share T_v of what is behind that crosses it.
 // - fs_composite: each pixel at its own depth reads the lattice and
 //   writes what is behind (a copy of the picture) times the share plus
@@ -141,6 +141,11 @@ struct GasGlobals {
     depth: vec4<f32>,
     // x: the order the lights are taken in (step_gas), four bits a slot.
     order: vec4<u32>,
+    // Light scattered more than once (the table of M, cs_more_table): x 1
+    // when the table is made and M is drawn, 0 otherwise; y the first
+    // value of the part made this frame; z the lowest stored height of the
+    // gas, meters.
+    more: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -537,17 +542,21 @@ fn map_seen(li: u32, p: vec3<f32>) -> vec2<f32> {
 // coarse matter from the clearance map (map_seen), against any other
 // frame's by R3's own function (visible), the least of them; and the
 // least clearance of the sample's line to the frame's own matter (y).
-fn light_seen(li: u32, p: vec3<f32>) -> vec2<f32> {
+// V of light li at p apart: x against the frame's own matter (the
+// clearance map), y against other frames' (R3's visible).
+fn light_seen_apart(li: u32, p: vec3<f32>) -> vec2<f32> {
     let mask = gas.shade[li / 4u][li % 4u];
     let own = gas.counts.y;
-    var v = vec2<f32>(1.0, MAP_CLEAR);
+    var v = vec2<f32>(1.0, 1.0);
     var rest = mask;
     if own != NO_BLOCKER && (mask & (1u << own)) != 0u {
-        v = map_seen(li, p);
+        v.x = map_seen(li, p).x;
         rest = mask & ~(1u << own);
     }
-    if rest != 0u && v.x > 0.0 {
-        v.x = min(v.x, visible(p, gas.lights[li].xyz, globals.lights[li].position.w, rest));
+    // Other frames' V is wanted where the own lets light through, or for
+    // M (which the own does not hide).
+    if rest != 0u && (v.x > 0.0 || gas.more.x > 0.5) {
+        v.y = visible(p, gas.lights[li].xyz, globals.lights[li].position.w, rest);
     }
     return v;
 }
@@ -691,6 +700,10 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
         rest += bound[k];
     }
     var gathered = vec3<f32>(0.0);
+    // M summed over the lights taken (each its table value times its
+    // irradiance with nothing in the way times other frames' V), spread
+    // evenly over directions (crate::reference::march_line_with).
+    var more = vec3<f32>(0.0);
     for (var k = 0u; k < count; k++) {
         if all(gathered >= rest * LIGHTS_RATIO) {
             break;
@@ -703,12 +716,24 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
         }
         let to = gas.lights[li].xyz - p;
         let d2 = dot(to, to);
-        let v = light_seen(li, p).x;
+        // V apart: the frame's own matter (the clearance map) and other
+        // frames' (R3's visible). M takes other frames' alone: the frame's
+        // own matter is in its table.
+        let seen = light_seen_apart(li, p);
+        if seen.y <= 0.0 {
+            continue;
+        }
+        let dir_l = to * inverseSqrt(d2);
+        if gas.more.x > 0.5 {
+            let df = vec3<f32>(dot(gas.ax.xyz, dir_l), dot(gas.ay.xyz, dir_l), dot(gas.az.xyz, dir_l));
+            more += more_at(at, df) * bound[k] * seen.y;
+        }
+        let v = min(seen.x, seen.y);
         if v <= 0.0 {
             continue;
         }
-        let tau = table_depth(at, to * inverseSqrt(d2));
-        let c = dot(-to * inverseSqrt(d2), -dir);
+        let tau = table_depth(at, dir_l);
+        let c = dot(-dir_l, -dir);
         e[k] = vec4<f32>(bound[k] * exp(-tau) * v, c);
         gathered += e[k].rgb;
     }
@@ -732,7 +757,7 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
             scattered += phase(g, e[li].w) * e[li].rgb;
         }
         out.k += kl;
-        out.source += kl * albedo * scattered + kl * (1.0 - albedo) * b;
+        out.source += kl * albedo * (scattered + more) + kl * (1.0 - albedo) * b;
     }
     return out;
 }
@@ -1567,4 +1592,266 @@ fn cs_surface_pack(@builtin(global_invocation_id) id: vec3<u32>) {
             textureStore(surface_out, at, layer + 17u + t, vec4<f32>(v[4u * t], v[4u * t + 1u], v[4u * t + 2u], v[4u * t + 3u]));
         }
     }
+}
+
+// Light scattered more than once (render::gas_pass, "Light scattered more
+// than once"; crate::multiple, whose estimate and table this is): M per
+// unit of a light's irradiance with nothing in the way, by place
+// (MT_PLACES nodes a face edge), height (MT_HEIGHTS, square-spaced from
+// the node's low to the highest stored height), the light's cosine from
+// the normal (MT_COS at u |u|, u even), and its direction around the
+// normal (MT_AROUND, from the face's u axis). Laid out as the optical
+// depth table: x the direction around times MT_COS plus the cosine, y the
+// height, z the place.
+const MT_PLACES: u32 = 8u;
+const MT_HEIGHTS: u32 = 16u;
+const MT_COS: u32 = 16u;
+const MT_AROUND: u32 = 4u;
+const MT_LINES: u32 = 64u;
+const MT_STEPS: u32 = 24u;
+const MT_LIGHT_STEPS: u32 = 16u;
+const GOLDEN_ANGLE: f32 = 2.39996322973;
+@group(1) @binding(25) var more_table: texture_3d<f32>;
+@group(1) @binding(26) var more_out: texture_storage_3d<rgba16float, write>;
+
+// (j / n)^2.
+fn mt_spaced(j: u32, n: u32) -> f32 {
+    let u = f32(j) / f32(n);
+    return u * u;
+}
+
+// True when the frame point q lies below the frame's coarse top.
+fn mt_below(q: vec3<f32>) -> bool {
+    if gas.counts.y == NO_BLOCKER {
+        return false;
+    }
+    let at = surface_place(q, gas.shape.x, gas.shape.y);
+    if !at.ok {
+        return true;
+    }
+    let top = top_at(globals.blockers[gas.counts.y], at);
+    return top.y > 0.5 && at.h < top.x;
+}
+
+// How far along the unit d from the frame point q the line leaves the
+// ball around the gas (around the frame's origin).
+fn mt_exit(q: vec3<f32>, d: vec3<f32>) -> f32 {
+    let b = dot(q, d);
+    let c = dot(q, q) - gas.origin.w * gas.origin.w;
+    let disc = b * b - c;
+    if disc <= 0.0 {
+        return 0.0;
+    }
+    return max(-b + sqrt(disc), 0.0);
+}
+
+// The low of the table's place node (face, i, j): the higher of its coarse
+// top and the lowest stored height, no higher than the highest.
+fn mt_low(face: u32, i: u32, j: u32) -> f32 {
+    var low = gas.more.z;
+    if gas.counts.y != NO_BLOCKER {
+        let g = vec2<f32>(f32(i), f32(j)) * (64.0 / f32(MT_PLACES - 1u));
+        let top = top_at(globals.blockers[gas.counts.y], Place(true, face, g, 0.0, vec3<f32>(0.0)));
+        if top.y > 0.5 {
+            low = max(top.x, low);
+        }
+    }
+    return min(low, gas.shape.z);
+}
+
+struct MtGas {
+    k: vec3<f32>,
+    ks: vec3<f32>,
+    // Per band, the light scattered toward the line (each layer's
+    // scattering times its law at the cosine), per unit irradiance.
+    lit: vec3<f32>,
+}
+
+// The gas at the frame point q for light along the unit l scattered toward
+// the line direction w (cosine l . w, as the estimate takes it).
+fn mt_gas(q: vec3<f32>, c: f32) -> MtGas {
+    var out = MtGas(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    let at = gas_place(sl_rel(q));
+    if !at.ok {
+        return out;
+    }
+    let n = gas_data[0];
+    var t = vec4<f32>(0.0);
+    for (var l = 0u; l < n; l++) {
+        if l % 4u == 0u {
+            t = packed(l / 4u, at);
+        }
+        let base = layer_at(l, at.face);
+        let d = layer_density(t, l, base, at.h);
+        if d <= 0.0 {
+            continue;
+        }
+        let kl = d * vec3<f32>(word(base), word(base + 1u), word(base + 2u));
+        let ks = kl * vec3<f32>(word(base + 4u), word(base + 5u), word(base + 6u));
+        out.k += kl;
+        out.ks += ks;
+        out.lit += ks * phase(word(base + 3u), c);
+    }
+    return out;
+}
+
+// How far along the unit w from x the line runs before it meets the coarse
+// top or leaves the ball: tested at the ends of 4 MT_STEPS steps, then
+// halved down to the edge.
+fn mt_line_length(x: vec3<f32>, w: vec3<f32>) -> f32 {
+    let len = mt_exit(x, w);
+    var before = 0.0;
+    for (var j = 1u; j <= 4u * MT_STEPS; j++) {
+        let t = mt_spaced(j, 4u * MT_STEPS) * len;
+        if mt_below(x + w * t) {
+            var lo = before;
+            var hi = t;
+            for (var h = 0u; h < 24u; h++) {
+                let mid = 0.5 * (lo + hi);
+                if mt_below(x + w * mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return lo;
+        }
+        before = t;
+    }
+    return len;
+}
+
+var<workgroup> mt_sum: array<array<vec3<f32>, 2>, MT_LINES>;
+
+// One value of the table (one workgroup, one line an invocation): the
+// estimate of crate::multiple::estimate_at at the node, T_l at each sample
+// read from the optical depth table rather than marched toward the light
+// (V by the coarse top at the estimate's own points toward the light).
+@compute @workgroup_size(MT_LINES, 1, 1)
+fn cs_more_table(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let n = wg.x + u32(gas.more.y);
+    let total = 6u * MT_PLACES * MT_PLACES * MT_AROUND * MT_HEIGHTS * MT_COS;
+    if n >= total {
+        return;
+    }
+    let c = n % MT_COS;
+    let k = (n / MT_COS) % MT_HEIGHTS;
+    let a = (n / (MT_COS * MT_HEIGHTS)) % MT_AROUND;
+    let place = n / (MT_COS * MT_HEIGHTS * MT_AROUND);
+    let i = place % MT_PLACES;
+    let j = (place / MT_PLACES) % MT_PLACES;
+    let face = place / (MT_PLACES * MT_PLACES);
+    let low = mt_low(face, i, j);
+    let h = low + (gas.shape.z - low) * mt_spaced(k, MT_HEIGHTS - 1u);
+    let st = vec2<f32>(f32(i), f32(j)) * (2.0 / f32(MT_PLACES - 1u)) - vec2<f32>(1.0);
+    let fp = face_point(face, st.x, st.y, h);
+    let x = fp[0];
+    let nrm = fp[1];
+    let e = face_across(face, nrm);
+    let u = -1.0 + 2.0 * f32(c) / f32(MT_COS - 1u);
+    let mu = u * abs(u);
+    let phi = 6.28318530718 * f32(a) / f32(MT_AROUND);
+    let side = sqrt(max(1.0 - mu * mu, 0.0));
+    let l = mu * nrm + side * (cos(phi) * e[0] + sin(phi) * e[1]);
+    let l_cam = l.x * gas.ax.xyz + l.y * gas.ay.xyz + l.z * gas.az.xyz;
+    // The line: a sunflower spiral about the normal, as the estimate's.
+    var helper = vec3<f32>(0.0, 1.0, 0.0);
+    if abs(nrm.x) < 0.6 {
+        helper = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let e1 = normalize(cross(nrm, helper));
+    let e2 = cross(nrm, e1);
+    let z = 1.0 - (2.0 * f32(li) + 1.0) / f32(MT_LINES);
+    let r = sqrt(max(1.0 - z * z, 0.0));
+    let ang = f32(li) * GOLDEN_ANGLE;
+    let w = r * (cos(ang) * e1 + sin(ang) * e2) + z * nrm;
+    let len = mt_line_length(x, w);
+    var second = vec3<f32>(0.0);
+    var again = vec3<f32>(0.0);
+    var tv = vec3<f32>(1.0);
+    for (var s = 0u; s < MT_STEPS; s++) {
+        let t0 = mt_spaced(s, MT_STEPS) * len;
+        let t1 = mt_spaced(s + 1u, MT_STEPS) * len;
+        let ds = t1 - t0;
+        let y = x + w * (0.5 * (t0 + t1));
+        let g = mt_gas(y, dot(l, w));
+        if all(g.k <= vec3<f32>(0.0)) {
+            continue;
+        }
+        // The light reaching y: 0 where the line toward it meets the top,
+        // else T_l from the table.
+        var lit = vec3<f32>(0.0);
+        let to = mt_exit(y, l);
+        var open = true;
+        for (var q = 1u; q <= MT_LIGHT_STEPS; q++) {
+            if mt_below(y + l * (mt_spaced(q, MT_LIGHT_STEPS) * to)) {
+                open = false;
+                break;
+            }
+        }
+        if open {
+            let at = gas_place_cut(sl_rel(y), false);
+            if at.ok {
+                lit = exp(-table_depth(at, l_cam));
+            }
+        }
+        let through = exp(-g.k * ds);
+        let span = select(vec3<f32>(ds), (vec3<f32>(1.0) - through) / max(g.k, vec3<f32>(1.0e-30)), g.k * ds > vec3<f32>(1.0e-12));
+        second += tv * g.lit * lit * span;
+        again += tv * g.ks * span;
+        tv *= through;
+    }
+    mt_sum[li][0] = second;
+    mt_sum[li][1] = again;
+    workgroupBarrier();
+    if li == 0u {
+        var s2 = vec3<f32>(0.0);
+        var f = vec3<f32>(0.0);
+        for (var q = 0u; q < MT_LINES; q++) {
+            s2 += mt_sum[q][0];
+            f += mt_sum[q][1];
+        }
+        s2 /= f32(MT_LINES);
+        f /= f32(MT_LINES);
+        let m = select(vec3<f32>(0.0), s2 / max(vec3<f32>(1.0) - f, vec3<f32>(1.0e-30)), f < vec3<f32>(1.0));
+        textureStore(more_out, vec3<u32>(a * MT_COS + c, k, place), vec4<f32>(m, 1.0));
+    }
+}
+
+// M per unit of light l's irradiance with nothing in the way at a place,
+// for the unit direction df toward it (frame axes): the table's value,
+// filtered over height and cosine, linear between the four places around
+// and the two directions around (crate::multiple::Table::more). 8 reads.
+fn more_at(at: Place, df: vec3<f32>) -> vec3<f32> {
+    let mu = clamp(dot(at.n, df), -1.0, 1.0);
+    let u = sign(mu) * sqrt(abs(mu));
+    let xc = clamp(0.5 * (u + 1.0) * f32(MT_COS - 1u), 0.0, f32(MT_COS - 1u));
+    let e = face_across(at.face, at.n);
+    var phi = atan2(dot(df, e[1]), dot(df, e[0]));
+    if phi < 0.0 {
+        phi += 6.28318530718;
+    }
+    let ar = phi / 6.28318530718 * f32(MT_AROUND);
+    let a0 = min(u32(floor(ar)), MT_AROUND - 1u);
+    let a1 = (a0 + 1u) % MT_AROUND;
+    let fa = ar - f32(a0);
+    let gp = clamp(at.g / 64.0, vec2<f32>(0.0), vec2<f32>(1.0)) * f32(MT_PLACES - 1u);
+    let g0 = min(floor(gp), vec2<f32>(f32(MT_PLACES - 2u)));
+    let f = gp - g0;
+    let dims = vec3<f32>(f32(MT_AROUND * MT_COS), f32(MT_HEIGHTS), f32(6u * MT_PLACES * MT_PLACES));
+    var v: array<vec3<f32>, 4>;
+    for (var corner = 0u; corner < 4u; corner++) {
+        let ij = vec2<u32>(g0) + vec2<u32>(corner % 2u, corner / 2u);
+        let low = mt_low(at.face, ij.x, ij.y);
+        let span = gas.shape.z - low;
+        let rise = select(0.0, clamp((at.h - low) / span, 0.0, 1.0), span > 0.0);
+        let y = sqrt(rise) * f32(MT_HEIGHTS - 1u);
+        let z = f32(at.face * MT_PLACES * MT_PLACES + ij.y * MT_PLACES + ij.x);
+        let u0 = vec3<f32>(f32(a0 * MT_COS) + xc + 0.5, y + 0.5, z + 0.5) / dims;
+        let u1 = vec3<f32>(f32(a1 * MT_COS) + xc + 0.5, y + 0.5, z + 0.5) / dims;
+        let r0 = textureSampleLevel(more_table, grid_sampler, u0, 0.0).rgb;
+        let r1 = textureSampleLevel(more_table, grid_sampler, u1, 0.0).rgb;
+        v[corner] = mix(r0, r1, fa);
+    }
+    return mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y);
 }

@@ -2334,6 +2334,19 @@ impl Renderer {
         self.surface_gas_terms = [f32::from(u8::from(light)), f32::from(u8::from(gas))];
     }
 
+    /// For the tests: frame `frame`'s table of light scattered more than
+    /// once, once complete ([`super::gas_pass::GasPass::more_table`]).
+    pub fn more_table(&self, frame: u64) -> Option<&wgpu::Texture> {
+        self.gas.more_table(frame)
+    }
+
+    /// For the tests: whether light scattered more than once (`M`,
+    /// `rendering.md` section 9 items 1 and 6) is drawn, so a picture can be
+    /// judged against single scattering alone. On by default.
+    pub fn set_more(&mut self, on: bool) {
+        self.gas.more_on = on;
+    }
+
     /// For the tests: whether the gas itself is drawn. Its lookups are made
     /// and the surfaces under it lit as always; off, a picture shows the
     /// surfaces as they are lit under the gas with nothing in front, the

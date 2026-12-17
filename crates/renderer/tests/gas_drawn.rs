@@ -133,6 +133,11 @@ fn grid(top: TopFn, face: u8) -> Vec<f32> {
 }
 
 fn field(body: &Body, tops: &Arc<Tops>) -> GasField {
+    field_with(body, tops, None)
+}
+
+/// [`field`], every layer's albedo `albedo` if given.
+fn field_with(body: &Body, tops: &Arc<Tops>, albedo: Option<[f32; 3]>) -> GasField {
     let mut f = GasField::new(BODY, RADIUS, body.radius_z);
     let all = gases();
     for &n in &body.layers {
@@ -147,7 +152,7 @@ fn field(body: &Body, tops: &Arc<Tops>) -> GasField {
                 Arc::new(GasTile {
                     key: SurfaceKey::new(BODY, face, 0, 0, 0).unwrap(),
                     attenuation: l.attenuation,
-                    albedo: l.albedo,
+                    albedo: albedo.unwrap_or(l.albedo),
                     forward: l.forward,
                     temperature: l.temperature,
                     heights: l.heights.clone(),
@@ -495,7 +500,7 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
 
 /// [`compare`] at the pixels `pixels`.
 fn compare_at(name: &str, body: &Body, view: &View, pixels: &[(u32, u32)]) -> Compared {
-    compare_with(name, body, view, pixels, &[])
+    compare_with(name, body, view, pixels, &[], false)
 }
 
 /// [`compare_at`] with a second light ([`build_with`]).
@@ -505,8 +510,13 @@ fn compare_with(
     view: &View,
     pixels: &[(u32, u32)],
     second: &[Second],
+    more: bool,
 ) -> Compared {
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // `M` left out: single scattering, as the reference `march_line`
+    // gives it; with `M`, the reference is `march_line_with` given the
+    // GPU's own table (its values read back into the CPU's form).
+    gpu.set_more(more);
     let with = build_with(body, view, true, second);
     // The picture behind: the surfaces lit under the gas as they are
     // drawn with it (section 9 item 4), the gas itself not drawn.
@@ -515,9 +525,36 @@ fn compare_with(
     let behind = gpu.read_radiance().unwrap();
     gpu.set_gas_drawn(true);
     gpu.render(&with.scene, None).unwrap();
+    if more {
+        // A few frames more, so the exposure is that of the picture with
+        // its gas (M brightens a limb past what the picture behind's
+        // exposure keeps in range).
+        for _ in 0..8 {
+            gpu.render(&with.scene, None).unwrap();
+        }
+    }
     assert_eq!(gpu.stats().gas, usize::from(!body.layers.is_empty()));
     eprintln!("{name}: {:?}", gpu.stats().gas_work);
     let drawn = gpu.read_radiance().unwrap();
+    let mut tables = Vec::new();
+    if more && !body.layers.is_empty() {
+        let made = gpu
+            .read_more_table(BODY)
+            .unwrap()
+            .expect("the table of M is made");
+        let g = &with.reference.gas[0];
+        let tops = match &with.reference.blockers[0].matter {
+            reference::Matter::Surface(t) => Arc::clone(t),
+            _ => panic!("the body's tops"),
+        };
+        let mut t =
+            renderer::multiple::Table::new(&g.field, Some(&tops), renderer::multiple::GPU_SIZE)
+                .expect("gas");
+        for (n, v) in made.iter().enumerate() {
+            t.set_value(n, v.map(f64::from));
+        }
+        tables.push(t);
+    }
     // The reference's own disc points (`reference::DISC_ERROR`): with 64
     // the share of the disc is off by up to 0.03, and across another
     // frame's partly hidden band that alone moved a pixel's reference by
@@ -541,7 +578,8 @@ fn compare_with(
             }
             let dir = pixel_dir(&with, view.forward, i, j);
             let len = reference::first_matter(&with.reference, [0.0; 3], dir, quality);
-            let line = reference::march_line(&with.reference, [0.0; 3], dir, len, quality);
+            let line =
+                reference::march_line_with(&with.reference, [0.0; 3], dir, len, quality, &tables);
             let b = behind.pixel(i, j);
             let want: [f64; BANDS] = core::array::from_fn(|k| {
                 line.radiance[k] + line.transmittance[k] * f64::from(b[k])
@@ -622,7 +660,14 @@ fn a_second_light_alone_lights_the_rim_and_matches_the_reference() {
             pixels.push((i, j));
         }
     }
-    let c = compare_with("a second light alone", &ball(), &view, &pixels, &[second]);
+    let c = compare_with(
+        "a second light alone",
+        &ball(),
+        &view,
+        &pixels,
+        &[second],
+        false,
+    );
     assert!(c.gas_pixels > 0);
 }
 
@@ -669,8 +714,127 @@ fn eight_lights_of_very_different_strengths_match_the_reference() {
             pixels.push((i, j));
         }
     }
-    let c = compare_with("eight lights", &ball(), &view, &pixels, &more);
+    let c = compare_with("eight lights", &ball(), &view, &pixels, &more, false);
     assert!(c.gas_pixels > 0);
+}
+
+/// Light scattered more than once (`rendering.md` section 9 items 1 and 6)
+/// in the picture: from inside the gas looking level, the rim from outside
+/// (away from the light: toward it, M brightens the limb past what the
+/// radiance target holds at the exposure of a view mostly of empty space,
+/// 60000 pre-exposed, and the pixel is clipped there), and the side turned
+/// from the light, each against
+/// `reference::march_line_with` given the GPU's own table of `M` (checked
+/// against the CPU's in `the_table_of_m_matches_the_cpu_on_the_ball`).
+#[test]
+fn pictures_with_light_scattered_more_than_once_match_the_reference() {
+    let inside = [-(RADIUS + 1.0e3), 0.0, 0.0];
+    let center = [0.0, 0.0, -3.0 * RADIUS];
+    let rim = [RADIUS + 1.5e4, 0.0, -3.0 * RADIUS];
+    let far = [0.0, -4.0 * RADIUS, 0.0];
+    let views = [
+        (
+            "with M, level from inside",
+            inside,
+            [0.0, 1.0, 0.0],
+            norm([0.5, 1.0, 0.3]),
+        ),
+        (
+            "with M, the rim away from the light",
+            center,
+            rim,
+            norm([0.3, 1.0, 0.5]),
+        ),
+        (
+            "with M, the side turned from the light",
+            far,
+            far,
+            norm([1.0, 0.0, 0.2]),
+        ),
+    ];
+    // M is there: the level view from inside is brighter with it.
+    {
+        let view = View {
+            center: inside,
+            forward: [0.0, 1.0, 0.0],
+            light: norm([0.5, 1.0, 0.3]),
+        };
+        let d = build(&ball(), &view, true);
+        let mut lit = Vec::new();
+        for more in [true, false] {
+            let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+            gpu.set_more(more);
+            settled(&mut gpu, &d.scene);
+            lit.push(gpu.read_radiance().unwrap().pixel(SIZE / 2, SIZE / 2));
+        }
+        eprintln!(
+            "level from inside, the middle pixel: with M {:?}, without {:?}",
+            lit[0], lit[1]
+        );
+        assert!(lit[0][2] > 1.05 * lit[1][2], "M adds light");
+    }
+    let mut failed = Vec::new();
+    for (name, center, forward, light) in views {
+        let view = View {
+            center,
+            forward,
+            light,
+        };
+        let mut pixels = Vec::new();
+        for j in (4..SIZE).step_by(8) {
+            for i in (4..SIZE).step_by(8) {
+                pixels.push((i, j));
+            }
+        }
+        let r = std::panic::catch_unwind(|| compare_with(name, &ball(), &view, &pixels, &[], true));
+        if r.is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Gas that scatters nothing (albedo 0): its `M` is 0, and the picture
+/// with `M` is bit for bit the picture with it left out.
+#[test]
+fn gas_that_scatters_nothing_draws_the_same_with_m() {
+    let body = ball();
+    let mut t = Tops::new(BODY, RADIUS, body.radius_z);
+    for face in 0..SURFACE_FACES {
+        t.insert_grid(
+            SurfaceKey::new(BODY, face, 0, 0, 0).unwrap(),
+            grid(body.top, face),
+        );
+    }
+    let tops = Arc::new(t);
+    let dark = Arc::new(GasGpu::pack(&field_with(&body, &tops, Some([0.0; 3]))).unwrap());
+    let view = View {
+        center: [-(RADIUS + 1.0e3), 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        light: norm([0.5, 1.0, 0.3]),
+    };
+    let mut d = build(&body, &view, true);
+    d.scene.gas[0].gas = Arc::clone(&dark);
+    let mut pictures = Vec::new();
+    for more in [true, false] {
+        let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+        gpu.set_more(more);
+        settled(&mut gpu, &d.scene);
+        if more {
+            let table = gpu.read_more_table(BODY).unwrap().expect("made");
+            assert!(table.iter().all(|v| v.iter().all(|&m| m == 0.0)), "M is 0");
+        }
+        pictures.push(gpu.read_radiance().unwrap());
+    }
+    for j in 0..SIZE {
+        for i in 0..SIZE {
+            assert_eq!(
+                pictures[0].pixel(i, j),
+                pictures[1].pixel(i, j),
+                "pixel {i} {j}"
+            );
+        }
+    }
 }
 
 /// Lines through the rim from outside, toward the light and away from it.
@@ -791,6 +955,8 @@ fn a_frame_without_gas_draws_as_before() {
     };
     let d = build(&ball(), &view, false);
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     settled(&mut gpu, &d.scene);
     let a = gpu.read_radiance().unwrap();
     assert_eq!(gpu.stats().gas, 0);
@@ -847,9 +1013,10 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
         };
         let mut times = Vec::new();
         let mut turning = (None, None);
-        for with_gas in [true, false] {
+        // With the gas and M, with the gas and M left out, without the gas.
+        for (with_gas, more) in [(true, true), (true, false), (false, true)] {
             let d = build(&ball(), &view, with_gas);
-            if with_gas {
+            if with_gas && more {
                 // A light turning by 3/512 rad about the frame's z axis and
                 // back on every other render, so the light grid is always
                 // being made again (over several frames, the old one
@@ -858,6 +1025,9 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
                 // the grid was first made whole outside them.
                 let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
                 let packed = Arc::clone(&d.scene.gas[0].gas);
+                // The table of M made first (it is not made again when a
+                // light turns).
+                settled(&mut gpu, &d.scene);
                 for n in 0..TURNING_FRAMES / 2 + 4 {
                     let (sn, cs) = ((n % 2) as f64 * 3.0 / 512.0).sin_cos();
                     let turned = View {
@@ -876,13 +1046,15 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
                 turning = (gpu.frame_times().gpu_p95_ms, gpu.gpu_worst_ms());
             }
             let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
-            // The steady cost: enough frames that the 95th percentile is
-            // not the first frame's, which makes the light grid (each
-            // render draws two frames).
+            gpu.set_more(more);
+            // The steady cost, once everything made a part a frame is made:
+            // enough frames that the 95th percentile is not the first
+            // frame's (each render draws two frames).
+            settled(&mut gpu, &d.scene);
             for _ in 0..STEADY_RENDERS {
                 gpu.render(&d.scene, None).unwrap();
             }
-            if with_gas {
+            if with_gas && more {
                 let w = gpu.stats().gas_work;
                 eprintln!(
                     "1280x720 {name}: lattice cell {} px, {} slices, {} cells, {} marched, {} step samples, {} reads per step sample",
@@ -893,9 +1065,10 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
             times.push(gpu.frame_times());
         }
         eprintln!(
-            "1280x720 {name}: GPU p95 with gas {:?} ms, without {:?} ms; a light turning: p95 {:?} ms, worst frame {:?} ms (timed: {}, adapter: {})",
+            "1280x720 {name}: GPU p95 with gas {:?} ms (M left out {:?} ms), without {:?} ms; a light turning: p95 {:?} ms, worst frame {:?} ms (timed: {}, adapter: {})",
             times[0].gpu_p95_ms,
             times[1].gpu_p95_ms,
+            times[2].gpu_p95_ms,
             turning.0,
             turning.1,
             times[0].gpu_timed,
@@ -970,6 +1143,48 @@ fn the_gpu_time_with_more_lights_is_measured() {
     }
 }
 
+/// The table of light scattered more than once (`render::gas_pass`,
+/// "Light scattered more than once") at 1280 x 720 near the surface
+/// looking level: the frames while it is made a part a frame (the
+/// median, 95th percentile, and longest of their GPU time) and how many,
+/// then the steady frame with `M` and with it left out.
+#[test]
+fn the_table_of_light_scattered_more_than_once_is_timed() {
+    let view = View {
+        center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        light: norm([0.5, 1.0, 0.3]),
+    };
+    let d = build(&ball(), &view, true);
+    let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+    // The first frames make the optical depth table, the clearance map and
+    // the surface lookup; then the table's parts alone.
+    for _ in 0..4 {
+        gpu.render(&d.scene, None).unwrap();
+    }
+    let making = gpu.time_frames(&d.scene, renderer::render::gpu::Exposure::default(), 10);
+    eprintln!(
+        "1280x720 near, level: while the table of M is made p50 {:?} p95 {:?} max {:?} ms",
+        making.frame_p50_ms, making.frame_p95_ms, making.frame_max_ms
+    );
+    if std::env::var("GX_MORE_PART_ONLY").is_ok() {
+        return;
+    }
+    let mut renders = 40 + 10;
+    while gpu.gas_pending() {
+        gpu.render(&d.scene, None).unwrap();
+        renders += 1;
+        assert!(renders < 20000);
+    }
+    let with = gpu.time_frames(&d.scene, renderer::render::gpu::Exposure::default(), 60);
+    gpu.set_more(false);
+    let without = gpu.time_frames(&d.scene, renderer::render::gpu::Exposure::default(), 60);
+    eprintln!(
+        "1280x720 near, level: while the table of M is made p50 {:?} p95 {:?} max {:?} ms; made in {renders} renders; then p50 with M {:?} ms, without {:?} ms",
+        making.frame_p50_ms, making.frame_p95_ms, making.frame_max_ms, with.frame_p50_ms, without.frame_p50_ms
+    );
+}
+
 /// The first render of a frame with gas makes its optical depth table and
 /// its clearance map whole: its GPU time is reported beside a later
 /// render's (`rendering.md` section 5.2 counts a frame, whatever it makes).
@@ -1038,6 +1253,8 @@ fn a_second_frame_between_the_light_and_the_gas_matches_the_reference() {
     // The second frame does hide the light: the same view without it is
     // brighter where the light is hidden.
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     settled(&mut gpu, &build(&body, &view, true).scene);
     let hidden = gpu.read_radiance().unwrap();
     settled(&mut gpu, &build(&ball(), &view, true).scene);
@@ -1221,6 +1438,8 @@ fn turning_by_a_pixel_does_not_shimmer() {
         0.0,
     ];
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     let mut pictures = Vec::new();
     for f in [forward, turned] {
         let d = build(
@@ -1293,4 +1512,70 @@ fn the_pixels_just_above_the_edge_toward_a_low_light_match_the_reference() {
     }
     let c = compare_at("just above the edge, low light", &ball(), &view, &pixels);
     assert!(c.gas_pixels > 0);
+}
+
+/// The GPU's table of light scattered more than once against
+/// `renderer::multiple::Table` (the CPU's estimate, the same size) at 96
+/// of its values spread over every axis, on the scale the gas pictures are
+/// judged on (a value's difference over the larger of its CPU value and
+/// 0.2 of the largest CPU value among them, per band): within 2 percent.
+fn the_gpu_table_matches(scene: &Scene, field: &GasField, tops: &Arc<Tops>, frame: u64) {
+    use renderer::multiple::{Table, GPU_SIZE};
+    let mut gpu = Headless::new(16, 16, None).expect("a GPU adapter");
+    settled(&mut gpu, scene);
+    let made = gpu
+        .read_more_table(frame)
+        .unwrap()
+        .expect("the table is made");
+    let mut cpu = Table::new(field, Some(tops), GPU_SIZE).expect("gas");
+    let n = made.len();
+    let picks: Vec<usize> = (0..96).map(|i| (i * 7919 + 13) % n).collect();
+    for &p in &picks {
+        cpu.make_part(field, Some(tops), p..p + 1);
+    }
+    let scale: [f64; BANDS] =
+        core::array::from_fn(|b| picks.iter().map(|&p| cpu.value(p)[b]).fold(0.0, f64::max));
+    let mut worst = 0.0f64;
+    let mut failed = Vec::new();
+    for &p in &picks {
+        let (g, c) = (made[p], cpu.value(p));
+        for b in 0..BANDS {
+            let off = (f64::from(g[b]) - c[b]).abs() / c[b].max(0.2 * scale[b]).max(1.0e-30);
+            worst = worst.max(off);
+            if off > 0.02 {
+                failed.push(format!(
+                    "value {p} band {b}: GPU {:.4e}, CPU {:.4e}, off {off:.4}",
+                    g[b], c[b]
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "the table of M, {} values: largest {worst:.4}, {} beyond 0.02",
+        picks.len(),
+        failed.len()
+    );
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// [`the_gpu_table_matches`] on the ball's gas.
+#[test]
+fn the_table_of_m_matches_the_cpu_on_the_ball() {
+    let body = ball();
+    let mut t = Tops::new(BODY, RADIUS, body.radius_z);
+    for face in 0..SURFACE_FACES {
+        t.insert_grid(
+            SurfaceKey::new(BODY, face, 0, 0, 0).unwrap(),
+            grid(body.top, face),
+        );
+    }
+    let tops = Arc::new(t);
+    let field = field(&body, &tops);
+    let view = View {
+        center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        light: norm([0.5, 1.0, 0.3]),
+    };
+    let d = build(&body, &view, true);
+    the_gpu_table_matches(&d.scene, &field, &tops, BODY);
 }

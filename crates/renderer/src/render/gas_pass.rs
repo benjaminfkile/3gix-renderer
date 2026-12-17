@@ -66,6 +66,44 @@
 //! (`visible` in `shaders/shade.wgsl`), at each sample, the least of the
 //! two. Surfaces use `visible` unchanged.
 //!
+//! # Light scattered more than once
+//!
+//! `M` (section 9 items 1 and 6) from the estimate of [`crate::multiple`]
+//! (after Hillaire 2020; its module docs hold the method), made on the GPU
+//! by `cs_more_table` into a table per frame with gas of the CPU's
+//! [`crate::multiple::GPU_SIZE`] ([`MT_PLACES`], [`MT_HEIGHTS`],
+//! [`MT_COS`], [`MT_AROUND`]; `Rgba16Float`, 3.0 MiB), laid out as the
+//! optical depth table: one workgroup a value, its 64 lines spread over
+//! all directions as the CPU's, 24 steps each, the light at each step
+//! `T_l` read from the optical depth table (the CPU marches 16 steps
+//! toward the light) and `V` the coarse top tested at the CPU's own 16
+//! points toward it. Against the CPU's values (`tests/gas_drawn.rs`,
+//! `the_table_of_m_matches_the_cpu_on_the_ball`; `tests/gas_tiles_drawn.rs`,
+//! `the_table_of_m_matches_the_cpu_over_uneven_tops`): within 0.13 and
+//! 0.75 percent. One direction around instead of four would be 4 times
+//! less work but is off the four's table by up to 53 percent (mean 2.2)
+//! on the uneven example gas, and 32 lines instead of 64 by up to 52
+//! (mean 3.3) (`cheaper_forms_of_m_are_measured`): the CPU's form is kept.
+//!
+//! Made a part a frame, [`MORE_PART`] values (about 1 ms on the machine
+//! measured), from its first value whenever the optical depth table is
+//! made (the gas or its lowest top changed), never when a light turns: the
+//! whole in about 1,540 frames. Until it is complete `M` is 0; the frame
+//! after it is, the pass asks for a frame ([`GasPass::pending`]), so the
+//! change of light is drawn.
+//!
+//! At a step sample (`step_gas`: the lattice, the single-pixel march, and
+//! the surface lookup's lines, so `E_g` holds `M` too), per light taken
+//! (the order and skip rule below: a light skipped adds no `M` read), the
+//! table read at the sample's place, height, and the light's direction (8
+//! filtered reads and 4 of the coarse top for the places' lows), times
+//! `I / d^2`, times `V` against other frames only (the frame's own matter
+//! is in the table; so a light the own matter hides still adds `M`),
+//! added as `k_s M`, spread evenly over directions
+//! ([`crate::reference::march_line_with`]). Left out by
+//! `render::gpu::Renderer::set_more` (for the tests that judge single
+//! scattering); on otherwise, in the web API and the native app alike.
+//!
 //! # Many lights
 //!
 //! A frame with gas has its eight lights (section 9 item 5), most of them
@@ -364,6 +402,21 @@ pub const SL_DIRECTIONS: u32 = 64;
 /// grid's heights, two a light for its optical depths, and 8 for the gas's
 /// light (module docs, "Surfaces under gas").
 pub const SL_LAYERS: u32 = 1 + 2 * crate::light::MAX_LIGHTS as u32 + 8;
+/// The table of light scattered more than once (`MT_*` in
+/// `shaders/gas.wgsl`; module docs, "Light scattered more than once"):
+/// [`crate::multiple::GPU_SIZE`]'s place nodes per face edge.
+pub const MT_PLACES: u32 = 8;
+/// Its height nodes.
+pub const MT_HEIGHTS: u32 = 16;
+/// Its nodes of the light's cosine from the normal.
+pub const MT_COS: u32 = 16;
+/// Its nodes of the light's direction around the normal.
+pub const MT_AROUND: u32 = 4;
+/// Its values (one workgroup of 64 lines each to make).
+pub const MT_VALUES: u32 = 6 * MT_PLACES * MT_PLACES * MT_AROUND * MT_HEIGHTS * MT_COS;
+/// Values of it made in one frame: about 1 ms of GPU time on the machine
+/// measured (module docs).
+pub const MORE_PART: u32 = 256;
 /// Values of one frame's staging buffer of the surface lookup.
 pub const SURFACE_SEGMENT: u32 =
     SL_HEADER + 6 * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE + 6 * SL_E_SIDE * SL_E_SIDE * SL_E_STRIDE;
@@ -578,6 +631,11 @@ struct GasGlobalsGpu {
     depth: [f32; 4],
     /// x: the order the lights are taken in ([`light_order`]).
     order: [u32; 4],
+    /// Light scattered more than once: x 1 when its table is made and `M`
+    /// is drawn; y the first value of the table made this frame; z the
+    /// lowest stored height (module docs, "Light scattered more than
+    /// once").
+    more: [f32; 4],
 }
 
 /// What a frame's clearance map was made for: made again when this differs
@@ -653,6 +711,13 @@ struct FrameGas {
     /// Where the surface lookup is made before it is copied into the
     /// frame's segment (one segment's size, made with the first lookup).
     staging: Option<wgpu::Buffer>,
+    /// The table of light scattered more than once (module docs, "Light
+    /// scattered more than once"), the next value of it to make while it
+    /// is made a part a frame, and whether it is complete (and drawn).
+    more: wgpu::Texture,
+    more_next: Option<u32>,
+    more_ready: bool,
+    more_shown: bool,
 }
 
 /// A clearance map being made again a part at a time ([`MAP_PART`] rows a
@@ -676,6 +741,10 @@ pub struct GasPass {
     depth_lookup_pipeline: wgpu::ComputePipeline,
     gas_lookup_pipeline: wgpu::ComputePipeline,
     pack_pipeline: wgpu::ComputePipeline,
+    more_pipeline: wgpu::ComputePipeline,
+    /// Whether `M` is drawn (on but in the tests that leave it out,
+    /// `render::gpu::Renderer::set_more`).
+    pub more_on: bool,
     sampler: wgpu::Sampler,
     /// The surface lookup's header of every frame with gas, [`SL_HEADER`]
     /// values each (module docs, "Surfaces under gas"); 16 bytes when no
@@ -689,6 +758,9 @@ pub struct GasPass {
     surface_count: usize,
     /// Surface lookups made since the pass was built.
     pub lookups_made: u64,
+    /// Values of the tables of light scattered more than once made since
+    /// the pass was built.
+    pub more_made: u64,
     /// The list of pixels that march their own line and the work it makes
     /// (`cs_march_args`), kept while the picture's size holds.
     marching: Option<(wgpu::Buffer, wgpu::Buffer, (u32, u32))>,
@@ -776,6 +848,7 @@ impl GasPass {
         let depth_lookup_pipeline = compute("cs_surface_depth");
         let gas_lookup_pipeline = compute("cs_surface_gas");
         let pack_pipeline = compute("cs_surface_pack");
+        let more_pipeline = compute("cs_more_table");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gas grid"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -785,6 +858,8 @@ impl GasPass {
         let surface_texture = surface_texture(device, 0);
         GasPass {
             pack_pipeline,
+            more_pipeline,
+            more_on: true,
             surface_texture,
             lattice_pipeline,
             composite_pipeline,
@@ -799,6 +874,7 @@ impl GasPass {
             surface: surface_buffer(device, 0),
             surface_count: 0,
             lookups_made: 0,
+            more_made: 0,
             marching: None,
             lattice: None,
             behind: None,
@@ -828,7 +904,8 @@ impl GasPass {
                     + f.dirs.size()
                     + f.dirs_next.size()
                     + f.uniform.size()
-                    + f.staging.as_ref().map_or(0, wgpu::Buffer::size);
+                    + f.staging.as_ref().map_or(0, wgpu::Buffer::size)
+                    + grid_bytes(&f.more);
                 f.data.size()
                     + 8 * u64::from(v.width)
                         * u64::from(v.height)
@@ -855,6 +932,14 @@ impl GasPass {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             })
+    }
+
+    /// Frame `frame`'s table of light scattered more than once, once
+    /// complete (module docs, "Light scattered more than once").
+    pub fn more_table(&self, frame: u64) -> Option<&wgpu::Texture> {
+        (self.frames.get(&frame))
+            .filter(|f| f.more_ready)
+            .map(|f| &f.more)
     }
 
     /// The filtering sampler the surface pass reads the lookup with.
@@ -942,7 +1027,9 @@ impl GasPass {
     /// ([`MAP_PART`]): frames must keep coming until it is swapped in
     /// (`crate::redraw`, the window loops), even when nothing else changes.
     pub fn pending(&self) -> bool {
-        (self.frames.values()).any(|f| f.next.is_some() || f.surface_next.is_some())
+        (self.frames.values()).any(|f| {
+            f.next.is_some() || f.surface_next.is_some() || (self.more_on && !f.more_shown)
+        })
     }
 
     /// Readies the gas of `scene` before the surface pass (module docs,
@@ -1028,6 +1115,10 @@ impl GasPass {
                         surface_again: false,
                         surface_making: None,
                         staging: None,
+                        more: more_texture(device),
+                        more_next: Some(0),
+                        more_ready: false,
+                        more_shown: false,
                     },
                 );
             }
@@ -1084,8 +1175,27 @@ impl GasPass {
                 uniform.counts[2] = from;
                 uniform.counts[3] = to;
             }
+            // Light scattered more than once: made again from its first
+            // value when the gas or its lowest top changes (with the
+            // optical depth table, which it reads); M drawn once complete.
+            if f.table_low != Some(draw.low) {
+                f.more_next = Some(0);
+                f.more_ready = false;
+                f.more_shown = false;
+            }
+            let more_part =
+                (f.more_next.filter(|_| self.more_on)).map(|p| (p, (p + MORE_PART).min(MT_VALUES)));
+            uniform.more[0] = f32::from(u8::from(self.more_on && f.more_ready));
+            uniform.more[1] = more_part.map_or(0, |p| p.0) as f32;
+            // The first frame that draws M makes the surface lookup again
+            // (a part a frame, the old one serving), so E_g holds M too.
+            let more_arrived = self.more_on && f.more_ready && !f.more_shown;
+            if self.more_on && f.more_ready {
+                f.more_shown = true;
+            }
             queue.write_buffer(&f.uniform, 0, bytemuck::bytes_of(&uniform));
             let table_view = (f.table).create_view(&wgpu::TextureViewDescriptor::default());
+            let more_table_view = (f.more).create_view(&wgpu::TextureViewDescriptor::default());
             let volume_view = (f.volume).create_view(&wgpu::TextureViewDescriptor::default());
             let sampler = &self.sampler;
             let group0 = |layout: wgpu::BindGroupLayout| {
@@ -1109,7 +1219,7 @@ impl GasPass {
             // made whole; when the map is made new a part at a time, it is
             // made again a part at a time too, the old one serving.
             let mut lookup_whole = f.table_low != Some(draw.low);
-            let mut lookup_stale = false;
+            let mut lookup_stale = more_arrived;
             if f.table_low != Some(draw.low) {
                 // The optical depth table: made when the gas or the frame's
                 // lowest top changes, never when a light turns.
@@ -1133,6 +1243,34 @@ impl GasPass {
                 );
                 drop(pass);
                 f.table_low = Some(draw.low);
+            }
+            if let Some((from, to)) = more_part {
+                let more_view = f.more.create_view(&wgpu::TextureViewDescriptor::default());
+                let m0 = group0(self.more_pipeline.get_bind_group_layout(0));
+                let m1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gas table of light scattered more than once"),
+                    layout: &self.more_pipeline.get_bind_group_layout(1),
+                    entries: &[
+                        texture_entry(19, &table_view),
+                        texture_entry(26, &more_view),
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gas table of light scattered more than once"),
+                    timestamp_writes: timer.scope_compute(Scope::GasLookups),
+                });
+                pass.set_pipeline(&self.more_pipeline);
+                pass.set_bind_group(0, &m0, &[]);
+                pass.set_bind_group(1, &m1, &[]);
+                pass.dispatch_workgroups(to - from, 1, 1);
+                drop(pass);
+                self.more_made += u64::from(to - from);
+                if to >= MT_VALUES {
+                    f.more_next = None;
+                    f.more_ready = true;
+                } else {
+                    f.more_next = Some(to);
+                }
             }
             if let Some((from, to)) = part {
                 // The clearance map's rows of the same part, into the map
@@ -1299,6 +1437,7 @@ impl GasPass {
                         buffer_entry(16, &f.dirs),
                         texture_entry(19, &table_view),
                         buffer_entry(23, staging),
+                        texture_entry(25, &more_table_view),
                     ],
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1428,6 +1567,7 @@ impl GasPass {
                 continue;
             };
             let table_view = (f.table).create_view(&wgpu::TextureViewDescriptor::default());
+            let more_view = (f.more).create_view(&wgpu::TextureViewDescriptor::default());
             let volume_view = (f.volume).create_view(&wgpu::TextureViewDescriptor::default());
             let sampler = &self.sampler;
             let group0 = |layout: wgpu::BindGroupLayout| {
@@ -1461,6 +1601,7 @@ impl GasPass {
                     texture_entry(15, &map_view),
                     buffer_entry(16, &f.dirs),
                     texture_entry(19, &table_view),
+                    texture_entry(25, &more_view),
                 ],
             });
             {
@@ -1545,6 +1686,7 @@ impl GasPass {
                     texture_entry(15, &map_view),
                     buffer_entry(16, &f.dirs),
                     texture_entry(19, &table_view),
+                    texture_entry(25, &more_view),
                 ],
             });
             {
@@ -1760,6 +1902,25 @@ fn table_texture(device: &wgpu::Device) -> wgpu::Texture {
     })
 }
 
+fn more_texture(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gas table of light scattered more than once"),
+        size: wgpu::Extent3d {
+            width: MT_AROUND * MT_COS,
+            height: MT_HEIGHTS,
+            depth_or_array_layers: 6 * MT_PLACES * MT_PLACES,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: GAS_FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
 fn map_bytes(t: &wgpu::Texture) -> u64 {
     let s = t.size();
     8 * u64::from(s.width) * u64::from(s.height)
@@ -1856,6 +2017,7 @@ fn globals_for(
             0,
             0,
         ],
+        more: [0.0, 0.0, g.lowest as f32, 0.0],
     }
 }
 

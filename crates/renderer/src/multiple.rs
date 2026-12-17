@@ -446,6 +446,17 @@ impl Table {
             + c
     }
 
+    /// The value at index `n` ([`Table::index`]): `M` per band.
+    pub fn value(&self, n: usize) -> [f64; BANDS] {
+        self.values[n]
+    }
+
+    /// Sets the value at index `n` ([`Table::index`]): for a table made
+    /// elsewhere (the GPU's, read back) to be read as this one is.
+    pub fn set_value(&mut self, n: usize, v: [f64; BANDS]) {
+        self.values[n] = v;
+    }
+
     /// Makes the values of `range` (indices of [`Table::index`]) from
     /// `field` and `tops`, the same as given to [`Table::new`].
     pub fn make_part(

@@ -489,6 +489,8 @@ fn compare(name: &str, s: &Streamed, view: &View, stride: u32) -> (Compared, Vec
     let started = Instant::now();
     let mesh = s.mesh.as_ref().expect("made by stream");
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     let with = build(s, mesh, view, true);
     // The picture behind: the surfaces lit under the gas as they are
     // drawn with it (section 9 item 4), the gas itself not drawn.
@@ -768,10 +770,13 @@ fn the_gpu_time_over_the_streamed_tiles_is_measured() {
             continue;
         }
         let mut times = Vec::new();
-        for with_gas in [true, false] {
+        // With the gas and M, with the gas and M left out, without the gas.
+        for (with_gas, more) in [(true, true), (true, false), (false, true)] {
             let d = build(&s, mesh, &view, with_gas);
             let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
-            gpu.render(&d.scene, None).unwrap();
+            gpu.set_more(more);
+            // Once everything made a part a frame is made.
+            settled(&mut gpu, &d.scene);
             // The parts timed apart (`render::gpu_timer`): the gas pass
             // runs in every frame with gas and in none without.
             let r = gpu.time_frames(&d.scene, Exposure::default(), 30);
@@ -779,12 +784,15 @@ fn the_gpu_time_over_the_streamed_tiles_is_measured() {
                 let gas = r.scope(Scope::Gas);
                 assert_eq!(gas.runs, if with_gas { r.frames } else { 0 }, "{name}");
             }
-            eprintln!("1280x720 streamed {name}, gas {with_gas}: {}", r.to_json());
+            eprintln!(
+                "1280x720 streamed {name}, gas {with_gas}, M {more}: {}",
+                r.to_json()
+            );
             times.push(r.frame_p95_ms);
         }
         eprintln!(
-            "1280x720 streamed {name}: GPU p95 with gas {:?} ms, without {:?} ms",
-            times[0], times[1]
+            "1280x720 streamed {name}: GPU p95 with gas {:?} ms (M left out {:?} ms), without {:?} ms",
+            times[0], times[1], times[2]
         );
     }
 }
@@ -990,6 +998,8 @@ fn surface_along(s: &Streamed, center: V3, dir: V3, len: f64) -> V3 {
 fn surfaces_under_gas(s: &Streamed, angles: &[f64]) -> Vec<UnderGas> {
     let high = GasGpu::pack(&s.field).expect("gas").highest;
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     gpu.set_gas_drawn(false);
     let quality = Quality {
         step_scale: 1.0,
@@ -1210,6 +1220,8 @@ fn tilted_surfaces(groups: &[(&str, &[f64])], ways: &[&str]) {
     let deg = std::f64::consts::PI / 180.0;
     let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     gpu.set_gas_drawn(false);
     gpu.set_surface_gas_terms(false, true);
     let mut failed = Vec::new();
@@ -1311,6 +1323,8 @@ fn surface_tiles_without_gas_are_unchanged_and_pay_nothing() {
     assert_eq!(fresh.stats().gas_lookups, 0);
     let first = fresh.read_radiance().unwrap();
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    // Single scattering, as the reference `march_line` gives it.
+    gpu.set_more(false);
     // Made a part a frame: done once the gas pass asks for no more frames.
     settled(&mut gpu, &scenes[1]);
     assert_eq!(gpu.stats().gas_lookups, 1);
@@ -1327,4 +1341,230 @@ fn surface_tiles_without_gas_are_unchanged_and_pay_nothing() {
             assert_eq!(first.pixel(i, j), after.pixel(i, j), "pixel {i} {j}");
         }
     }
+}
+
+/// What cheaper forms of the estimate of `M` lose on the streamed example
+/// gas over its uneven tops (`renderer::multiple`): at points over the
+/// frame and lights' directions, against `estimate_at` with the GPU
+/// table's 64 lines at the exact direction, a table of one direction
+/// around (the value at the direction's own cosine, turned to the face's
+/// axis), linear between four, and 32 lines. A measurement; run with
+/// `--ignored`.
+#[test]
+#[ignore]
+fn cheaper_forms_of_m_are_measured() {
+    use renderer::multiple::{estimate_at, point_at, GPU_SIZE};
+    let s = stream(&[SHEET]);
+    let mut field = s.field.clone();
+    field.set_tops(Arc::clone(&s.tops));
+    let high = GasGpu::pack(&s.field).expect("gas").highest;
+    let fewer = renderer::multiple::TableSize {
+        directions: 32,
+        ..GPU_SIZE
+    };
+    let mut rows = Vec::new();
+    let mut seed = 12345u64;
+    let mut rand = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for _ in 0..48 {
+        let face = (rand() * 6.0) as u8 % 6;
+        let (sf, tf) = (rand() * 1.8 - 0.9, rand() * 1.8 - 0.9);
+        let h = high * rand().powi(2);
+        let x = point_at(face, sf, tf, h, s.radius_xy, s.radius_z);
+        let n = renderer::gas::ellipsoid_normal(x, s.radius_xy, s.radius_z).unwrap();
+        let u = gx_core::surface::face_axes(face).1;
+        let un = u[0] * n[0] + u[1] * n[1] + u[2] * n[2];
+        let e1 = norm(core::array::from_fn(|k| u[k] - n[k] * un));
+        let e2 = cross(n, e1);
+        let mu = rand() * 2.0 - 1.0;
+        let mu = mu * mu.abs();
+        let side = (1.0 - mu * mu).sqrt();
+        let dir = |phi: f64| -> V3 {
+            core::array::from_fn(|k| mu * n[k] + side * (phi.cos() * e1[k] + phi.sin() * e2[k]))
+        };
+        let phi = rand() * std::f64::consts::TAU;
+        let full = estimate_at(&field, Some(&s.tops), x, dir(phi), &GPU_SIZE).more;
+        let one = estimate_at(&field, Some(&s.tops), x, dir(0.0), &GPU_SIZE).more;
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let a0 = (phi / quarter).floor();
+        let fa = phi / quarter - a0;
+        let m0 = estimate_at(&field, Some(&s.tops), x, dir(a0 * quarter), &GPU_SIZE).more;
+        let m1 = estimate_at(
+            &field,
+            Some(&s.tops),
+            x,
+            dir((a0 + 1.0) * quarter),
+            &GPU_SIZE,
+        )
+        .more;
+        let four: [f64; BANDS] = core::array::from_fn(|b| m0[b] * (1.0 - fa) + m1[b] * fa);
+        let lines = estimate_at(&field, Some(&s.tops), x, dir(phi), &fewer).more;
+        rows.push((full, one, four, lines, mu));
+    }
+    let scale: [f64; BANDS] =
+        core::array::from_fn(|b| rows.iter().map(|r| r.0[b]).fold(0.0, f64::max));
+    {
+        // One direction around against the table of four (its own
+        // interpolation), on that table's scale.
+        let scale4: [f64; BANDS] =
+            core::array::from_fn(|b| rows.iter().map(|r| r.2[b]).fold(0.0, f64::max));
+        let mut worst = 0.0f64;
+        let mut mean = 0.0f64;
+        for r in &rows {
+            for (b, s4) in scale4.iter().enumerate() {
+                let off = (r.1[b] - r.2[b]).abs() / r.2[b].max(0.2 * s4).max(1.0e-30);
+                worst = worst.max(off);
+                mean += off / (rows.len() * BANDS) as f64;
+            }
+        }
+        eprintln!("one direction around against four: largest {worst:.4}, mean {mean:.4}");
+    }
+    for (k, name) in [
+        (1usize, "one direction around"),
+        (2, "four directions around"),
+        (3, "32 lines"),
+    ] {
+        let mut worst = 0.0f64;
+        let mut mean = 0.0f64;
+        for r in &rows {
+            let v = [r.1, r.2, r.3][k - 1];
+            for b in 0..BANDS {
+                let off = (v[b] - r.0[b]).abs() / r.0[b].max(0.2 * scale[b]).max(1.0e-30);
+                worst = worst.max(off);
+                mean += off / (rows.len() * BANDS) as f64;
+            }
+        }
+        eprintln!(
+            "{name}: largest {worst:.4}, mean {mean:.4} ({} points)",
+            rows.len()
+        );
+    }
+}
+
+/// The GPU's table of light scattered more than once against
+/// `renderer::multiple::Table` (the CPU's estimate, the same size) at 96
+/// of its values spread over every axis, on the scale the gas pictures are
+/// judged on (a value's difference over the larger of its CPU value and
+/// 0.2 of the largest CPU value among them, per band): within 2 percent.
+fn the_gpu_table_matches(scene: &Scene, field: &GasField, tops: &Arc<Tops>, frame: u64) {
+    use renderer::multiple::{Table, GPU_SIZE};
+    let mut gpu = Headless::new(16, 16, None).expect("a GPU adapter");
+    settled(&mut gpu, scene);
+    let made = gpu
+        .read_more_table(frame)
+        .unwrap()
+        .expect("the table is made");
+    let mut cpu = Table::new(field, Some(tops), GPU_SIZE).expect("gas");
+    let n = made.len();
+    let picks: Vec<usize> = (0..96).map(|i| (i * 7919 + 13) % n).collect();
+    for &p in &picks {
+        cpu.make_part(field, Some(tops), p..p + 1);
+    }
+    let scale: [f64; BANDS] =
+        core::array::from_fn(|b| picks.iter().map(|&p| cpu.value(p)[b]).fold(0.0, f64::max));
+    let mut worst = 0.0f64;
+    let mut failed = Vec::new();
+    for &p in &picks {
+        let (g, c) = (made[p], cpu.value(p));
+        for b in 0..BANDS {
+            let off = (f64::from(g[b]) - c[b]).abs() / c[b].max(0.2 * scale[b]).max(1.0e-30);
+            worst = worst.max(off);
+            if off > 0.02 {
+                failed.push(format!(
+                    "value {p} band {b}: GPU {:.4e}, CPU {:.4e}, off {off:.4}",
+                    g[b], c[b]
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "the table of M, {} values: largest {worst:.4}, {} beyond 0.02",
+        picks.len(),
+        failed.len()
+    );
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// [`the_gpu_table_matches`] on the streamed example gas over its uneven
+/// tops.
+#[test]
+fn the_table_of_m_matches_the_cpu_over_uneven_tops() {
+    let s = stream(&[SHEET]);
+    let mut field = s.field.clone();
+    field.set_tops(Arc::clone(&s.tops));
+    let view = views(&s).into_iter().next().expect("a view").1;
+    let d = build(&s, s.mesh.as_ref().expect("made"), &view, true);
+    the_gpu_table_matches(&d.scene, &field, &s.tops, FRAME);
+}
+
+/// `E_g` with light scattered more than once (`rendering.md` section 9
+/// items 4 and 6) at a surface point in each of the three groups (the lit
+/// side, near its edge, past it: 30, 86, and 95 degrees from the point
+/// under the light), the gas's light alone, against
+/// `reference::gas_irradiance_with` (24 x 48 directions) given the GPU's
+/// own table of `M` (checked against the CPU's in
+/// `the_table_of_m_matches_the_cpu_over_uneven_tops`): within 5 percent.
+#[test]
+fn the_gas_light_with_m_matches_the_reference() {
+    use renderer::multiple::{Table, GPU_SIZE};
+    let s = stream(&[SHEET]);
+    let mut field = s.field.clone();
+    field.set_tops(Arc::clone(&s.tops));
+    let high = GasGpu::pack(&s.field).expect("gas").highest;
+    let quality = Quality {
+        step_scale: 1.0,
+        disc_points: 16,
+    };
+    let albedo = s.tiles[0].albedo[0].map(f64::from);
+    let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    gpu.set_gas_drawn(false);
+    gpu.set_surface_gas_terms(false, true);
+    let mut failed = Vec::new();
+    for angle in [30.0f64, 86.0, 95.0] {
+        let a = angle.to_radians();
+        let p = top_point(&s, [a.cos(), a.sin(), 0.0]);
+        let n = renderer::gas::ellipsoid_normal(p, s.radius_xy, s.radius_z).expect("a normal");
+        let camera: V3 = core::array::from_fn(|k| p[k] + n[k] * 1.5 * high);
+        let view = View {
+            center: camera.map(|v| -v),
+            forward: n.map(|v| -v),
+            light: [1.0, 0.0, 0.0],
+        };
+        let mut with = build(&s, s.mesh.as_ref().expect("made"), &view, true);
+        let lights = with.scene.surfaces[0].lights;
+        with.scene.surfaces.clear();
+        with.scene.tiles = tile_draws(&s, view.center, lights);
+        settled(&mut gpu, &with.scene);
+        let (i, j) = (SIZE / 2, SIZE / 2);
+        let got = gpu.read_radiance().unwrap().pixel(i, j);
+        let made = gpu
+            .read_more_table(FRAME)
+            .unwrap()
+            .expect("the table of M is made");
+        let mut table = Table::new(&field, Some(&s.tops), GPU_SIZE).expect("gas");
+        for (k, v) in made.iter().enumerate() {
+            table.set_value(k, v.map(f64::from));
+        }
+        let dir = picture_dir(&with, view.forward, f64::from(i) + 0.5, f64::from(j) + 0.5);
+        let r = &with.reference;
+        let len = reference::first_matter(r, [0.0; 3], dir, quality);
+        let hit = surface_along(&s, view.center, dir, len);
+        let e = reference::gas_irradiance_with(r, hit, n, 24, 48, quality, &[table]);
+        for b in 0..BANDS {
+            let want = albedo[b] / std::f64::consts::PI * e[b];
+            let off = (f64::from(got[b]) - want).abs() / want.max(1.0e-30);
+            eprintln!(
+                "{angle:.0} deg band {b}: GPU {:.4e}, reference {want:.4e}, off {off:.4}",
+                got[b]
+            );
+            if off > TOLERANCE {
+                failed.push(format!("{angle:.0} deg band {b}: off {off:.4}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }

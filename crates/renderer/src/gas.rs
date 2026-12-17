@@ -313,6 +313,10 @@ pub struct GasGpu {
     /// The highest stored height of any tile, meters above the ellipsoid:
     /// above it there is no gas.
     pub highest: f64,
+    /// The lowest stored height of any tile, meters above the ellipsoid
+    /// ([`GasField::lowest`]): the bottom of the table of light scattered
+    /// more than once (`crate::multiple`).
+    pub lowest: f64,
     /// The smallest gap, meters, between two neighbouring stored heights
     /// of any tile packed ([`GasField::smallest_gap`]): the finest change
     /// of the gas with height, which sets the gas pass's lattice
@@ -736,6 +740,7 @@ impl GasGpu {
             radius_xy: field.radius_xy,
             radius_z: field.radius_z,
             highest,
+            lowest: field.lowest().unwrap_or(0.0),
             finest: field.smallest_gap().unwrap_or(0.0),
             densest,
             layers: field.layers(),
