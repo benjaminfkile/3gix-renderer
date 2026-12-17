@@ -229,8 +229,10 @@ impl Headless {
         self.renderer.reset_gpu_times();
         for _ in 0..frames {
             self.renderer.render(&self.view, scene, None, exposure);
+            // Wait for this frame's readback: with every readback buffer
+            // in flight the next frame would not be timed.
+            self.renderer.finish_gpu_times();
         }
-        self.renderer.finish_gpu_times();
         self.renderer.gpu_report()
     }
 
