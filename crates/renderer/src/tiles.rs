@@ -3715,10 +3715,14 @@ pub(crate) mod tests {
         let key = SurfaceKey::new(FRAME, 0, 0, 0, 0).unwrap();
         let g = Arc::new(TileGeometry::new(&tile(key)));
         // Material: one f32 triple and one f32 per vertex. Shape: two f64
-        // triples, two f32 triples, and one f32 per vertex.
+        // triples, two f32 triples, and one f32 per vertex; a level-0 tile
+        // also keeps its heights and parent heights, for the tops that
+        // hide light (`Surfaces::coarse_tops`).
         let material = (std::mem::size_of::<TileGeometry>() + VERTEX_COUNT * (12 + 4)) as u64;
+        let kept = 4 * (g.tile_shape.heights.len() + g.tile_shape.parent_heights.len());
+        assert_eq!(g.tile_shape.heights.len(), VERTEX_COUNT);
         let shape =
-            (std::mem::size_of::<TileShape>() + VERTEX_COUNT * (2 * 24 + 2 * 12 + 4)) as u64;
+            (std::mem::size_of::<TileShape>() + VERTEX_COUNT * (2 * 24 + 2 * 12 + 4) + kept) as u64;
         assert_eq!(
             (g.heap_bytes(), g.tile_shape.heap_bytes()),
             (material, shape)
