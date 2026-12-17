@@ -352,6 +352,7 @@ fn compare(name: &str, body: &Body, view: &View, stride: u32) -> Compared {
     let behind = gpu.read_radiance().unwrap();
     gpu.render(&with.scene, None).unwrap();
     assert_eq!(gpu.stats().gas, usize::from(!body.layers.is_empty()));
+    eprintln!("{name}: {:?}", gpu.stats().gas_work);
     let drawn = gpu.read_radiance().unwrap();
     let quality = Quality {
         step_scale: 1.0,
@@ -559,7 +560,9 @@ fn a_frame_without_gas_draws_as_before() {
 #[test]
 fn the_gpu_time_of_the_gas_pass_is_measured() {
     let near = [-(RADIUS + 2.0e3), 0.0, 0.0];
-    let far = [0.0, 0.0, -4.0 * RADIUS];
+    // Off the frame's z axis: the test's view takes its right from the
+    // forward and frame z, which must not be parallel.
+    let far = [0.0, -4.0 * RADIUS, 0.0];
     let light = norm([0.5, 1.0, 0.3]);
     let places = [
         ("near, level", near, [0.0, 1.0, 0.0]),
@@ -585,6 +588,14 @@ fn the_gpu_time_of_the_gas_pass_is_measured() {
             // steady cost.
             for _ in 0..4 {
                 gpu.render(&d.scene, None).unwrap();
+            }
+            if with_gas {
+                let w = gpu.stats().gas_work;
+                eprintln!(
+                    "1280x720 {name}: lattice cell {} px, {} steps, {} cells, {} marched, {} step samples, {} reads per step sample",
+                    w.cell, w.steps, w.cells, w.marched, w.step_samples, w.reads_per_sample
+                );
+                assert!(w.step_samples <= renderer::render::gas_pass::STEP_LIMIT);
             }
             times.push(gpu.frame_times());
         }
@@ -684,4 +695,95 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
         grids.push(gpu.stats().gas_grids);
     }
     assert_eq!(grids, vec![1, 1, 1, 1, 2]);
+}
+
+/// A surface edge in front of gas: from inside the gas looking level, the
+/// horizon divides the picture into surface and gas; every second pixel
+/// on both sides of the edge, line by line, against the reference.
+#[test]
+fn a_surface_edge_in_front_of_gas_stays_sharp() {
+    let c = compare(
+        "surface edge",
+        &ball(),
+        &View {
+            center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+            forward: [0.05, 1.0, 0.0],
+            light: norm([0.5, 1.0, 0.3]),
+        },
+        2,
+    );
+    assert!(c.gas_pixels > 0);
+}
+
+/// The band in the gas where the light's disc is partly hidden: the light
+/// low, at the dip of the horizon seen from the camera, so the gas around
+/// it sees part of the disc.
+#[test]
+fn the_band_where_the_light_is_partly_hidden_matches_the_reference() {
+    let dip = (2.0 * 2.0e3 / RADIUS).sqrt();
+    let c = compare(
+        "light partly hidden",
+        &ball(),
+        &View {
+            center: [-(RADIUS + 2.0e3), 0.0, 0.0],
+            forward: [0.0, 1.0, 0.0],
+            light: norm([-dip, 1.0, 0.0]),
+        },
+        6,
+    );
+    assert!(c.gas_pixels > 0);
+}
+
+/// The camera turned by a pixel's width: the same lines are read from
+/// another place in the lattice, and the pixels that see them differ by
+/// less than the limit (no shimmer). Near the picture's center a turn of
+/// one pixel's angle moves every line by one pixel.
+#[test]
+fn turning_by_a_pixel_does_not_shimmer() {
+    let center = [-(RADIUS + 2.0e3), 0.0, 0.0];
+    let light = norm([0.5, 1.0, 0.3]);
+    let pixel = 2.0 * f64::from(0.5 * FOV).tan() / f64::from(SIZE);
+    let forward = [0.05, 1.0, 0.0];
+    let (s, c) = pixel.sin_cos();
+    // Turned about the picture's up (frame z) by one pixel's angle.
+    let turned = [
+        forward[0] * c + forward[1] * s,
+        -forward[0] * s + forward[1] * c,
+        0.0,
+    ];
+    let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    let mut pictures = Vec::new();
+    for f in [forward, turned] {
+        let d = build(
+            &ball(),
+            &View {
+                center,
+                forward: f,
+                light,
+            },
+            true,
+        );
+        gpu.render(&d.scene, None).unwrap();
+        pictures.push(gpu.read_radiance().unwrap());
+    }
+    let mut worst = 0.0f64;
+    let mut scale = 0.0f64;
+    for j in 0..SIZE {
+        for i in SIZE / 2 - 8..SIZE / 2 + 8 {
+            scale = scale.max(f64::from(pictures[0].pixel(i, j)[1]));
+        }
+    }
+    for j in 0..SIZE {
+        for i in SIZE / 2 - 8..SIZE / 2 + 8 {
+            // Turned toward the right: a line seen at i is seen at i - 1.
+            let (a, b) = (pictures[0].pixel(i, j), pictures[1].pixel(i - 1, j));
+            for k in 0..BANDS {
+                let off =
+                    (f64::from(a[k]) - f64::from(b[k])).abs() / f64::from(a[k]).max(0.2 * scale);
+                worst = worst.max(off);
+            }
+        }
+    }
+    eprintln!("turned by a pixel: largest difference {worst:.4}");
+    assert!(worst < TOLERANCE, "largest difference {worst:.4}");
 }

@@ -294,6 +294,11 @@ pub struct GasGpu {
     /// The highest stored height of any tile, meters above the ellipsoid:
     /// above it there is no gas.
     pub highest: f64,
+    /// The smallest gap, meters, between two neighbouring stored heights
+    /// of any tile packed ([`GasField::smallest_gap`]): the finest change
+    /// of the gas with height, which sets the gas pass's lattice
+    /// (`render::gas_pass`). 0 when no tile has two heights.
+    pub finest: f64,
     /// The layers packed, in layer order.
     pub layers: Vec<usize>,
     /// The words (type docs).
@@ -336,6 +341,7 @@ impl GasGpu {
             radius_xy: field.radius_xy,
             radius_z: field.radius_z,
             highest,
+            finest: field.smallest_gap().unwrap_or(0.0),
             layers: field.layers(),
             data,
         })
