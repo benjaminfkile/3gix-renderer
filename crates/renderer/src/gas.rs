@@ -402,7 +402,8 @@ pub struct GasVolume {
     /// band, the layer's scale, the band radiance of its temperature per
     /// band, and the tile's last stored height (above it the layer has no
     /// gas: the texels there keep the value at that height, so the cut is
-    /// made by the read and not smeared by the filtering); all 0 where the
+    /// made by the read and not smeared by the filtering); then the tile's
+    /// count of stored heights and the heights (up to 32); all 0 where the
     /// layer has no tile on the face.
     pub table: Vec<u32>,
 }
@@ -410,7 +411,7 @@ pub struct GasVolume {
 /// Words of [`GasVolume::table`] before the first layer's.
 pub const TABLE_HEADER: usize = 8;
 /// Words of [`GasVolume::table`] per layer and face.
-pub const TABLE_STRIDE: usize = 12;
+pub const TABLE_STRIDE: usize = 45;
 
 impl GasVolume {
     /// The texture's size in texels: width, height, depth.
@@ -572,7 +573,14 @@ impl GasVolume {
                     (b[2] as f32).to_bits(),
                     t.heights[t.heights.len() - 1].to_bits(),
                 ];
-                table[at..at + TABLE_STRIDE].copy_from_slice(&words);
+                table[at..at + 12].copy_from_slice(&words);
+                // The tile's stored heights (matter-format.md 14.2: 2 to
+                // 32) after their count: the march counts those a line
+                // crosses.
+                table[at + 12] = t.heights.len() as u32;
+                for (k, h) in t.heights.iter().enumerate().take(32) {
+                    table[at + 13 + k] = h.to_bits();
+                }
                 let m = t.heights.len();
                 let top = f64::from(t.heights[m - 1]);
                 for z in 0..levels {

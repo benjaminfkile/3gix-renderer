@@ -804,8 +804,8 @@ fn the_light_grid_is_made_again_only_when_the_light_turns() {
     let d = build(&ball(), &view(turned(3.0 / 512.0), center), true);
     let mut d = d;
     d.scene.gas[0].gas = Arc::clone(packed.as_ref().unwrap());
-    let parts = (6 * renderer::render::gas_pass::GRID_HEIGHTS)
-        .div_ceil(renderer::render::gas_pass::GRID_PART) as usize;
+    let parts = renderer::render::gas_pass::MAP_SIDE.div_ceil(renderer::render::gas_pass::MAP_PART)
+        as usize;
     for _ in 0..parts {
         if !gpu.gas_pending() {
             break;
