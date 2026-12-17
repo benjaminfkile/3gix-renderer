@@ -435,6 +435,9 @@ pub fn second_line(s: &Sample) -> Value {
             "sheet_tiles_failed": m.sheets.failed,
             "sheet_tiles_ended": m.layers_ended,
             "sheet_bytes": m.sheets.bytes,
+            "gas_tiles": m.gas.arrived,
+            "gas_tiles_failed": m.gas.failed,
+            "gas_bytes": m.gas.bytes,
         },
         "stream": {
             "requests": m.requests,

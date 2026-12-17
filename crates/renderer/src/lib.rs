@@ -45,6 +45,8 @@
 //! - [`extract`]: Transvoxel extraction of drawn cells on a worker pool.
 //! - [`volume`]: gas and plasma drawn by ray marching.
 //! - [`farfield`]: far frames drawn as point sprites.
+//! - [`gas`]: gas tiles held for a frame, the level they are fetched to,
+//!   and the gas field they give.
 //! - [`light`]: lights and emission from hot matter (`matter-format.md`
 //!   section 3.3).
 //! - [`world`]: the matter pipeline from selection to drawable meshes and
@@ -135,6 +137,7 @@ pub mod directions;
 pub mod discard;
 pub mod extract;
 pub mod farfield;
+pub mod gas;
 pub mod inside;
 pub mod layers;
 pub mod light;

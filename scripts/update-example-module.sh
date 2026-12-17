@@ -9,8 +9,11 @@
 # sheet: gx-module-sheet (conformance/module-sheet/) into
 # testdata/example-module-sheet/, gx-module-sheet-solid
 # (conformance/module-sheet-solid/) into testdata/example-module-sheet-solid/,
-# and gx-module-agitation (conformance/module-agitation/) into
-# testdata/example-module-agitation/.
+# gx-module-agitation (conformance/module-agitation/) into
+# testdata/example-module-agitation/, and the two modules of gas layers:
+# gx-module-gas (conformance/module-gas/) into testdata/example-module-gas/
+# and gx-module-gas-uneven (conformance/module-gas-uneven/) into
+# testdata/example-module-gas-uneven/.
 #
 # The worker tests, the mock hub, and scripts/worker-node-check.mjs run this
 # module. Rerun this script after moving the gx-core pin; the worker's
@@ -31,7 +34,8 @@ echo "core checkout: $core"
 target="$(pwd)/target/example-module"
 # The core checkout is read-only; build into our own target directory.
 (cd "$core" && cargo build -q -p gx-module-test -p gx-module-reader -p gx-module-overlay \
-    -p gx-module-sheet -p gx-module-sheet-solid -p gx-module-agitation --release \
+    -p gx-module-sheet -p gx-module-sheet-solid -p gx-module-agitation \
+    -p gx-module-gas -p gx-module-gas-uneven --release \
     --target wasm32-unknown-unknown --target-dir "$target")
 
 out=testdata/example-module
@@ -55,7 +59,7 @@ cp "$target/wasm32-unknown-unknown/release/gx_module_overlay.wasm" "$out/module.
 cp "$core"/conformance/module-overlay/* "$out/vectors/"
 ls -l "$out/module.wasm"
 
-for m in sheet sheet-solid agitation; do
+for m in sheet sheet-solid agitation gas gas-uneven; do
     out=testdata/example-module-$m
     rm -rf "$out"
     mkdir -p "$out/vectors"

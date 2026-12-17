@@ -503,6 +503,7 @@ impl WebApp {
                 sprites_drawn: scene.sprites.len(),
                 lights_active: scene.lights.len(),
                 sheets: self.world.surfaces().sheet_counts(),
+                gas: self.world.surfaces().gas_counts(),
                 frame_step_p95_ms: self
                     .world
                     .step_times()

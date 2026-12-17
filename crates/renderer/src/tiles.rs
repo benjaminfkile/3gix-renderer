@@ -90,6 +90,7 @@ use crate::farfield::focal_px;
 use crate::protocol::{LayerKind, LayerKinds};
 use crate::sheet_mesh::SheetMesh;
 use gx_core::frames::FrameSystem;
+use gx_core::gas::{self, Gas, GasTile};
 use gx_core::key::{SurfaceKey, SURFACE_FACES};
 use gx_core::overlay::{self, Overlay, OverlayTile};
 use gx_core::sheet::{self, Sheet};
@@ -647,6 +648,12 @@ pub struct DecodedTile {
     /// ([`crate::sheet_mesh::top_bounds`]): what the sheet adds to the
     /// tile's bounds while shown.
     pub sheet_bounds: Vec<(usize, crate::sheet_mesh::Bounds)>,
+    /// The gas tiles of the sheet layers that answered with one
+    /// (`matter-format.md` section 14, [`crate::gas`]), each with its
+    /// layer index, in layer order: `None` for an empty tile or one finer
+    /// than [`crate::gas::GAS_LEVEL`], which is taken as empty. No part
+    /// of [`DecodedTile::sheets`]: a gas layer is not in the stack.
+    pub gas: Vec<(usize, Option<Arc<GasTile>>)>,
     /// The overlay and sheet layers whose section is invalid, with why,
     /// in layer order: they contribute nothing and are not waited for
     /// (`rendering.md` section 7 items 6 and 9).
@@ -719,7 +726,20 @@ fn decode_sections<S: AsRef<[u8]>>(
                 continue;
             }
             LayerKind::Sheet => {
-                // Only a sheet tile is valid under a sheet layer
+                // A sheet layer may answer with a gas tile
+                // (`client-compute.md` section 2.2); an invalid one fails
+                // alone. Finer than the gas level it is taken as empty.
+                if gas::is_gas(bytes) {
+                    match gas::decode(key, bytes) {
+                        Ok(Gas::Tile(t)) if crate::gas::fetched_level(key.level) => {
+                            out.gas.push((layer, Some(Arc::from(t))))
+                        }
+                        Ok(_) => out.gas.push((layer, None)),
+                        Err(e) => out.failed.push((layer, why(e))),
+                    }
+                    continue;
+                }
+                // Otherwise only a sheet tile is valid under a sheet layer
                 // (`matter-format.md` section 13.6); an invalid one fails
                 // alone, as an overlay does.
                 let decoded = if sheet::is_sheet(bytes) {
@@ -820,6 +840,9 @@ impl DecodedTile {
                 .collect(),
             sheet_bounds: (self.sheet_bounds.into_iter())
                 .filter_map(|(l, b)| Some((moved(l)?, b)))
+                .collect(),
+            gas: (self.gas.into_iter())
+                .filter_map(|(l, t)| Some((moved(l)?, t)))
                 .collect(),
             failed: (self.failed.into_iter())
                 .filter_map(|(l, r)| Some((moved(l)?, r)))
@@ -1303,6 +1326,14 @@ pub struct Surfaces {
     /// Sheet tiles arrived (empty or not) and sheet tiles that failed, so
     /// far ([`SheetCounts`]).
     sheet_counts: SheetCounts,
+    /// The sheet layers a gas tile has arrived from ([`crate::gas`]).
+    gas_layers: BTreeSet<usize>,
+    /// The sheet layers a sheet tile has arrived from: a gas tile of one
+    /// of them fails, as a sheet tile of a gas layer does.
+    sheet_kind_layers: BTreeSet<usize>,
+    /// Gas tiles arrived (empty or not) and gas tiles that failed, so far
+    /// ([`GasCounts`]).
+    gas_counts: GasCounts,
     /// The bytes of every held tile's layers and of every held sheet, as
     /// last counted tile by tile ([`Surfaces::recount`]): kept as running
     /// totals, so the budget's count costs no walk over every tile.
@@ -1561,12 +1592,21 @@ impl Surfaces {
                 })
                 .collect();
             l.sheets.sort_by_key(|h| h.layer);
+            l.gas = (std::mem::take(&mut l.gas).into_iter())
+                .filter_map(|(i, t)| Some((moved(i)?, t)))
+                .collect();
+            l.gas.sort_by_key(|(i, _)| *i);
+            l.gas_arrived = l.gas_arrived.iter().filter_map(|&i| moved(i)).collect();
             l.failed = l.failed.iter().filter_map(|&i| moved(i)).collect();
             l.waiting = l.waiting.iter().filter_map(|&i| moved(i)).collect();
             l.bases.sort_by_key(|b| b.layer);
             l.overlays.sort_by_key(|(i, _)| *i);
             frames.insert(key.frame_id);
         }
+        self.gas_layers = self.gas_layers.iter().filter_map(|&i| moved(i)).collect();
+        self.sheet_kind_layers = (self.sheet_kind_layers.iter())
+            .filter_map(|&i| moved(i))
+            .collect();
         self.builds.clear();
         self.building.clear();
         self.recompose.clear();
@@ -1629,6 +1669,64 @@ impl Surfaces {
             bytes: self.held.sheets,
             ..self.sheet_counts
         }
+    }
+
+    /// The gas tiles arrived and failed so far, and the bytes of the gas
+    /// tiles held now ([`crate::gas`]).
+    pub fn gas_counts(&self) -> GasCounts {
+        GasCounts {
+            bytes: self.held.gas,
+            ..self.gas_counts
+        }
+    }
+
+    /// The gas layers: the sheet layers a gas tile has arrived from
+    /// (`client-compute.md` section 2.2). A gas layer is no part of the
+    /// stack of sheets (`matter-format.md` 14.5).
+    pub fn gas_layers(&self) -> &BTreeSet<usize> {
+        &self.gas_layers
+    }
+
+    /// The non-empty gas tiles `key` holds, each with its layer index, in
+    /// layer order, hidden layers included.
+    pub fn gas(&self, key: &SurfaceKey) -> Vec<(usize, Arc<GasTile>)> {
+        self.layers
+            .get(key)
+            .map_or_else(Vec::new, |l| l.gas.clone())
+    }
+
+    /// The gas field of `frame_id` ([`crate::gas::GasField`]): its shown
+    /// gas layers' tiles at levels 0 to [`crate::gas::GAS_LEVEL`], over
+    /// the reference ellipsoid of its level-0 tiles. `None` for a frame
+    /// without surface tiles: its gas tiles are ignored (`rendering.md`
+    /// section 9 item 2).
+    pub fn gas_field(&self, frame_id: u64) -> Option<crate::gas::GasField> {
+        if !self.has_surface(frame_id) {
+            return None;
+        }
+        let shape = (0..SURFACE_FACES).find_map(|face| {
+            let key = SurfaceKey {
+                frame_id,
+                face,
+                level: 0,
+                x: 0,
+                y: 0,
+            };
+            let l = self.layers.get(&key)?;
+            l.bases.first().map(|b| b.summary.shape)
+        })?;
+        let mut field = crate::gas::GasField::new(frame_id, shape.radius_xy, shape.radius_z);
+        for (key, l) in &self.layers {
+            if key.frame_id != frame_id || !crate::gas::fetched_level(key.level) {
+                continue;
+            }
+            for (layer, t) in &l.gas {
+                if !self.hidden.contains(layer) {
+                    field.insert(*layer, Arc::clone(t));
+                }
+            }
+        }
+        Some(field)
     }
 
     /// The compact tiles wanted built since the last call, largest
@@ -1870,8 +1968,11 @@ impl Surfaces {
             if let (Some(held), Ok(d)) = (self.layers.get(&key), &outcome) {
                 // Overlays and sheets that failed count as arrived: a later
                 // completion holds them too.
-                let had = held.overlays.len() + held.sheets.len() + held.failed.len();
-                let has = d.overlays.len() + d.sheets.len() + d.failed.len();
+                let had = held.overlays.len()
+                    + held.sheets.len()
+                    + held.gas_arrived.len()
+                    + held.failed.len();
+                let has = d.overlays.len() + d.sheets.len() + d.gas.len() + d.failed.len();
                 if !self.pending.contains(&key) || had >= has {
                     return;
                 }
@@ -1893,7 +1994,8 @@ impl Surfaces {
                 sheets,
                 sheet_sections,
                 sheet_bounds,
-                failed,
+                gas,
+                mut failed,
                 waiting,
             }) if !bases.is_empty() => {
                 let arrived_at = held.as_ref().map_or(self.now, |h| h.arrived_at);
@@ -1918,10 +2020,46 @@ impl Surfaces {
                 let had: BTreeSet<usize> = (held.iter())
                     .flat_map(|h| h.sheets.iter().map(|s| s.layer))
                     .collect();
+                // A layer is a gas layer once a tile of it is a gas tile,
+                // a layer of sheets once one is a sheet tile; a tile of
+                // the other kind fails (`client-compute.md` section 2.2).
+                let mut sheets = sheets;
+                sheets.retain(|(l, _)| {
+                    let mixed = self.gas_layers.contains(l);
+                    if mixed {
+                        failed.push((*l, "a sheet tile under a gas layer".to_string()));
+                    } else {
+                        self.sheet_kind_layers.insert(*l);
+                    }
+                    !mixed
+                });
+                let mut gas = gas;
+                gas.retain(|(l, _)| {
+                    let mixed = self.sheet_kind_layers.contains(l);
+                    if mixed {
+                        failed.push((*l, "a gas tile under a layer of sheets".to_string()));
+                    } else {
+                        self.gas_layers.insert(*l);
+                    }
+                    !mixed
+                });
+                failed.sort_by_key(|(l, _)| *l);
+                let had_gas: BTreeSet<usize> = (held.iter())
+                    .flat_map(|h| h.gas_arrived.iter().copied())
+                    .collect();
+                self.gas_counts.arrived +=
+                    gas.iter().filter(|(l, _)| !had_gas.contains(l)).count() as u64;
+                let gas_arrived: BTreeSet<usize> = gas.iter().map(|(l, _)| *l).collect();
+                let gas: Vec<(usize, Arc<GasTile>)> = (gas.into_iter())
+                    .filter_map(|(l, t)| Some((l, t?)))
+                    .collect();
                 let mut known = held.map(|h| h.failed).unwrap_or_default();
                 for (layer, reason) in failed {
                     if known.insert(layer) {
-                        let what = if self.sheet_layers.contains(&layer) {
+                        let what = if self.gas_layers.contains(&layer) {
+                            self.gas_counts.failed += 1;
+                            "gas"
+                        } else if self.sheet_layers.contains(&layer) {
                             self.sheet_counts.failed += 1;
                             "sheet"
                         } else {
@@ -1950,12 +2088,14 @@ impl Surfaces {
                     overlays,
                     targets,
                     sheets,
+                    gas,
+                    gas_arrived,
                     failed: known,
                     waiting,
                     arrived_at,
                     wanted_at,
                     used_at: self.now,
-                    counted: (0, 0),
+                    counted: (0, 0, 0),
                 };
                 if !keep && layers.can_compact() {
                     layers.compact();
@@ -2580,6 +2720,7 @@ impl Surfaces {
                 n.layers += l.bytes(s);
             }
             n.sheets += l.sheet_bytes();
+            n.gas += l.gas_bytes();
         }
         n
     }
@@ -2810,6 +2951,18 @@ pub struct SheetCounts {
     pub bytes: u64,
 }
 
+/// Counts of gas tiles ([`crate::gas`]), for the overlay text, the
+/// flight report, and the memory budget.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GasCounts {
+    /// Gas tiles arrived so far, empty or not.
+    pub arrived: u64,
+    /// Gas tiles that failed so far (invalid, or under a layer of sheets).
+    pub failed: u64,
+    /// Bytes of the decoded gas tiles held now.
+    pub bytes: u64,
+}
+
 /// A tile's base surfaces and the overlays and sheets that have arrived
 /// for it.
 #[derive(Clone, Debug)]
@@ -2821,6 +2974,11 @@ struct TileLayers {
     targets: Vec<(usize, usize)>,
     /// Every sheet layer's tile that has arrived, in layer order.
     sheets: Vec<HeldSheet>,
+    /// The non-empty gas tiles at levels 0 to [`crate::gas::GAS_LEVEL`],
+    /// in layer order: never compacted, held like the level-0 tiles.
+    gas: Vec<(usize, Arc<GasTile>)>,
+    /// The gas layers whose tile has arrived, empty or not.
+    gas_arrived: BTreeSet<usize>,
     /// Overlay and sheet layers whose section was invalid, already logged.
     failed: BTreeSet<usize>,
     /// Overlay and sheet layers still to come while the tile is pending.
@@ -2833,8 +2991,8 @@ struct TileLayers {
     /// clock: what eviction over the budget orders by.
     used_at: f64,
     /// The bytes this tile adds to the running totals
-    /// ([`HeldTotals`]): its layers and, of them, its sheets.
-    counted: (u64, u64),
+    /// ([`HeldTotals`]): its layers and, of them, its sheets and its gas.
+    counted: (u64, u64, u64),
 }
 
 /// Running totals of the bytes held tiles count against the memory
@@ -2846,14 +3004,21 @@ struct HeldTotals {
     layers: u64,
     /// Every tile's [`TileLayers::sheet_bytes`].
     sheets: u64,
+    /// Every tile's [`TileLayers::gas_bytes`].
+    gas: u64,
 }
 
 impl HeldTotals {
     /// Counts `l` again, drawn as `state` (`None`: the tile has no entry).
     fn recount(&mut self, l: &mut TileLayers, state: Option<&State>) {
-        let now = (state.map_or(0, |s| l.bytes(s)), l.sheet_bytes());
+        let now = (
+            state.map_or(0, |s| l.bytes(s)),
+            l.sheet_bytes(),
+            l.gas_bytes(),
+        );
         self.layers = self.layers - l.counted.0 + now.0;
         self.sheets = self.sheets - l.counted.1 + now.1;
+        self.gas = self.gas - l.counted.2 + now.2;
         l.counted = now;
     }
 
@@ -2861,6 +3026,7 @@ impl HeldTotals {
     fn forget(&mut self, l: &TileLayers) {
         self.layers -= l.counted.0;
         self.sheets -= l.counted.1;
+        self.gas -= l.counted.2;
     }
 }
 
@@ -2870,7 +3036,8 @@ impl TileLayers {
     /// overlay, each sheet's section and decoded tile, and the drawn
     /// geometry's material when it is a composite.
     fn bytes(&self, state: &State) -> u64 {
-        let mut n = std::mem::size_of::<TileLayers>() as u64 + self.sheet_bytes();
+        let mut n =
+            std::mem::size_of::<TileLayers>() as u64 + self.sheet_bytes() + self.gas_bytes();
         for b in &self.bases {
             n += std::mem::size_of::<Base>() as u64;
             n += b.section.as_ref().map_or(0, |s| s.len() as u64);
@@ -2898,6 +3065,14 @@ impl TileLayers {
     /// Bytes of the tile's sheets.
     fn sheet_bytes(&self) -> u64 {
         self.sheets.iter().map(HeldSheet::bytes).sum()
+    }
+
+    /// Bytes of the tile's gas tiles.
+    fn gas_bytes(&self) -> u64 {
+        (self.gas.iter())
+            .map(|(_, t)| crate::gas::gas_heap_bytes(t))
+            .sum::<u64>()
+            + (self.gas_arrived.len() * std::mem::size_of::<usize>()) as u64
     }
 
     /// The geometry to draw: the first shown base with the shown overlays

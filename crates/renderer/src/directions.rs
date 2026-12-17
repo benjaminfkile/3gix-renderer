@@ -115,6 +115,13 @@
 //!    ([`Coordinator::forget_answers`]) or layers are switched
 //!    ([`Coordinator::switch_layers`]). [`DirectionStats::layers_ended`]
 //!    counts the keys and layers answered this way.
+//! 8. How fine gas is fetched (`rendering.md` section 9 item 7): a late
+//!    layer becomes a gas layer once a tile of it arrives as a gas tile
+//!    (`gx_core::gas::is_gas`). For a gas layer, every surface key at a
+//!    level finer than [`crate::gas::GAS_LEVEL`] is answered as below a
+//!    tile flagged ENDS (item 7): its slot takes `gas::encode_empty` at
+//!    once and nothing is asked for, read, or computed. The gas layers are
+//!    forgotten with the remembered ENDS keys.
 //! 6. From its first partial completion until it completes, a surface
 //!    key's compute jobs go before every job of a key with nothing drawn
 //!    ([`drawn_first`], `rendering.md` section 7 item 6); the drivers give
@@ -138,7 +145,7 @@ use crate::plan::Plan;
 use crate::protocol::{Direction, DirectionsResponse, MAX_DIRECTION_KEYS};
 use gx_core::key::{CellKey, ChunkKey, SurfaceKey};
 use gx_core::matter::Section;
-use gx_core::{overlay, sheet};
+use gx_core::{gas, overlay, sheet};
 use gx_worker::{ComputeJob, Computed, FailureKind, WorkerError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -498,16 +505,52 @@ pub struct Coordinator {
     /// The surface keys whose tile of a late layer arrived flagged ENDS,
     /// by layer and span (module docs, item 7): none below another.
     ends: BTreeMap<(usize, Option<u64>), Ends>,
+    /// The late layers a gas tile has arrived from (module docs, item 8).
+    gas_layers: BTreeSet<usize>,
 }
 
 /// The keys of one layer and span whose tile arrived flagged ENDS
 /// (module docs, item 7), none below another.
 #[derive(Clone, Debug, Default)]
 struct Ends {
-    /// `true` for a sheet layer, `false` for an overlay layer: the kind of
-    /// empty tile a key below them takes.
-    sheet: bool,
+    /// The kind of empty tile a key below them takes.
+    kind: EmptyKind,
     keys: Vec<SurfaceKey>,
+}
+
+/// The kind of empty tile a late layer's key takes when it is not asked
+/// for (module docs, items 7 and 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EmptyKind {
+    /// An overlay layer's: `overlay::encode_empty`.
+    #[default]
+    Overlay,
+    /// A sheet layer's sheet tiles: `sheet::encode_empty`.
+    Sheet,
+    /// A sheet layer's gas tiles: `gas::encode_empty`.
+    Gas,
+}
+
+impl EmptyKind {
+    /// The kind of the tile `bytes`, which are flagged ENDS.
+    fn of(bytes: &[u8]) -> EmptyKind {
+        if gas::is_gas(bytes) {
+            EmptyKind::Gas
+        } else if sheet::is_sheet(bytes) {
+            EmptyKind::Sheet
+        } else {
+            EmptyKind::Overlay
+        }
+    }
+
+    /// The empty tile of this kind for `key`.
+    fn empty(self, key: &SurfaceKey) -> Vec<u8> {
+        match self {
+            EmptyKind::Overlay => overlay::encode_empty(key),
+            EmptyKind::Sheet => sheet::encode_empty(key),
+            EmptyKind::Gas => gas::encode_empty(key),
+        }
+    }
 }
 
 /// A read tried again while its compute runs ([`Coordinator::read_done`]).
@@ -603,6 +646,7 @@ impl Coordinator {
     pub fn forget_answers(&mut self) {
         self.answers.clear();
         self.ends.clear();
+        self.gas_layers.clear();
     }
 
     /// Takes up a build with another layer list (`client-compute.md`
@@ -660,6 +704,7 @@ impl Coordinator {
         self.late_layers = late_layers;
         self.answers.clear();
         self.ends.clear();
+        self.gas_layers.clear();
         self.finished.clear();
     }
 
@@ -1399,13 +1444,19 @@ impl Coordinator {
             let span = direction_span(&d);
             entry.spans[layer] = span;
             let ended = match key {
+                // Finer than the gas is fetched (module docs, item 8).
+                ChunkKey::Surface(s)
+                    if !crate::gas::fetched_level(s.level) && self.gas_layers.contains(&layer) =>
+                {
+                    Some((*s, EmptyKind::Gas))
+                }
                 ChunkKey::Surface(s) if self.late_layers.contains(&layer) => {
                     // One known span per layer is remembered.
                     self.ends
                         .retain(|&(l, sp), _| same_span(l, sp, layer, span));
                     (self.ends.get(&(layer, span)))
                         .filter(|e| e.keys.iter().any(|k| s.is_below(k)))
-                        .map(|e| (*s, e.sheet))
+                        .map(|e| (*s, e.kind))
                 }
                 _ => None,
             };
@@ -1417,12 +1468,8 @@ impl Coordinator {
                 Direction::Empty => Slot::Empty,
                 // Taken as an empty tile that arrived.
                 _ if ended.is_some() => {
-                    let (s, sheet) = ended.expect("matched");
-                    Slot::Done(Arrived::raw(Arc::from(if sheet {
-                        sheet::encode_empty(&s)
-                    } else {
-                        overlay::encode_empty(&s)
-                    })))
+                    let (s, kind) = ended.expect("matched");
+                    Slot::Done(Arrived::raw(Arc::from(kind.empty(&s))))
                 }
                 Direction::Ready { address, sha256 } => {
                     if let Some(computed) = self.replaced.get(&address) {
@@ -1611,20 +1658,34 @@ impl Coordinator {
         let Some(e) = self.keys.get(key) else {
             return;
         };
-        let flagged: Vec<(usize, Option<u64>, bool)> = (e.slots.iter().enumerate())
+        // A gas tile makes its layer a gas layer (module docs, item 8).
+        for (l, slot) in e.slots.iter().enumerate() {
+            if let Slot::Done(a) = slot {
+                if self.late_layers.contains(&l) && gas::is_gas(&a.bytes) {
+                    self.gas_layers.insert(l);
+                }
+            }
+        }
+        let flagged: Vec<(usize, Option<u64>, EmptyKind)> = (e.slots.iter().enumerate())
             .filter(|(l, _)| self.late_layers.contains(l))
             .filter_map(|(l, slot)| match slot {
-                Slot::Done(a) if sheet::ends(&a.bytes) || overlay::ends(&a.bytes) => {
-                    Some((l, e.spans.get(l).copied().flatten(), sheet::ends(&a.bytes)))
+                Slot::Done(a)
+                    if sheet::ends(&a.bytes) || overlay::ends(&a.bytes) || gas::ends(&a.bytes) =>
+                {
+                    Some((
+                        l,
+                        e.spans.get(l).copied().flatten(),
+                        EmptyKind::of(&a.bytes),
+                    ))
                 }
                 _ => None,
             })
             .collect();
-        for (layer, span, sheet) in flagged {
+        for (layer, span, kind) in flagged {
             self.ends
                 .retain(|&(l, sp), _| same_span(l, sp, layer, span));
             let ends = self.ends.entry((layer, span)).or_default();
-            ends.sheet = sheet;
+            ends.kind = kind;
             if ends.keys.iter().any(|k| k == s || s.is_below(k)) {
                 continue;
             }
