@@ -29,6 +29,8 @@ use std::sync::Arc;
 const BODY: u64 = 4;
 /// The light's frame.
 const LIGHT_FRAME: u64 = 9;
+/// The frame of a second ball of matter ([`Body::other`]).
+const OTHER: u64 = 5;
 /// Pixels a side.
 const SIZE: u32 = 96;
 /// Vertical field of view, radians.
@@ -115,6 +117,9 @@ struct Body {
     radius_z: f64,
     top: TopFn,
     layers: Vec<usize>,
+    /// A second frame of matter without gas: a ball's center from the
+    /// body's center, root axes, and its radius.
+    other: Option<(V3, f64)>,
 }
 
 fn grid(top: TopFn, face: u8) -> Vec<f32> {
@@ -267,7 +272,16 @@ fn build(body: &Body, view: &View, with_gas: bool) -> Drawn {
         rotation: identity,
         lights: vec![light],
     };
-    let shade = choose(&[placed], &[lit], &[LIGHT_FRAME], &[LIGHT_RADIUS]);
+    let mut matter = vec![placed];
+    if let Some((from, radius)) = body.other {
+        let level: [Option<Vec<f32>>; 6] = core::array::from_fn(|_| Some(vec![0.0; VERTEX_COUNT]));
+        matter.push(Placed {
+            matter: Arc::new(CoarseMatter::tops(OTHER, radius, radius, &level).unwrap()),
+            origin: core::array::from_fn(|k| view.center[k] + from[k]),
+            rotation: identity,
+        });
+    }
+    let shade = choose(&matter, &[lit], &[LIGHT_FRAME], &[LIGHT_RADIUS]);
     let f = field(body, &tops);
     let gas = if with_gas && !body.layers.is_empty() {
         vec![GasDraw {
@@ -480,6 +494,7 @@ fn ball() -> Body {
         radius_z: RADIUS,
         top: flat,
         layers: vec![0, 1],
+        other: None,
     }
 }
 
@@ -545,6 +560,7 @@ fn a_flattened_body_with_uneven_tops_matches_the_reference() {
         radius_z: 0.8 * RADIUS,
         top: uneven,
         layers: vec![0, 1],
+        other: None,
     };
     let center = [0.0, -0.5 * RADIUS, -2.6 * RADIUS];
     let c = compare(
@@ -575,6 +591,7 @@ fn a_hidden_gas_layer_is_not_drawn() {
             radius_z: RADIUS,
             top: flat,
             layers,
+            other: None,
         };
         compare("one layer shown", &body, &view, 12);
     }
@@ -582,6 +599,7 @@ fn a_hidden_gas_layer_is_not_drawn() {
         radius_z: RADIUS,
         top: flat,
         layers: Vec::new(),
+        other: None,
     };
     let c = compare("no layer shown", &none, &view, 12);
     assert_eq!(c.gas_pixels, 0);
@@ -740,6 +758,48 @@ fn the_gpu_time_of_the_first_frame_with_gas_is_measured() {
         first,
         gpu.frame_times().gpu_p95_ms
     );
+}
+
+/// A second frame between the light and the gas (`rendering.md` section 9
+/// item 3: any frame's coarse matter hides a light): a ball of half the
+/// body's radius, 33 body radii toward the light, hides the light wholly
+/// over a disc of a third of the body's radius around the point under it
+/// and partly out to two thirds. The whole body is in view, so the
+/// picture holds gas in the hidden disc, in the partly hidden ring, and
+/// in full light.
+#[test]
+fn a_second_frame_between_the_light_and_the_gas_matches_the_reference() {
+    let center = [0.0, -4.0 * RADIUS, 0.0];
+    let light = norm([0.5, 1.0, 0.3]);
+    let body = Body {
+        other: Some((light.map(|v| v * 2.0e7), 3.0e5)),
+        ..ball()
+    };
+    let view = View {
+        center,
+        forward: center,
+        light,
+    };
+    compare("the same view, no second frame", &ball(), &view, 3);
+    let c = compare("a second frame in line with the light", &body, &view, 3);
+    assert!(c.gas_pixels > 200, "{} pixels through gas", c.gas_pixels);
+    // The second frame does hide the light: the same view without it is
+    // brighter where the light is hidden.
+    let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
+    gpu.render(&build(&body, &view, true).scene, None).unwrap();
+    let hidden = gpu.read_radiance().unwrap();
+    gpu.render(&build(&ball(), &view, true).scene, None)
+        .unwrap();
+    let open = gpu.read_radiance().unwrap();
+    let mut darker = 0;
+    for j in 0..SIZE {
+        for i in 0..SIZE {
+            if hidden.pixel(i, j)[1] < 0.5 * open.pixel(i, j)[1] {
+                darker += 1;
+            }
+        }
+    }
+    assert!(darker > 50, "{darker} pixels at less than half the light");
 }
 
 /// The reference steps a line that enters the gas from outside by its
