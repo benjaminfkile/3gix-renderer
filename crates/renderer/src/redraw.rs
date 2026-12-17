@@ -390,6 +390,16 @@ pub fn change_reason(prev: &Scene, next: &Scene, focal: f64) -> Option<&'static 
             return Some("light");
         }
     }
+    // The share of a light a frame receives (`crate::light::slot_share`)
+    // changes its radiance as its intensity does.
+    if prev.light_shares.len() != next.light_shares.len()
+        || (prev.light_shares.iter().zip(&next.light_shares)).any(|((fa, sa), (fb, sb))| {
+            fa != fb
+                || (sa.iter().zip(sb)).any(|(&x, &y)| relative_change(f64::from(x), f64::from(y)))
+        })
+    {
+        return Some("light");
+    }
     let lit = |ta: V3, tb: V3, la: &[[f32; 3]], lb: &[[f32; 3]]| {
         (0..lights).any(|i| light_turned(ma, mb, ta, tb, la[i], lb[i]))
     };
@@ -582,6 +592,7 @@ mod tests {
             near: 1.0,
             fov_y: 1.0,
             inside: None,
+            light_shares: Default::default(),
             shade: Default::default(),
             gas: Vec::new(),
         }

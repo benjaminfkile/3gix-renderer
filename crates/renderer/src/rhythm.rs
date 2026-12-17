@@ -641,6 +641,7 @@ mod tests {
                 near: 1.0,
                 fov_y: 1.0,
                 inside: None,
+                light_shares: Default::default(),
                 shade: Default::default(),
                 gas: Vec::new(),
             };

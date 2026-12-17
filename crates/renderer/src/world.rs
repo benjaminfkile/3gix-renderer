@@ -38,7 +38,10 @@ use crate::extract::{CellInputs, ExtractPool, Extraction, SurfaceMesh};
 use crate::farfield::{
     depth_zero_key, far_frames_with_surfaces, frame_sprite, FarFieldCell, Sprite,
 };
-use crate::light::{lights_for, merge_frame_emitters, strongest_lights, PointLight};
+use crate::light::{
+    choose_frame_lights, lights_for, merge_frame_emitters, scene_lights, strongest_lights,
+    ChosenLight, FrameEmitter, LightPlaces, PointLight, Reflector,
+};
 use crate::seen::Seen;
 use crate::selector::{SelectJob, Selected, SelectionLayout, Selector};
 use crate::stream::{
@@ -85,11 +88,15 @@ pub struct DrawList {
     pub tiles: Vec<crate::tiles::TileDrawInfo>,
     /// Volumes of the draw set, in key order.
     pub volumes: Vec<Arc<VolumeGrid>>,
-    /// The strongest lights, strongest first, where the observer sees
-    /// their emitters.
+    /// The scene's light slots ([`crate::light::scene_lights`]): emitted
+    /// and reflected lights where the observer sees their matter, each
+    /// with the largest intensity any lit frame receives from it.
     pub lights: Vec<PointLight>,
-    /// The same lights as the matter of each frame with meshes, volumes,
-    /// or a sprite receives them ([`lights_for`]), by frame id.
+    /// Per frame with meshes, volumes, or surface tiles, one entry per slot:
+    /// the light as that frame receives it, from where its matter was
+    /// (both legs retarded for a reflected light), and its intensity toward
+    /// the frame, 0 for a slot the frame does not receive
+    /// ([`crate::light::choose_frame_lights`]).
     pub frame_lights: BTreeMap<u64, Vec<PointLight>>,
     /// Point sprites of far frames, in ascending frame id order.
     pub sprites: Vec<Sprite>,
@@ -127,6 +134,32 @@ impl DrawList {
         self.frame_lights
             .get(&frame_id)
             .map_or(&self.lights, Vec::as_slice)
+    }
+}
+
+/// Where the lights of a lit frame are as `seen` sees them, with the
+/// shifts of both legs of light time held between draws
+/// ([`crate::seen::EmitterShifts`]).
+struct SeenPlaces<'a, 'b> {
+    seen: &'a Seen<'b>,
+    shifts: &'a crate::seen::EmitterShifts,
+}
+
+impl LightPlaces for SeenPlaces<'_, '_> {
+    fn emitter(&self, emitter: &FrameEmitter) -> Vec3 {
+        (self.seen.camera()).relative(self.seen.system(), emitter.position, emitter.frame_id)
+    }
+
+    fn origin(&self, frame_id: u64) -> Vec3 {
+        (self.seen.camera()).relative(self.seen.system(), Vec3::zero(), frame_id)
+    }
+
+    fn shift(&self, lit: u64, from: u64) -> Vec3 {
+        self.shifts.shift(self.seen, lit, from)
+    }
+
+    fn second_shift(&self, lit: u64, via: u64, emitter: u64) -> Vec3 {
+        self.shifts.reflected(self.seen, lit, via, emitter)
     }
 }
 
@@ -1575,17 +1608,35 @@ impl World {
             }
         }
         let merged = merge_frame_emitters(emitters.iter().map(|(f, e)| (*f, *e)));
-        let lights = strongest_lights(&merged, system, camera);
-        let coarse = self.coarse_matter(system, &lights);
+        // The far sprites reflect emitted light only.
+        let emitted = strongest_lights(&merged, system, camera);
+        let frame_ids: Vec<u64> = system.tree().frames().iter().map(|f| f.frame_id).collect();
+        let reflectors: Vec<Reflector> = if merged.is_empty() {
+            Vec::new()
+        } else {
+            (frame_ids.iter())
+                .filter_map(|&f| {
+                    let c = self.far_field_cell(f)?;
+                    Some(Reflector {
+                        frame_id: f,
+                        albedo: c.mean_albedo,
+                        radius: c.radius,
+                    })
+                })
+                .collect()
+        };
         let gas = self.gas_matter();
-        let mut frame_lights = BTreeMap::new();
         // Taken for the draw: the closures below borrow the world.
         let shifts = std::mem::take(&mut self.emitter_shifts);
-        let mut lit = |frame: u64| -> Vec<PointLight> {
-            frame_lights
+        let places = SeenPlaces {
+            seen,
+            shifts: &shifts,
+        };
+        let mut chosen: BTreeMap<u64, Vec<ChosenLight>> = BTreeMap::new();
+        let mut lit = |frame: u64| {
+            chosen
                 .entry(frame)
-                .or_insert_with(|| lights_for(&lights, frame, |l, e| shifts.shift(seen, l, e)))
-                .clone()
+                .or_insert_with(|| choose_frame_lights(frame, &merged, &reflectors, &places));
         };
         for m in &meshes {
             lit(m.key.frame_id);
@@ -1673,23 +1724,30 @@ impl World {
         for t in &tiles {
             lit(t.geometry.key.frame_id);
         }
+        let scene = scene_lights(&chosen, &merged, |s| {
+            let p = if s.reflected() {
+                places.origin(s.frame_id)
+            } else {
+                (merged.iter())
+                    .find(|e| e.frame_id == s.frame_id)
+                    .map_or(Vec3::zero(), |e| places.emitter(e))
+            };
+            [p.x as f32, p.y as f32, p.z as f32]
+        });
+        let lights = scene.slots;
+        let frame_lights = scene.frames;
         let cells: Vec<Option<FarFieldCell>> = far
             .iter()
             .map(|f| self.far_field_cell(f.frame_id))
             .collect();
         let sprites = (far.iter().zip(&cells))
             .filter_map(|(f, cell)| {
-                frame_sprite(
-                    system,
-                    camera,
-                    f,
-                    cell.as_ref()?,
-                    &lit(f.frame_id),
-                    view_height,
-                )
+                let received = lights_for(&emitted, f.frame_id, |l, e| shifts.shift(seen, l, e));
+                frame_sprite(system, camera, f, cell.as_ref()?, &received, view_height)
             })
             .collect();
         self.emitter_shifts = shifts;
+        let coarse = self.coarse_matter(system, &lights);
         DrawList {
             meshes,
             tiles,

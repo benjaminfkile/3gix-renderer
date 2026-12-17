@@ -240,10 +240,13 @@ pub fn locate<'a>(
 /// The view from inside a sheet, `None` when the camera is in no sheet:
 /// for each frame with drawn sheets in `tiles` (in order), the camera at
 /// `camera(frame)` (frame coordinates), and the frame's drawn tiles
-/// placed as `draws` place them, lit by `lights`.
+/// placed as `draws` place them, lit by `lights`, each scaled by the share
+/// the frame receives in `shares` (1 for a frame not listed,
+/// [`crate::render::scene::Scene::light_shares`]).
 pub fn view(
     draws: &[TileDraw],
     lights: &[PointLight],
+    shares: &std::collections::BTreeMap<u64, [f32; MAX_LIGHTS]>,
     camera: impl Fn(u64) -> [f64; 3],
 ) -> Option<InsideView> {
     let mut frames: Vec<u64> = (draws.iter())
@@ -278,7 +281,8 @@ pub fn view(
         // The top above the camera, camera-relative, root axes.
         let at = up.map(|x| x * depth);
         let mut irradiance = [0.0f64; 3];
-        for (l, pos) in lights.iter().zip(&draw.lights).take(MAX_LIGHTS) {
+        let share = shares.get(&frame).copied().unwrap_or([1.0; MAX_LIGHTS]);
+        for ((l, pos), share) in lights.iter().zip(&draw.lights).zip(share) {
             let to: [f64; 3] = core::array::from_fn(|a| f64::from(pos[a]) - at[a]);
             let d2 = dot(to, to);
             if d2 <= 0.0 {
@@ -291,7 +295,7 @@ pub fn view(
             let c = ndl.max(f64::from(COSINE_FLOOR));
             for (b, e) in irradiance.iter_mut().enumerate() {
                 let tau = f64::from(s.depth_above[b]) + f64::from(s.extinction[b]) * depth;
-                *e += f64::from(l.intensity[b]) / d2 * ndl * (-tau / c).exp();
+                *e += f64::from(l.intensity[b] * share) / d2 * ndl * (-tau / c).exp();
             }
         }
         return Some(InsideView {

@@ -1565,8 +1565,9 @@ fn globals_for(
     let tan_y = (0.5 * scene.fov_y).tan();
     let aspect = size.0 as f32 / size.1.max(1) as f32;
     let mut lights = [[0.0f32; 4]; 8];
-    for (slot, l) in lights.iter_mut().zip(&draw.lights) {
-        *slot = [l[0], l[1], l[2], 0.0];
+    let shares = scene.shares_of(draw.gas.frame_id);
+    for ((slot, l), share) in lights.iter_mut().zip(&draw.lights).zip(shares) {
+        *slot = [l[0], l[1], l[2], share];
     }
     let mut masks = [[0u32; 4]; 2];
     for (i, m) in shade.masks.iter().enumerate().take(8) {
