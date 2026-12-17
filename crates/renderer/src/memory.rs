@@ -288,6 +288,30 @@ pub struct BudgetMemory {
     pub total: crate::budget::Evicted,
 }
 
+/// The CPU copies of the frames' packed gas (`crate::gas::GasGpu`) and
+/// coarse matter (`crate::blockers::CoarseMatter`) the world holds
+/// (`rendering.md` section 9 items 2 and 3), counted in the held bytes.
+/// Their GPU copies are in the renderer's `gpu_cache_bytes`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
+pub struct GasMemory {
+    /// Frames with packed gas held.
+    pub packed: usize,
+    /// Bytes of the packed gas ([`crate::gas::GasGpu::heap_bytes`]).
+    pub packed_bytes: u64,
+    /// Frames with coarse matter held.
+    pub coarse: usize,
+    /// Bytes of the coarse matter
+    /// ([`crate::blockers::CoarseMatter::heap_bytes`]).
+    pub coarse_bytes: u64,
+}
+
+impl GasMemory {
+    /// The packed gas's and coarse matter's bytes together.
+    pub fn bytes(&self) -> u64 {
+        self.packed_bytes + self.coarse_bytes
+    }
+}
+
 /// What the renderer holds, in bytes and counts
 /// ([`crate::world::World::memory_report`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
@@ -300,6 +324,8 @@ pub struct MemoryReport {
     pub cells: CellMemory,
     /// Extracted meshes.
     pub meshes: MeshMemory,
+    /// The packed gas and coarse matter.
+    pub gas: GasMemory,
     /// The memory budget.
     pub budget: BudgetMemory,
     /// Decode timings.

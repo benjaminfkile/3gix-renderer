@@ -2102,6 +2102,9 @@ pub enum FetchEvent {
         /// The built bases.
         outcome: crate::tiles::BuildOutcome,
     },
+    /// A frame's gas was packed on request
+    /// ([`crate::gas::GasPack::pack`]).
+    GasPacked(crate::gas::GasPacked),
     /// The fetcher switched to a newer active build with another layer
     /// list (`client-compute.md` section 2.3). Every event after this one
     /// gives layer indices in `build`; the driver applies it to its world
@@ -3197,6 +3200,24 @@ mod native {
                             key: req.key,
                             outcome,
                         },
+                    ));
+                });
+            }
+        }
+
+        /// Packs frames' gas (`rendering.md` section 4): each on a decode
+        /// thread, never this one; each result arrives as
+        /// [`FetchEvent::GasPacked`] through [`Fetcher::drain`].
+        pub fn pack_gas(&mut self, packs: Vec<crate::gas::GasPack>) {
+            for pack in packs {
+                let tx = self.tx.clone();
+                let generation = self.layer_maps.len();
+                self.decoding += 1;
+                self.handle.spawn_blocking(move || {
+                    gx_worker::lower_this_thread();
+                    let _ = tx.send(Internal::Event(
+                        generation,
+                        FetchEvent::GasPacked(pack.pack()),
                     ));
                 });
             }

@@ -300,10 +300,11 @@ impl VolumeLightPass {
         }
     }
 
-    /// Bytes of the share textures held.
+    /// Bytes of the share textures held (`n x n x 2n` texels of 8 bytes
+    /// each) and their frames' uniform buffers.
     pub fn bytes(&self) -> u64 {
         (self.frames.values())
-            .map(|f| 8 * 2 * u64::from(f.n).pow(3))
+            .map(|f| 8 * 2 * u64::from(f.n).pow(3) + f.uniform.size())
             .sum()
     }
 

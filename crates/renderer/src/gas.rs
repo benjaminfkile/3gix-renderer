@@ -315,6 +315,43 @@ pub struct GasGpu {
     pub volume: GasVolume,
 }
 
+/// A frame's gas to pack off the frame thread (`rendering.md` section 4):
+/// the world hands it to the fetcher, which packs it on a decode thread
+/// natively and in its time slice in the browser build, and the world
+/// swaps the result in ([`GasPacked`]) when it is still what the frame's
+/// shown gas is made of.
+#[derive(Clone, Debug)]
+pub struct GasPack {
+    /// The frame.
+    pub frame_id: u64,
+    /// What the field is made of ([`GasField::signature`]).
+    pub signature: Vec<usize>,
+    /// The field to pack.
+    pub field: GasField,
+}
+
+/// A packed [`GasPack`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GasPacked {
+    /// The frame.
+    pub frame_id: u64,
+    /// What the field was made of ([`GasField::signature`]).
+    pub signature: Vec<usize>,
+    /// [`GasGpu::pack`] of the field.
+    pub gas: Option<Arc<GasGpu>>,
+}
+
+impl GasPack {
+    /// Packs the field ([`GasGpu::pack`]).
+    pub fn pack(self) -> GasPacked {
+        GasPacked {
+            frame_id: self.frame_id,
+            gas: GasGpu::pack(&self.field).map(Arc::new),
+            signature: self.signature,
+        }
+    }
+}
+
 /// Levels of the height grid of [`GasVolume`] at most: six faces of them
 /// stacked fit WebGPU's least 3D texture depth of 2048.
 pub const VOLUME_LEVELS: usize = 160;
@@ -623,6 +660,16 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 impl GasGpu {
+    /// Bytes of the packed CPU copy's heap: the words, the layers, and the
+    /// volume's texels and scales (held by the world until the gas
+    /// changes, counted in its held bytes).
+    pub fn heap_bytes(&self) -> u64 {
+        (4 * self.data.len()
+            + std::mem::size_of::<usize>() * self.layers.len()
+            + 2 * self.volume.texels.len()
+            + 4 * self.volume.scale.len()) as u64
+    }
+
     /// The GPU form of `field`'s level-0 tiles. `None` when the field holds
     /// no tile.
     pub fn pack(field: &GasField) -> Option<GasGpu> {

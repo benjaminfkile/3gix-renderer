@@ -148,6 +148,12 @@ pub struct CoarseMatter {
 }
 
 impl CoarseMatter {
+    /// Bytes of the values' heap (a cell's section is the cell cache's and
+    /// not counted here).
+    pub fn heap_bytes(&self) -> u64 {
+        4 * self.data.len() as u64
+    }
+
     /// The tops of a frame with surface tiles: per face, its level-0
     /// tile's `65^2` tops in the order of `matter-format.md` 10.3, or
     /// `None` where the tile is not held. `None` when no face is held.
