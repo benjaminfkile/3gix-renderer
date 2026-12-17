@@ -87,3 +87,22 @@ in the connection and options, then `npm run build && npm run demo`.
 and the demo, the component's unit tests (vitest under jsdom with the wasm
 class mocked), `npm pack --dry-run` (which must list the wasm and both
 worker files), and `scripts/api-surface-check.mjs` over the package's types.
+
+## Changes
+
+The package's versions and what each changed. Nothing in the API was
+removed or renamed.
+
+- **0.7.0**: gas and light (`3GIXHub/docs/architecture/rendering.md`
+  sections 9 and 10). The gas tiles of a frame's shown gas layers are
+  drawn over its surface and sheets, and surfaces under gas are lit
+  through it and by it; a gas layer is listed by `layers()` as a
+  `"sheet"` and shown or hidden with `setShown` (or `shownLayers`) like
+  any layer. A light's disc is hidden by matter between it and what it
+  lights, and frames that reflect light light the others. The automatic
+  exposure shows a dark scene darker, as a person would see it. Gas is
+  never hit by `raycast` and hides nothing from `project`. No API item was
+  added, removed, or renamed.
+- **0.6.1**: `setSurfaceClearance` takes `solidSheets`.
+- **0.6.0**: `setSurfaceClearance`; `setCamera` keeps a held boost; a
+  frame drawn from tiles is seen where its nearest tile is.

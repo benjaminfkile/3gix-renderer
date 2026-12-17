@@ -16,6 +16,21 @@
 //! The per-section module limit of 5.2 is measured in the core library,
 //! not from these statistics.
 //!
+//! # GPU time of gas and light (`rendering.md` 5.2, section 9)
+//!
+//! Each view's statistics carry `gpu` (the renderer's `HeadlessGpu`): the
+//! view drawn a set number of frames with its gas and as many without.
+//! The budget reads `gpu.added_per_frame_ms`, the GPU time per frame of
+//! everything section 9 adds as far as it can be timed apart (the gas
+//! pass, its rebuilds spread over the frames they serve, the volumes'
+//! shares, and what the gas adds to the surface pass), and prints it per
+//! view with its parts, and the longest rebuild of the gas pass's lookups
+//! in the frames of the view's image, where they are made whole (a still
+//! view rebuilds nothing after them). Its limit is set by measurement and accepted by
+//! the owner: it is read per view from the baseline (`gpu_added_ms`), and
+//! while the baseline has none, the GPU time is reported and not judged.
+//! A device that cannot time the GPU reports `-`.
+//!
 //! # Baseline (`rendering.md` 5.4)
 //!
 //! `perf/baseline.json` holds the last accepted numbers per view:
@@ -24,6 +39,9 @@
 //! { "B1": { "settle_seconds": 3.1, "bytes_fetched": 231000000 }, ... }
 //! }
 //! ```
+//!
+//! A view may also hold `gpu_added_ms`, the accepted limit of its GPU time
+//! of gas and light per frame (above).
 //!
 //! A view that settles more than 10 percent slower, or fetches more than 10
 //! percent more section bytes, than its baseline breaches. Without a
@@ -78,6 +96,59 @@ pub struct ViewStats {
     pub triangles_drawn: u64,
     /// Section bytes fetched.
     pub bytes_fetched: u64,
+    /// The GPU time of gas and light (crate docs), or `None` when not
+    /// timed.
+    pub gpu: GpuStats,
+}
+
+/// What the budget reads of a view's GPU time of gas and light
+/// (`gpu` of `--stats-json`), milliseconds per frame, each `None` when
+/// not timed.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct GpuStats {
+    /// Everything section 9 adds that is timed: the sum of the rest.
+    pub added_ms: Option<f64>,
+    /// The gas pass.
+    pub gas_ms: Option<f64>,
+    /// The gas pass's rebuilds, spread over the frames they serve.
+    pub lookups_ms: Option<f64>,
+    /// The volumes' shares of the lights' discs, spread the same way.
+    pub volume_light_ms: Option<f64>,
+    /// What the gas adds to the surface pass (median with less median
+    /// without).
+    pub surface_ms: Option<f64>,
+    /// The longest rebuild of the lookups in the image's frames, once.
+    pub rebuild_ms: Option<f64>,
+}
+
+impl GpuStats {
+    /// Reads `gpu` of a view's statistics; all `None` when absent or null.
+    pub fn from_json(gpu: &Value) -> GpuStats {
+        let scope = |name: &str| gpu["with_gas"]["scopes"][name]["per_frame_ms"].as_f64();
+        GpuStats {
+            added_ms: gpu["added_per_frame_ms"].as_f64(),
+            gas_ms: scope("gas"),
+            lookups_ms: scope("gas_lookups"),
+            volume_light_ms: scope("volume_light"),
+            surface_ms: gpu["surface_added_ms"].as_f64(),
+            rebuild_ms: gpu["image"]["scopes"]["gas_lookups"]["max_ms"].as_f64(),
+        }
+    }
+
+    /// The part of a view's line: the total and its parts.
+    fn line(&self) -> String {
+        match self.added_ms {
+            None => "gpu -".into(),
+            Some(t) => format!(
+                "gpu gas and light {t:.2} ms/frame (gas {}, rebuilds {}, volume shares {}, surface {}; lookups made whole {})",
+                or_dash(self.gas_ms, "ms", 2),
+                or_dash(self.lookups_ms, "ms", 2),
+                or_dash(self.volume_light_ms, "ms", 2),
+                or_dash(self.surface_ms, "ms", 2),
+                or_dash(self.rebuild_ms, "ms", 2),
+            ),
+        }
+    }
 }
 
 impl ViewStats {
@@ -104,6 +175,7 @@ impl ViewStats {
             cells_selected: count("cells_selected")?,
             triangles_drawn: count("triangles_drawn")?,
             bytes_fetched: count("bytes_fetched")?,
+            gpu: GpuStats::from_json(&json["gpu"]),
         })
     }
 }
@@ -115,6 +187,9 @@ pub struct BaselineView {
     pub settle_seconds: f64,
     /// Accepted section bytes fetched.
     pub bytes_fetched: u64,
+    /// The accepted limit of the GPU time of gas and light per frame,
+    /// milliseconds, or `None` while the owner has accepted none.
+    pub gpu_added_ms: Option<f64>,
 }
 
 /// The accepted numbers of every view in the baseline file.
@@ -138,11 +213,19 @@ impl Baseline {
             let bytes_fetched = v["bytes_fetched"]
                 .as_u64()
                 .ok_or_else(|| format!("{name}: bytes_fetched is missing"))?;
+            let gpu_added_ms = match &v["gpu_added_ms"] {
+                Value::Null => None,
+                g => Some(
+                    g.as_f64()
+                        .ok_or_else(|| format!("{name}: gpu_added_ms is not a number"))?,
+                ),
+            };
             views.push((
                 name.clone(),
                 BaselineView {
                     settle_seconds,
                     bytes_fetched,
+                    gpu_added_ms,
                 },
             ));
         }
@@ -233,6 +316,19 @@ pub fn check_view(
             s.triangles_drawn
         ));
     }
+    let gpu_limit = baseline.and_then(|b| b.gpu_added_ms);
+    match (s.gpu.added_ms, gpu_limit) {
+        (Some(t), Some(limit)) if t > limit => {
+            breaches.push(format!("gpu gas and light {t:.2} ms over {limit} ms"))
+        }
+        (None, Some(_)) => breaches.push("gpu gas and light not timed".into()),
+        _ => {}
+    }
+    let gpu = format!(
+        "{}, limit {}",
+        s.gpu.line(),
+        gpu_limit.map_or("- (reported only)".into(), |l| format!("{l} ms"))
+    );
     let base = match baseline {
         None => "baseline -".to_string(),
         Some(b) => {
@@ -265,7 +361,7 @@ pub fn check_view(
         format!("BREACH ({})", breaches.join("; "))
     };
     let line = format!(
-        "{view} {verdict}: settle {}, step p95 {} max {}, cells {}, triangles {}, {}, {base}",
+        "{view} {verdict}: settle {}, step p95 {} max {}, cells {}, triangles {}, {}, {gpu}, {base}",
         or_dash(s.settle_seconds, "s", 2),
         or_dash(s.step_p95_ms, "ms", 2),
         or_dash(s.step_max_ms, "ms", 2),
@@ -317,4 +413,66 @@ pub fn overall(reports: &[ViewReport], baseline: Option<&Baseline>) -> String {
             "missing, skipped"
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(gpu: Value) -> ViewStats {
+        ViewStats::from_json(&serde_json::json!({
+            "settle_seconds": 1.0,
+            "frame_step_ms_p95": 1.0,
+            "frame_step_ms_max": 2.0,
+            "cells_selected": 10,
+            "triangles_drawn": 10,
+            "bytes_fetched": 10,
+            "gpu": gpu,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_gpu_time_is_reported_and_judged_only_against_an_accepted_limit() {
+        let s = stats(serde_json::json!({
+            "added_per_frame_ms": 3.5,
+            "surface_added_ms": 0.5,
+            "with_gas": { "scopes": {
+                "gas": { "per_frame_ms": 2.5 },
+                "gas_lookups": { "per_frame_ms": 0.25 },
+                "volume_light": { "per_frame_ms": 0.25 },
+            } },
+        }));
+        assert_eq!(s.gpu.added_ms, Some(3.5));
+        assert_eq!(s.gpu.gas_ms, Some(2.5));
+        let r = check_view("B1", Some(&s), None);
+        assert!(r.breaches.is_empty(), "{:?}", r.breaches);
+        assert!(
+            r.line.contains("gpu gas and light 3.50 ms/frame"),
+            "{}",
+            r.line
+        );
+        assert!(r.line.contains("reported only"), "{}", r.line);
+        let limit = |l: f64| BaselineView {
+            settle_seconds: 1.0,
+            bytes_fetched: 10,
+            gpu_added_ms: Some(l),
+        };
+        assert!(check_view("B1", Some(&s), Some(&limit(4.0)))
+            .breaches
+            .is_empty());
+        assert_eq!(
+            check_view("B1", Some(&s), Some(&limit(3.0))).breaches.len(),
+            1
+        );
+        // Not timed: reported as -, a breach only against a limit.
+        let none = stats(Value::Null);
+        assert!(check_view("B1", Some(&none), None).breaches.is_empty());
+        assert_eq!(
+            check_view("B1", Some(&none), Some(&limit(4.0)))
+                .breaches
+                .len(),
+            1
+        );
+    }
 }
