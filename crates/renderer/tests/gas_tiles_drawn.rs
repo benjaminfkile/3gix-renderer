@@ -789,6 +789,46 @@ fn the_gpu_time_over_the_streamed_tiles_is_measured() {
     }
 }
 
+/// The surface pass alone (`render::gpu_timer`, `Scope::Surface`) at
+/// 1280 x 720, from inside the gas looking level and down, on the frame's
+/// surface tiles and on the cell mesh of its tops: under the gas (its
+/// surface lookup made, the gas itself not drawn) and with no gas, the
+/// median and 95th percentile of 60 frames.
+#[test]
+fn the_surface_pass_under_gas_is_timed() {
+    let s = stream(&[SHEET]);
+    let mesh = s.mesh.as_ref().expect("made by stream");
+    for (name, view, _) in views(&s) {
+        if !["down, light ahead", "level, light ahead"]
+            .iter()
+            .any(|n| name.starts_with(n))
+        {
+            continue;
+        }
+        for kind in ["surface tiles", "cell mesh"] {
+            let mut out = Vec::new();
+            for with_gas in [true, false] {
+                let mut d = build(&s, mesh, &view, with_gas);
+                if kind == "surface tiles" {
+                    let lights = d.scene.surfaces[0].lights;
+                    d.scene.surfaces.clear();
+                    d.scene.tiles = tile_draws(&s, view.center, lights);
+                }
+                let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+                gpu.set_gas_drawn(false);
+                settled(&mut gpu, &d.scene);
+                let r = gpu.time_frames(&d.scene, Exposure::default(), 60);
+                let t = r.scope(Scope::Surface);
+                out.push((t.p50_ms, t.p95_ms));
+            }
+            eprintln!(
+                "1280x720 streamed {name}, {kind}: surface pass p50/p95 under gas {:?} ms, with no gas {:?} ms",
+                out[0], out[1]
+            );
+        }
+    }
+}
+
 /// The GPU time surfaces under gas add (`rendering.md` section 9 item 4)
 /// at 1280 x 720, the frame's surface tiles in view from inside the gas
 /// looking down and level, with the gas itself not drawn
@@ -1124,11 +1164,43 @@ fn square(c: V3, n: V3, half: f64, id: u32) -> Arc<SurfaceMesh> {
 /// `surfaces_under_the_gas_match_the_reference`: the lit side (30
 /// degrees), near its edge (80 and 89), past it (95). Ignored for its
 /// time alone (about 12 minutes, the reference's lines): run with
-/// `--ignored`. It fails toward the light (the second order cannot hold
-/// the radiance's peak at the horizon there) and past the edge.
+/// `--ignored`; its lit side across and away runs as
+/// `the_gas_light_on_a_surface_tilted_across_and_away_on_the_lit_side`.
+///
+/// The state of the second-order form, measured (round 8, largest of the
+/// three bands, on this scale): the lit side 0.0045 to 0.012 across and
+/// away, toward the light 0.058 (15 degrees) and 0.127 (30); near the
+/// edge across and away up to 0.042 but 0.058 and 0.089 across at 80
+/// degrees, toward the light 0.149 and 0.247 at 80, 0.075 and 0.161 at 89;
+/// past the edge (95) 0.051 to 0.117 in every direction. It fails toward
+/// the light, where the radiance peaks at the horizon and the second order
+/// cannot hold the peak, and past the edge; the exact cosine integral for a
+/// few stored normals would hold it.
 #[test]
 #[ignore]
 fn the_gas_light_on_a_tilted_surface_matches_the_reference() {
+    tilted_surfaces(
+        &[
+            ("the lit side", &[30.0]),
+            ("near the edge", &[80.0, 89.0]),
+            ("past the edge", &[95.0]),
+        ],
+        &["toward the light", "across", "away"],
+    );
+}
+
+/// The part of `the_gas_light_on_a_tilted_surface_matches_the_reference`
+/// that holds and runs in a few minutes: the lit side (30 degrees), tilted
+/// 15 and 30 degrees across and away from the light.
+#[test]
+fn the_gas_light_on_a_surface_tilted_across_and_away_on_the_lit_side() {
+    tilted_surfaces(&[("the lit side", &[30.0])], &["across", "away"]);
+}
+
+/// [`the_gas_light_on_a_tilted_surface_matches_the_reference`] over
+/// `groups` (name, angles in degrees) and the tilt directions named in
+/// `ways`.
+fn tilted_surfaces(groups: &[(&str, &[f64])], ways: &[&str]) {
     let s = stream(&[SHEET]);
     let high = GasGpu::pack(&s.field).expect("gas").highest;
     let quality = Quality {
@@ -1140,13 +1212,8 @@ fn the_gas_light_on_a_tilted_surface_matches_the_reference() {
     let mut gpu = Headless::new(SIZE, SIZE, None).expect("a GPU adapter");
     gpu.set_gas_drawn(false);
     gpu.set_surface_gas_terms(false, true);
-    let groups: [(&str, &[f64]); 3] = [
-        ("the lit side", &[30.0]),
-        ("near the edge", &[80.0, 89.0]),
-        ("past the edge", &[95.0]),
-    ];
     let mut failed = Vec::new();
-    for (group, angles) in groups {
+    for &(group, angles) in groups {
         let mut points = Vec::new();
         for &angle in angles {
             let u = [(angle * deg).cos(), (angle * deg).sin(), 0.0];
@@ -1172,6 +1239,9 @@ fn the_gas_light_on_a_tilted_surface_matches_the_reference() {
                     ("across", across),
                     ("away", toward.map(|v| -v)),
                 ] {
+                    if !ways.contains(&name) {
+                        continue;
+                    }
                     let t = tilt * deg;
                     let nt: V3 = core::array::from_fn(|k| n[k] * t.cos() + d[k] * t.sin());
                     let id = points.len() as u32 + 100 * (angle as u32);

@@ -126,7 +126,8 @@ struct Model {
     // Surface tiles (vs_tile): camera distances where the morph toward
     // the parent level begins (x) and is complete (y); z: one more than
     // the first value of the frame's segment of surface_light, 0 when the
-    // frame has no shown gas; w unused.
+    // frame has no shown gas; w: the bits of the order the lights are taken
+    // in (ordered_lights), for every draw.
     morph: vec4<f32>,
     // Per light (four to a vector), the bits of globals.blockers its
     // points test against (src/blockers.rs).
@@ -140,9 +141,13 @@ struct Model {
 // The frames' coarse matter, one after another (src/blockers.rs).
 @group(0) @binding(2) var<storage, read> blocker_data: array<f32>;
 // The surface lookup of the frames with gas (render::gas_pass, "Surfaces
-// under gas"; its layout at cs_surface_gas in shaders/gas.wgsl): a draw
-// whose frame has gas finds its segment at model.morph.z - 1.
+// under gas"): a draw whose frame has gas is the frame at model.morph.z -
+// 1 among them; its header (SL_HEADER values) here, its block of the
+// texture (layout at cs_surface_pack in shaders/gas.wgsl) filtered by the
+// sampler.
 @group(0) @binding(3) var<storage, read> surface_light: array<f32>;
+@group(0) @binding(4) var surface_lookup: texture_2d_array<f32>;
+@group(0) @binding(5) var lookup_sampler: sampler;
 
 // A sheet mesh's rhythms at the time the view shows (src/rhythm.rs,
 // rendering.md section 7 item 12): the offsets of its top, meters, at the
@@ -606,6 +611,52 @@ fn not_shown(in: SheetOut) -> bool {
     return in.presence < 0.5 || in.thickness <= 0.0;
 }
 
+// Many lights (render::gas_pass, "Many lights"): a draw's lights are
+// taken strongest first (model.morph.w, the order of
+// render::gas_pass::light_order, by what each delivers to the frame's
+// origin with nothing in the way), and the rest are skipped as soon as
+// the irradiance already gathered at the point is at least LIGHTS_RATIO
+// times the most all the remaining could deliver there with nothing in
+// the way (each light's intensity times its share over the squared
+// distance), in every band: what is skipped is below 1/512 of what is
+// drawn. A light whose V is 0 needs no T_l read.
+const LIGHTS_RATIO: f32 = 512.0;
+
+struct OrderedLights {
+    slot: array<u32, 8>,
+    // Per place in the order, the most the light could deliver at the
+    // point with nothing in the way; and the sum.
+    bound: array<vec3<f32>, 8>,
+    total: vec3<f32>,
+}
+
+fn ordered_lights(rel: vec3<f32>) -> OrderedLights {
+    var out: OrderedLights;
+    let count = min(globals.counts.x, MAX_LIGHTS);
+    var order = bitcast<u32>(model.morph.w);
+    if order == 0u {
+        // A draw that gives no order (one light): the slots in turn.
+        order = 0x76543210u;
+    }
+    out.total = vec3<f32>(0.0);
+    for (var k = 0u; k < count; k++) {
+        let i = (order >> (4u * k)) & 15u;
+        out.slot[k] = i;
+        out.bound[k] = vec3<f32>(0.0);
+        if i < count && model.lights[i].w > 0.0 {
+            let to = model.lights[i].xyz - rel;
+            out.bound[k] = globals.lights[i].intensity.rgb * model.lights[i].w / max(dot(to, to), 1.0e-30);
+        }
+        out.total += out.bound[k];
+    }
+    return out;
+}
+
+// True when what is gathered makes all the remaining lights not matter.
+fn lights_done(gathered: vec3<f32>, rest: vec3<f32>) -> bool {
+    return all(gathered >= rest * LIGHTS_RATIO);
+}
+
 // T(s_v) per band at a sheet fragment (the rule at the top of this file).
 fn view_transmittance(in: SheetOut, ndv: f32) -> vec3<f32> {
     return exp(-in.extinction * (max(in.thickness, 0.0) / max(ndv, COSINE_FLOOR)));
@@ -627,7 +678,15 @@ fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
     var through = eg * exp(-tau);
     var whole = eg;
     let count = min(globals.counts.x, MAX_LIGHTS);
-    for (var i = 0u; i < count; i++) {
+    let ordered = ordered_lights(in.rel);
+    var rest = ordered.total;
+    var gathered = eg;
+    for (var taken = 0u; taken < count; taken++) {
+        if lights_done(gathered, rest) {
+            break;
+        }
+        let i = ordered.slot[taken];
+        rest -= ordered.bound[taken];
         // A light the frame does not receive (share 0) is skipped.
         if model.lights[i].w <= 0.0 {
             continue;
@@ -641,9 +700,14 @@ fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
         if ndl <= 0.0 {
             continue;
         }
-        let e = globals.lights[i].intensity.rgb * model.lights[i].w / d2 * ndl * light_visible(i, in.rel) * gas_through(under, i);
+        let seen = light_visible(i, in.rel);
+        if seen <= 0.0 {
+            continue;
+        }
+        let e = globals.lights[i].intensity.rgb * model.lights[i].w / d2 * ndl * seen * gas_through(under, i);
         through += e * exp(-tau / max(ndl, COSINE_FLOOR));
         whole += e;
+        gathered += e;
     }
     return select(vec3<f32>(1.0), through / max(whole, vec3<f32>(1.0e-30)), whole > vec3<f32>(0.0));
 }
@@ -721,9 +785,18 @@ fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
     // underside: the sheets above, then the sheet itself.
     let tau = in.depth_above + in.extinction * max(in.thickness, 0.0);
     let under = under_gas(in.rel);
-    var e = gas_irradiance(under, n) * exp(-tau);
+    let eg = gas_irradiance(under, n);
+    var e = eg * exp(-tau);
     let count = min(globals.counts.x, MAX_LIGHTS);
-    for (var i = 0u; i < count; i++) {
+    let ordered = ordered_lights(in.rel);
+    var rest = ordered.total;
+    var gathered = eg;
+    for (var taken = 0u; taken < count; taken++) {
+        if lights_done(gathered, rest) {
+            break;
+        }
+        let i = ordered.slot[taken];
+        rest -= ordered.bound[taken];
         // A light the frame does not receive (share 0) is skipped.
         if model.lights[i].w <= 0.0 {
             continue;
@@ -737,8 +810,13 @@ fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
         if ndl <= 0.0 {
             continue;
         }
-        let seen = light_visible(i, in.rel) * gas_through(under, i);
-        e += globals.lights[i].intensity.rgb * model.lights[i].w / d2 * ndl * seen * exp(-tau / max(ndl, COSINE_FLOOR));
+        let v = light_visible(i, in.rel);
+        if v <= 0.0 {
+            continue;
+        }
+        let arriving = globals.lights[i].intensity.rgb * model.lights[i].w / d2 * ndl * v * gas_through(under, i);
+        e += arriving * exp(-tau / max(ndl, COSINE_FLOOR));
+        gathered += arriving;
     }
     let color = opacity * in.albedo / PI * e;
     return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
@@ -840,9 +918,18 @@ fn lit_through(
     // The gas's light, along the normal through the optical depth above
     // (rendering.md section 9 item 4 with section 7 item 10).
     let under = under_gas(rel);
-    var color = diffuse / PI * gas_irradiance(under, n) * exp(-depth);
+    let eg = gas_irradiance(under, n);
+    var color = diffuse / PI * eg * exp(-depth);
     let count = min(globals.counts.x, MAX_LIGHTS);
-    for (var i = 0u; i < count; i++) {
+    let ordered = ordered_lights(rel);
+    var rest = ordered.total;
+    var gathered = eg;
+    for (var taken = 0u; taken < count; taken++) {
+        if lights_done(gathered, rest) {
+            break;
+        }
+        let i = ordered.slot[taken];
+        rest -= ordered.bound[taken];
         // A light the frame does not receive (share 0) is skipped.
         if model.lights[i].w <= 0.0 {
             continue;
@@ -864,6 +951,7 @@ fn lit_through(
         }
         let through = exp(-depth / max(ndl, COSINE_FLOOR));
         let irradiance = light.intensity.rgb * model.lights[i].w / d2 * ndl * seen * through * gas_through(under, i);
+        gathered += irradiance;
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
         let vdh = max(dot(v, h), 0.0);
@@ -899,9 +987,18 @@ fn shade(in: VsOut) -> vec4<f32> {
     let gv = ndv / (ndv * (1.0 - k) + k);
     var color = in.emission;
     let under = under_gas(in.rel);
-    color += in.albedo / PI * gas_irradiance(under, n);
+    let eg = gas_irradiance(under, n);
+    color += in.albedo / PI * eg;
     let count = min(globals.counts.x, MAX_LIGHTS);
-    for (var i = 0u; i < count; i++) {
+    let ordered = ordered_lights(in.rel);
+    var rest = ordered.total;
+    var gathered = eg;
+    for (var taken = 0u; taken < count; taken++) {
+        if lights_done(gathered, rest) {
+            break;
+        }
+        let i = ordered.slot[taken];
+        rest -= ordered.bound[taken];
         // A light the frame does not receive (share 0) is skipped.
         if model.lights[i].w <= 0.0 {
             continue;
@@ -922,6 +1019,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             continue;
         }
         let irradiance = light.intensity.rgb * model.lights[i].w / d2 * ndl * seen * gas_through(under, i);
+        gathered += irradiance;
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
         let vdh = max(dot(v, h), 0.0);
@@ -944,9 +1042,7 @@ fn light_visible(i: u32, rel: vec3<f32>) -> f32 {
 // cs_surface_gas in shaders/gas.wgsl). SL_* as there.
 const SL_HEADER: u32 = 8u;
 const SL_T_SIDE: u32 = 65u;
-const SL_T_STRIDE: u32 = 50u;
-const SL_E_SIDE: u32 = 65u;
-const SL_E_STRIDE: u32 = 30u;
+const SL_LAYERS: u32 = 25u;
 
 // Where a point lies in its frame's surface lookup: ok false when the
 // frame has no shown gas.
@@ -968,54 +1064,49 @@ fn under_gas(rel: vec3<f32>) -> UnderGas {
         return out;
     }
     let first = at - 1u;
-    let d = rel - vec3<f32>(surface_light[first], surface_light[first + 1u], surface_light[first + 2u]);
+    let hb = first * SL_HEADER;
+    let d = rel - vec3<f32>(surface_light[hb], surface_light[hb + 1u], surface_light[hb + 2u]);
     let q = vec3<f32>(dot(model.c0.xyz, d), dot(model.c1.xyz, d), dot(model.c2.xyz, d));
-    let place = surface_place(q, surface_light[first + 3u], surface_light[first + 4u]);
+    let place = surface_place(q, surface_light[hb + 3u], surface_light[hb + 4u]);
     if !place.ok {
         return out;
     }
     return UnderGas(true, first, place.face, place.g, place.h, place.n);
 }
 
-// The grid cell around g on a grid of side per face edge: its lowest
-// vertex and the fractions across it.
-fn sl_cell(g: vec2<f32>, side: u32) -> vec4<f32> {
-    let x = g * (f32(side - 1u) / 64.0);
-    let x0 = clamp(floor(x), vec2<f32>(0.0), vec2<f32>(f32(side - 2u)));
-    return vec4<f32>(x0, x - x0);
+// Where the point reads its frame's block of the lookup's texture: the
+// texel coordinates of its grid place (between texel centers, so the
+// filter never reaches another face or frame).
+fn sl_uv(u: UnderGas) -> vec2<f32> {
+    let size = vec2<f32>(textureDimensions(surface_lookup));
+    let g = clamp(u.g, vec2<f32>(0.0), vec2<f32>(64.0)) * (f32(SL_T_SIDE - 1u) / 64.0);
+    return (g + vec2<f32>(f32(u.first * SL_T_SIDE) + 0.5, 0.5)) / size;
 }
 
-// T_l of light i at the point: the optical depth toward it bilinear in
-// its logarithm between the four places around the point, and
+fn sl_read(u: UnderGas, layer: u32) -> vec4<f32> {
+    return textureSampleLevel(surface_lookup, lookup_sampler, sl_uv(u), u.face * SL_LAYERS + layer, 0.0);
+}
+
+// T_l of light i at the point: the optical depth toward it, its
+// logarithm filtered between the four places around the point, and
 // exponential in height between the coarse top h0 and h1 above it (a
-// point below the top taken as on it).
+// point below the top taken as on it), the heights filtered too.
 fn gas_through(u: UnderGas, i: u32) -> vec3<f32> {
     if !u.ok {
         return vec3<f32>(1.0);
     }
-    let c = sl_cell(u.g, SL_T_SIDE);
-    var lg = vec3<f32>(0.0);
-    for (var k = 0u; k < 4u; k++) {
-        let ij = vec2<u32>(c.xy) + vec2<u32>(k % 2u, k / 2u);
-        let base = u.first + SL_HEADER + (u.face * SL_T_SIDE * SL_T_SIDE + ij.y * SL_T_SIDE + ij.x) * SL_T_STRIDE;
-        let h0 = surface_light[base];
-        let h1 = surface_light[base + 1u];
-        let o = base + 2u + i * 6u;
-        let l0 = vec3<f32>(surface_light[o], surface_light[o + 1u], surface_light[o + 2u]);
-        let l1 = vec3<f32>(surface_light[o + 3u], surface_light[o + 4u], surface_light[o + 5u]);
-        let f = clamp((u.h - h0) / max(h1 - h0, 1.0e-30), 0.0, 4.0);
-        let wx = select(1.0 - c.z, c.z, k % 2u == 1u);
-        let wy = select(1.0 - c.w, c.w, k / 2u == 1u);
-        lg += (l0 + (l1 - l0) * f) * (wx * wy);
-    }
+    let hh = sl_read(u, 0u);
+    let a = sl_read(u, 1u + 2u * i);
+    let b = sl_read(u, 2u + 2u * i);
+    let low = surface_light[u.first * SL_HEADER + 5u];
+    let f = clamp((u.h - low - hh.x) / max(hh.y, 1.0e-3), 0.0, 4.0);
+    let l0 = a.xyz;
+    let l1 = vec3<f32>(a.w, b.x, b.y);
+    let lg = l0 + (l1 - l0) * f;
     // globals.params.y: the share of the lights' light the tests keep
     // (render::gpu::Renderer::set_surface_gas_terms), 1 otherwise.
     return exp(-exp(lg)) * globals.params.y;
 }
-
-// The least E_up (W m^-2) the lookup's logarithm is taken of: far below
-// any light a surface shows.
-const E_FLOOR: f32 = 1.0e-20;
 
 // The 9 real spherical harmonics to the second order at the unit d.
 fn sh9(d: vec3<f32>) -> array<f32, 9> {
@@ -1044,30 +1135,25 @@ fn gas_irradiance(u: UnderGas, n: vec3<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let nf = vec3<f32>(dot(model.c0.xyz, n), dot(model.c1.xyz, n), dot(model.c2.xyz, n));
-    let c = sl_cell(u.g, SL_E_SIDE);
     let yn = sh9(nf);
     let y0 = sh9(u.n0);
-    var lg = vec3<f32>(0.0);
-    var at_n = vec3<f32>(0.0);
-    var at_0 = vec3<f32>(0.0);
-    for (var k = 0u; k < 4u; k++) {
-        let ij = vec2<u32>(c.xy) + vec2<u32>(k % 2u, k / 2u);
-        let base = u.first + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE
-            + (u.face * SL_E_SIDE * SL_E_SIDE + ij.y * SL_E_SIDE + ij.x) * SL_E_STRIDE;
-        let w = select(1.0 - c.z, c.z, k % 2u == 1u) * select(1.0 - c.w, c.w, k / 2u == 1u);
-        for (var b = 0u; b < 3u; b++) {
-            let o = base + b * 10u;
-            lg[b] += log(max(surface_light[o], E_FLOOR)) * w;
-            for (var q = 0u; q < 9u; q++) {
-                let v = surface_light[o + 1u + q] * w;
-                at_n[b] += v * yn[q];
-                at_0[b] += v * y0[q];
-            }
-        }
+    var v: array<f32, 32>;
+    for (var t = 0u; t < 8u; t++) {
+        let r = sl_read(u, 17u + t);
+        v[4u * t] = r.x;
+        v[4u * t + 1u] = r.y;
+        v[4u * t + 2u] = r.z;
+        v[4u * t + 3u] = r.w;
     }
     var e = vec3<f32>(0.0);
     for (var b = 0u; b < 3u; b++) {
-        e[b] = exp(lg[b]) * max(at_n[b], 0.0) / max(at_0[b], 1.0e-6);
+        var at_n = 0.0;
+        var at_0 = 0.0;
+        for (var q = 0u; q < 9u; q++) {
+            at_n += v[4u + b * 9u + q] * yn[q];
+            at_0 += v[4u + b * 9u + q] * y0[q];
+        }
+        e[b] = exp(v[b]) * max(at_n, 0.0) / max(at_0, 1.0e-6);
     }
     // globals.params.z: the share of the gas's light the tests keep, 1
     // otherwise.

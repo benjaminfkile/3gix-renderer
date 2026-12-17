@@ -467,6 +467,24 @@ struct ModelGpu {
     shade: [[u32; 4]; 2],
 }
 
+/// The order a draw's lights are taken in (`render::gas_pass::light_order`,
+/// by what each delivers to the draw's offset), as the bits of the `f32`
+/// in its model's `morph.w` (`shaders/surface.wgsl`, `ordered_lights`).
+fn light_order_word(
+    scene: &Scene,
+    positions: &[[f32; 3]; MAX_LIGHTS],
+    frame: u64,
+    offset: [f32; 3],
+) -> f32 {
+    let intensities: Vec<[f32; 3]> = scene.lights.iter().map(|l| l.intensity).collect();
+    f32::from_bits(super::gas_pass::light_order(
+        positions,
+        &intensities,
+        scene.shares_of(frame),
+        offset,
+    ))
+}
+
 /// Per light, its camera-relative position and, in `w`, the share of its
 /// intensity the draw's frame receives (`shaders/surface.wgsl`).
 fn lights_with_shares(
@@ -1203,6 +1221,22 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1222,7 +1256,7 @@ impl Renderer {
             &surface_globals,
             &emission_tex,
             &blocker_data,
-            gas.surface_light(),
+            &gas,
         );
         let models = Self::model_buffer(device, 64);
         let model_bind = Self::model_bind_group(device, &model_layout, &models);
@@ -2013,9 +2047,10 @@ impl Renderer {
         globals: &wgpu::Buffer,
         emission: &wgpu::Texture,
         blockers: &wgpu::Buffer,
-        surface_light: &wgpu::Buffer,
+        gas: &super::gas_pass::GasPass,
     ) -> wgpu::BindGroup {
         let view = emission.create_view(&wgpu::TextureViewDescriptor::default());
+        let lookup = gas.surface_texture_view();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("surface globals"),
             layout,
@@ -2034,7 +2069,15 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: surface_light.as_entire_binding(),
+                    resource: gas.surface_light().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&lookup),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(gas.lookup_sampler()),
                 },
             ],
         })
@@ -2048,7 +2091,7 @@ impl Renderer {
             &self.surface_globals,
             &self.emission_texture,
             &self.blocker_data,
-            self.gas.surface_light(),
+            &self.gas,
         );
     }
 
@@ -3038,7 +3081,7 @@ impl Renderer {
                     0.0,
                     0.0,
                     super::gas_pass::surface_lookup_of(scene, draw.mesh.key.frame_id),
-                    0.0,
+                    light_order_word(scene, &draw.lights, draw.mesh.key.frame_id, draw.offset),
                 ],
                 shade: shade_masks(&scene.shade, draw.mesh.key.frame_id),
             };
@@ -3069,7 +3112,12 @@ impl Renderer {
                     morph[0],
                     morph[1],
                     super::gas_pass::surface_lookup_of(scene, draw.tile.geometry.key.frame_id),
-                    0.0,
+                    light_order_word(
+                        scene,
+                        &draw.lights,
+                        draw.tile.geometry.key.frame_id,
+                        draw.offset,
+                    ),
                 ],
                 shade: shade_masks(&scene.shade, draw.tile.geometry.key.frame_id),
             };

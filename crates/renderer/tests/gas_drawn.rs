@@ -626,6 +626,53 @@ fn a_second_light_alone_lights_the_rim_and_matches_the_reference() {
     assert!(c.gas_pixels > 0);
 }
 
+/// Seven further lights, as R8 gives reflected lights, of very different
+/// strengths: what each delivers to the body, beside the first light's,
+/// `fractions`; their own directions, disc radii, and shares.
+fn weaker_lights(fractions: &[f64]) -> Vec<Second> {
+    // The first light delivers INTENSITY / LIGHT_DISTANCE^2.
+    let distance = 3.0e10;
+    let scale = (distance / LIGHT_DISTANCE).powi(2);
+    (fractions.iter().enumerate())
+        .map(|(n, &f)| {
+            let a = 0.9 * n as f64 + 0.3;
+            let share = if n % 2 == 0 { 1.0 } else { 0.5 };
+            Second {
+                dir: norm([a.cos(), a.sin(), 0.4 - 0.1 * n as f64]),
+                distance,
+                radius: 1.0e8 * (1.0 + n as f64),
+                intensity: INTENSITY.map(|v| v * f * scale / share),
+                share: share as f32,
+            }
+        })
+        .collect()
+}
+
+/// Eight lights of very different strengths (the first, then seven as R8
+/// gives reflected lights delivering 0.3 of it down to a millionth), the
+/// whole frame in view with the first light across, so it is hidden over
+/// the side turned from it: lights are taken strongest first and the rest
+/// skipped only where they cannot matter (`render::gas_pass`, "Many
+/// lights"), against the reference given all eight.
+#[test]
+fn eight_lights_of_very_different_strengths_match_the_reference() {
+    let far = [0.0, -4.0 * RADIUS, 0.0];
+    let view = View {
+        center: far,
+        forward: far,
+        light: norm([1.0, 0.0, 0.2]),
+    };
+    let more = weaker_lights(&[0.3, 0.05, 1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6]);
+    let mut pixels = Vec::new();
+    for j in (2..SIZE).step_by(4) {
+        for i in (2..SIZE).step_by(4) {
+            pixels.push((i, j));
+        }
+    }
+    let c = compare_with("eight lights", &ball(), &view, &pixels, &more);
+    assert!(c.gas_pixels > 0);
+}
+
 /// Lines through the rim from outside, toward the light and away from it.
 #[test]
 fn lines_through_the_rim_from_outside_match_the_reference() {
@@ -891,10 +938,23 @@ fn the_gpu_time_with_more_lights_is_measured() {
             forward,
             light,
         };
-        for count in [1usize, 2, 8] {
+        // Eight, of which the first delivers a million times the others'
+        // sum and is in view.
+        let faint = weaker_lights(&[1.0e-6 / 7.0; 7]);
+        for (count, label) in [
+            (1usize, ""),
+            (2, ""),
+            (8, ""),
+            (8, ", the first a million times the rest"),
+        ] {
+            let extra: &[Second] = if label.is_empty() {
+                &more[..count - 1]
+            } else {
+                &faint
+            };
             let mut times = Vec::new();
             for with_gas in [true, false] {
-                let d = build_with(&ball(), &view, with_gas, &more[..count - 1]);
+                let d = build_with(&ball(), &view, with_gas, extra);
                 let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
                 settled(&mut gpu, &d.scene);
                 for _ in 0..STEADY_RENDERS {
@@ -903,7 +963,7 @@ fn the_gpu_time_with_more_lights_is_measured() {
                 times.push(gpu.frame_times().gpu_p95_ms);
             }
             eprintln!(
-                "1280x720 {name}, {count} lights: GPU p95 with gas {:?} ms, without {:?} ms",
+                "1280x720 {name}, {count} lights{label}: GPU p95 with gas {:?} ms, without {:?} ms",
                 times[0], times[1]
             );
         }

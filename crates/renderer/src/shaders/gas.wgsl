@@ -46,6 +46,9 @@
 // The most optical depth (in the band of the largest extinction) one
 // step of the march spans (render::gas_pass::TAU_STEP).
 const TAU_STEP: f32 = 0.25;
+// Many lights (step_gas): the rest are skipped once what is gathered is
+// this many times what they could deliver.
+const LIGHTS_RATIO: f32 = 512.0;
 // Halvings that find where the gas begins or ends inside a step: the
 // edge to 1/1024 of the step.
 const EDGE_HALVINGS: u32 = 10u;
@@ -136,6 +139,8 @@ struct GasGlobals {
     // first value written (0, the staging buffer's start), w the first
     // place of the gas's light grid made this frame.
     depth: vec4<f32>,
+    // x: the order the lights are taken in (step_gas), four bits a slot.
+    order: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -665,20 +670,47 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
     }
     // Per light, the irradiance and the cosine of the turn toward the
     // camera.
+    // Many lights (render::gas_pass, "Many lights"): strongest first
+    // (gas.order.x, render::gas_pass::light_order), the rest skipped as
+    // soon as the irradiance gathered at the sample is at least
+    // LIGHTS_RATIO times the most all the remaining could deliver there
+    // with nothing in the way, in every band; a light whose V is 0 needs
+    // no T_l read.
     var e: array<vec4<f32>, 8>;
-    for (var li = 0u; li < gas.counts.x; li++) {
+    var bound: array<vec3<f32>, 8>;
+    var rest = vec3<f32>(0.0);
+    let count = gas.counts.x;
+    for (var k = 0u; k < count; k++) {
+        let li = (gas.order.x >> (4u * k)) & 15u;
+        e[k] = vec4<f32>(0.0);
+        bound[k] = vec3<f32>(0.0);
+        if li < count && gas.lights[li].w > 0.0 {
+            let to = gas.lights[li].xyz - p;
+            bound[k] = globals.lights[li].intensity.rgb * gas.lights[li].w / max(dot(to, to), 1.0e-30);
+        }
+        rest += bound[k];
+    }
+    var gathered = vec3<f32>(0.0);
+    for (var k = 0u; k < count; k++) {
+        if all(gathered >= rest * LIGHTS_RATIO) {
+            break;
+        }
+        rest -= bound[k];
+        let li = (gas.order.x >> (4u * k)) & 15u;
         // A light the frame does not receive (share 0) is skipped.
-        if gas.lights[li].w <= 0.0 {
-            e[li] = vec4<f32>(0.0);
+        if li >= count || gas.lights[li].w <= 0.0 {
             continue;
         }
         let to = gas.lights[li].xyz - p;
         let d2 = dot(to, to);
-        let seen = light_seen(li, p);
-        let v = seen.x;
+        let v = light_seen(li, p).x;
+        if v <= 0.0 {
+            continue;
+        }
         let tau = table_depth(at, to * inverseSqrt(d2));
         let c = dot(-to * inverseSqrt(d2), -dir);
-        e[li] = vec4<f32>(globals.lights[li].intensity.rgb * gas.lights[li].w / d2 * exp(-tau) * v, c);
+        e[k] = vec4<f32>(bound[k] * exp(-tau) * v, c);
+        gathered += e[k].rgb;
     }
     let n = gas_data[0];
     var t = vec4<f32>(0.0);
@@ -1485,6 +1517,54 @@ fn cs_surface_gas(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
             for (var q = 0u; q < 9u; q++) {
                 surface_light[base + b * 10u + 1u + q] = lobe[q] * sl_sum[0][b * 9u + q] / max(up, 1.0e-30);
             }
+        }
+    }
+}
+
+// The surface lookup's texture (render::gas_pass, "Surfaces under gas"):
+// the frame's block (gas.order.z its first texel in x), SL_LAYERS layers a
+// face. Layer 0: the coarse top h0 over the lowest top (gas.depth.y) and
+// h1 - h0; layers 1 + 2 l and 2 + 2 l: light l's logarithms of the
+// optical depth at h0 (rgb) and at h1 (the first band in a, then the
+// others); layers 17 to 24: per band the logarithm of E_up (three), then
+// the shape's 27 terms, band after band. Filtered by the hardware, which
+// interpolates the logarithms and the shape linearly as the reads did.
+const SL_LAYERS: u32 = 25u;
+@group(1) @binding(24) var surface_out: texture_storage_2d_array<rgba16float, write>;
+
+// One place of the frame's block, from the staging buffer: gas.order.y
+// bit 1 the light grid, bit 2 the gas's light.
+@compute @workgroup_size(8, 8, 1)
+fn cs_surface_pack(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SL_T_SIDE || id.y >= SL_T_SIDE {
+        return;
+    }
+    let face = id.z;
+    let at = vec2<u32>(id.x + gas.order.z, id.y);
+    let place = face * SL_T_SIDE * SL_T_SIDE + id.y * SL_T_SIDE + id.x;
+    let layer = face * SL_LAYERS;
+    if (gas.order.y & 1u) != 0u {
+        let base = SL_HEADER + place * SL_T_STRIDE;
+        let h0 = surface_light[base];
+        let h1 = surface_light[base + 1u];
+        textureStore(surface_out, at, layer, vec4<f32>(h0 - gas.depth.y, h1 - h0, 0.0, 0.0));
+        for (var l = 0u; l < 8u; l++) {
+            let o = base + 2u + l * 6u;
+            textureStore(surface_out, at, layer + 1u + 2u * l, vec4<f32>(surface_light[o], surface_light[o + 1u], surface_light[o + 2u], surface_light[o + 3u]));
+            textureStore(surface_out, at, layer + 2u + 2u * l, vec4<f32>(surface_light[o + 4u], surface_light[o + 5u], 0.0, 0.0));
+        }
+    }
+    if (gas.order.y & 2u) != 0u {
+        let base = SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE + place * SL_E_STRIDE;
+        var v: array<f32, 32>;
+        for (var b = 0u; b < 3u; b++) {
+            v[b] = log(max(surface_light[base + b * 10u], 1.0e-20));
+            for (var q = 0u; q < 9u; q++) {
+                v[4u + b * 9u + q] = surface_light[base + b * 10u + 1u + q];
+            }
+        }
+        for (var t = 0u; t < 8u; t++) {
+            textureStore(surface_out, at, layer + 17u + t, vec4<f32>(v[4u * t], v[4u * t + 1u], v[4u * t + 2u], v[4u * t + 3u]));
         }
     }
 }
