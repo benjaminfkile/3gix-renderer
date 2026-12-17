@@ -4955,9 +4955,14 @@ pub(crate) mod tests {
         let (cam, forward) = low_camera(1.0e4);
         settle_compact(&mut s, cam, forward, 11, 0.0);
         let away = forward.map(|v| -v);
-        compact_round(&mut s, cam, away, 11, 1.0);
-        // Looking away builds tiles too, so count the ones that were
-        // built and no longer are.
+        // Looking away builds tiles too, over several rounds, and one of
+        // those may stop being wanted once its neighbours are built: let
+        // that view settle before counting, so that every tile that can go
+        // back to compact afterwards is one counted here. (Counting after
+        // one round left such a tile out, and whether it was the one
+        // returned first depended on the map's order: the test failed now
+        // and then.)
+        settle_compact(&mut s, cam, away, 11, 1.0);
         let built = built_keys(&s);
         let gone = |s: &Surfaces| built.difference(&built_keys(s)).count();
         compact_round(&mut s, cam, away, 11, 1.0 + BUILT_GRACE_SECONDS);
