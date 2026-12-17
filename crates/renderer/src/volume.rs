@@ -31,11 +31,18 @@
 //! containing the point and `E` its emitted band radiance:
 //!
 //! ```text
-//! L += T * E * k * ds
+//! L += T * (E + S) * k * ds
 //! T *= exp(-k * ds)
 //! ```
 //!
-//! starting from `L = 0`, `T = 1`. The pixel becomes `L + T * behind`: the
+//! starting from `L = 0`, `T = 1`. This is the line integral of
+//! `rendering.md` section 9 item 1 for gas in cells: `E * k` is the
+//! emission term `k_a B`, since `E` is the band radiance `B` times
+//! `1 - albedo` and `k_a = (1 - albedo) k` exactly; `S * k` is the
+//! scattered term `k_s sum p(theta_l) E_l`, with
+//! `S = albedo * sum over lights of p(theta_l) E_l` (below, "Light
+//! scattered once"). The term `M` of light scattered more
+//! than once is not drawn yet. The pixel becomes `L + T * behind`: the
 //! volume's own glow plus what is behind it, dimmed by its transmittance.
 //! For uniform matter the sum tends to `E * (1 - exp(-k D))` over a path of
 //! length `D`, the analytic result ([`uniform_radiance`]). The GPU version is
@@ -45,6 +52,39 @@
 //! Emission comes from the same 1 K temperature buckets as surfaces
 //! ([`crate::light::EmissionTable`]), so the shader looks band radiance up in
 //! the emission table by index and multiplies by `1 - albedo`.
+//!
+//! # Light scattered once
+//!
+//! A gas or plasma sample sends on the share `albedo` of the light it takes
+//! from a ray, by the law of `matter-format.md` 14.4 with `g = 0`
+//! (`matter-format.md` 3.3): `p(theta) = (3 / (16 pi)) (1 + cos^2 theta)`,
+//! `theta` the angle between the light's direction of travel and the line
+//! toward the camera. The lights are exactly those the frame's surfaces
+//! receive ([`crate::light::lights_for`]), at the positions the frame
+//! receives them. At a step, light `l` delivers
+//! `E_l = (I_l / d^2) V_l T_l` (`rendering.md` section 9 item 3).
+//!
+//! `V_l T_l` is not worked out at every step. For matter in cells the
+//! coarse matter of item 3 is the frame's depth-0 cell, and the share is
+//! taken at its sample centers ([`LightShares`]): `V_l` from the coarse
+//! matter as the shaders read it (`crate::blockers`, the level set of the
+//! depth-0 cell's solid and fluid samples, and any other frame placed to
+//! block the light), and `T_l = exp(-sum k ds)` along the line from the
+//! sample center toward the light through the depth-0 cell's gas and
+//! plasma, in [`SHARE_STEPS`] equal steps over the part of the line inside
+//! the box around that gas, `k` from the nearest sample. Every step of every
+//! cell of the frame reads the share of the depth-0 sample containing it
+//! (nearest, no blending). The precision of `V_l T_l` is therefore the
+//! depth-0 cell's: shadows and the dimming of light by gas finer than one
+//! depth-0 sample are not seen. On the GPU the shares are made by a compute
+//! pass (`render::volume_light`) and held in a small 3D texture per frame;
+//! [`LightShares::compute`] is the same in `f64`.
+//!
+//! A frame whose depth-0 cell holds no gas or plasma, or is not held,
+//! has no shares, and its cells draw without the scattered term.
+//!
+//! With albedo 0 the scattered term is exactly 0 and the march is exactly
+//! the emission-only march; a frame without lights adds nothing either.
 
 use crate::extract::forms_surface;
 use crate::light::temperature_bucket;
@@ -56,6 +96,87 @@ use gx_core::units::{Attenuation, Density, Kelvin, Meters, Vec3};
 
 /// Steps of the march through one cell, whatever its size.
 pub const VOLUME_STEPS: u32 = 64;
+
+/// Steps of the line from a depth-0 sample center toward a light through
+/// the box around the depth-0 cell's gas ([`LightShares`]).
+pub const SHARE_STEPS: u32 = 128;
+
+/// The scattering law of `matter-format.md` 14.4 at `g = 0`:
+/// `(3 / (16 pi)) (1 + cos^2 theta)` per steradian.
+pub fn scattering_phase(cos_theta: f64) -> f64 {
+    gx_core::gas::phase(0.0, cos_theta)
+}
+
+/// One light as the march of a frame's cells receives it.
+#[derive(Copy, Clone, Debug)]
+pub struct MarchLight<'a> {
+    /// Where the frame receives the light, frame coordinates, meters.
+    pub position: Vec3,
+    /// Radiant intensity per band, watts per steradian.
+    pub intensity: [f64; 3],
+    /// `V T` of the light at the frame's depth-0 sample centers.
+    pub shares: &'a LightShares,
+}
+
+/// The share `V T` of one light that reaches each sample center of a
+/// frame's depth-0 cell (module docs, "Light scattered once").
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightShares {
+    /// Minimum corner of the depth-0 cell, frame coordinates, meters.
+    pub origin: Vec3,
+    /// The depth-0 cell's edge, meters.
+    pub edge: f64,
+    /// Samples per axis.
+    pub n: usize,
+    /// Per sample, index `x + n * (y + n * z)`.
+    pub share: Vec<f64>,
+}
+
+impl LightShares {
+    /// The shares of the light at `light` (frame coordinates) at the sample
+    /// centers of the depth-0 cell `cell`: `visible(center)` (`V`, as
+    /// [`crate::blockers::visibility`] gives it) times the transmittance
+    /// [`VolumeGrid::transmittance_toward`].
+    pub fn compute(cell: &VolumeGrid, light: Vec3, visible: impl Fn(Vec3) -> f64) -> LightShares {
+        let n = cell.n();
+        let step = cell.edge / n as f64;
+        let mut share = Vec::with_capacity(n * n * n);
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let c = cell.origin
+                        + Vec3::new(
+                            (x as f64 + 0.5) * step,
+                            (y as f64 + 0.5) * step,
+                            (z as f64 + 0.5) * step,
+                        );
+                    let v = visible(c);
+                    share.push(if v > 0.0 {
+                        v * cell.transmittance_toward(c, light)
+                    } else {
+                        0.0
+                    });
+                }
+            }
+        }
+        LightShares {
+            origin: cell.origin,
+            edge: cell.edge,
+            n,
+            share,
+        }
+    }
+
+    /// The share of the sample containing `p` (frame coordinates), clamped
+    /// to the cell.
+    pub fn at(&self, p: Vec3) -> f64 {
+        let n = self.n;
+        let step = self.edge / n as f64;
+        let idx = |c: f64, o: f64| (((c - o) / step).max(0.0) as usize).min(n - 1);
+        self.share
+            [idx(p.x, self.origin.x) + n * (idx(p.y, self.origin.y) + n * idx(p.z, self.origin.z))]
+    }
+}
 
 /// Returns `true` for the states drawn as a volume: gas and plasma.
 pub fn forms_volume(state: State) -> bool {
@@ -203,6 +324,22 @@ impl VolumeGrid {
     /// docs). Emission uses the 1 K temperature buckets of the emission
     /// table.
     pub fn march(&self, eye: Vec3, dir: Vec3, max_distance: f64, steps: u32) -> March {
+        self.march_lit(eye, dir, max_distance, steps, &[])
+    }
+
+    /// [`VolumeGrid::march`] with the light of `lights` scattered once
+    /// toward the eye (module docs): at every step with matter,
+    /// `S = albedo * sum p(theta_l) (I_l / d^2) V_l T_l` is added to the
+    /// emission before both are multiplied by `T k ds`. With no lights, or
+    /// albedo 0, the result is exactly [`VolumeGrid::march`]'s.
+    pub fn march_lit(
+        &self,
+        eye: Vec3,
+        dir: Vec3,
+        max_distance: f64,
+        steps: u32,
+        lights: &[MarchLight],
+    ) -> March {
         let clear = March {
             radiance: [0.0; 3],
             transmittance: 1.0,
@@ -233,12 +370,63 @@ impl VolumeGrid {
                 let e = band[b] * (1.0 - f64::from(self.albedo[s][b]));
                 radiance[b] += t * e * k * ds;
             }
+            if !lights.is_empty() {
+                let mut sent = [0.0; 3];
+                for l in lights {
+                    let to = p - l.position;
+                    let d2 = to.dot(to);
+                    let share = l.shares.at(p);
+                    if d2 <= 0.0 || share <= 0.0 {
+                        continue;
+                    }
+                    // The light travels along `to`; the line to the eye is
+                    // `-dir`.
+                    let cos = -to.dot(dir) / d2.sqrt();
+                    let w = scattering_phase(cos) * share / d2;
+                    for (s, i) in sent.iter_mut().zip(l.intensity) {
+                        *s += w * i;
+                    }
+                }
+                for b in 0..3 {
+                    radiance[b] += t * f64::from(self.albedo[s][b]) * sent[b] * k * ds;
+                }
+            }
             t *= (-k * ds).exp();
         }
         March {
             radiance,
             transmittance: t,
         }
+    }
+}
+
+impl VolumeGrid {
+    /// The share of light crossing this grid's gas and plasma on the line
+    /// from `from` to `to` (frame coordinates): `exp(-sum k ds)` over
+    /// [`SHARE_STEPS`] equal steps of the part of the line inside the box
+    /// around the gas, `k` from the sample containing each step's midpoint.
+    /// The same loop as `cs_light_shares` in `shaders/volume_light.wgsl`.
+    pub fn transmittance_toward(&self, from: Vec3, to: Vec3) -> f64 {
+        let d = to - from;
+        let len = d.length();
+        let Some(u) = d.normalized() else {
+            return 1.0;
+        };
+        let Some((t0, t1)) = ray_box(from, u, self.bounds_min, self.bounds_max) else {
+            return 1.0;
+        };
+        let (t0, t1) = (t0.max(0.0), t1.min(len));
+        if t1 <= t0 {
+            return 1.0;
+        }
+        let ds = (t1 - t0) / f64::from(SHARE_STEPS);
+        let mut tau = 0.0;
+        for i in 0..SHARE_STEPS {
+            let p = from + u.scale(t0 + (f64::from(i) + 0.5) * ds);
+            let s = self.sample_at(p);
+            tau += f64::from(self.density[s]) * f64::from(self.attenuation[s]) * ds;
+        }
+        (-tau).exp()
     }
 }
 

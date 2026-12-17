@@ -159,6 +159,29 @@ pub struct VolumeDraw {
     /// Distance from the camera to the center of the gas box, meters: the
     /// sort key, farthest first.
     pub distance: f64,
+    /// The lights as the cell's frame receives them, as
+    /// [`SurfaceDraw::lights`]; the scene's [`Scene::lights`] give their
+    /// count and intensities.
+    pub lights: [[f32; 3]; MAX_LIGHTS],
+    /// The frame's depth-0 cell, whose gas dims the light the cell
+    /// scatters (`crate::volume`, "Light scattered once"); `None` when the
+    /// draw list holds none for the frame, and the cell then draws without
+    /// the scattered term.
+    pub light_cell: Option<LightCell>,
+}
+
+/// A frame's depth-0 cell placed for the shares of its lights
+/// (`render::volume_light`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightCell {
+    /// The depth-0 cell's gas and plasma.
+    pub grid: Arc<VolumeGrid>,
+    /// The depth-0 cell's origin relative to the camera, root axes,
+    /// meters.
+    pub offset: [f32; 3],
+    /// The drawn cell's origin minus the depth-0 cell's origin, frame
+    /// axes, meters (worked out in `f64`).
+    pub local: [f32; 3],
 }
 
 /// Everything one render pass draws, in camera-relative `f32`.
@@ -435,12 +458,23 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
             0.5 * (grid.bounds_min[1] + grid.bounds_max[1]),
             0.5 * (grid.bounds_min[2] + grid.bounds_max[2]),
         );
+        let mut lights = [[0.0; 3]; MAX_LIGHTS];
+        for (slot, l) in lights.iter_mut().zip(draw.lights_of(frame)) {
+            *slot = l.position;
+        }
+        let light_cell = draw.coarse.cells.get(&frame).map(|cell| LightCell {
+            grid: Arc::clone(cell),
+            offset: to_f32(camera.relative(system, cell.origin, frame)),
+            local: to_f32(grid.origin - cell.origin),
+        });
         scene.volumes.push(VolumeDraw {
             grid: grid.clone(),
             offset: to_f32(offset),
             rotation: frame_rotation(system, frame),
             weight: draw.cell_weight(frame),
             distance: (center - cam).length(),
+            lights,
+            light_cell,
         });
     }
     scene.volumes.sort_by(|a, b| {
@@ -504,7 +538,7 @@ fn place_gas(system: &FrameSystem, camera: &Camera, draw: &DrawList) -> Vec<GasD
 
 /// What blocks light in the scene ([`crate::blockers::choose`]): every
 /// frame's coarse matter placed relative to the camera, and the frames
-/// with surfaces or surface tiles lit by the draw list's lights.
+/// with surfaces, surface tiles, or volumes lit by the draw list's lights.
 fn place_shade(
     system: &FrameSystem,
     camera: &Camera,
@@ -536,6 +570,7 @@ fn place_shade(
         .collect();
     let mut frames: Vec<u64> = (scene.surfaces.iter().map(|d| d.mesh.key.frame_id))
         .chain(scene.tiles.iter().map(|d| d.tile.geometry.key.frame_id))
+        .chain(scene.volumes.iter().map(|d| d.grid.key.frame_id))
         .collect();
     frames.sort_unstable();
     frames.dedup();
