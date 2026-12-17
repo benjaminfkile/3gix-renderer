@@ -165,6 +165,9 @@ pub struct Scene {
     /// outside every sheet ([`crate::inside`], `rendering.md` section 7
     /// item 14).
     pub inside: Option<crate::inside::InsideView>,
+    /// What blocks light: the frames placed, the lights' disc radii, and
+    /// what each lit frame's points test ([`crate::blockers`]).
+    pub shade: crate::blockers::SceneShade,
 }
 
 /// How surface meshes are drawn. The debug modes show the meshes the
@@ -311,6 +314,7 @@ pub fn build_scene(system: &FrameSystem, camera: &Camera, aspect: f64) -> Scene 
         near: near_plane(in_camera_axes, aspect, camera.fov_y) as f32,
         fov_y: camera.fov_y as f32,
         inside: None,
+        shade: crate::blockers::SceneShade::default(),
     }
 }
 
@@ -416,6 +420,7 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
     });
     scene.sprites = draw.sprites.clone();
     scene.lights = draw.lights.clone();
+    scene.shade = place_shade(system, camera, draw, scene);
     scene.inside = crate::inside::view(&scene.tiles, &scene.lights, |frame| {
         let c = camera_in(system, camera, frame);
         [c.x, c.y, c.z]
@@ -424,6 +429,66 @@ pub fn add_matter(scene: &mut Scene, system: &FrameSystem, camera: &Camera, draw
         let near = (nearest * NEAR_FRACTION).max(MIN_NEAR) as f32;
         scene.near = scene.near.min(near);
     }
+}
+
+/// What blocks light in the scene ([`crate::blockers::choose`]): every
+/// frame's coarse matter placed relative to the camera, and the frames
+/// with surfaces or surface tiles lit by the draw list's lights.
+fn place_shade(
+    system: &FrameSystem,
+    camera: &Camera,
+    draw: &DrawList,
+    scene: &Scene,
+) -> crate::blockers::SceneShade {
+    use crate::blockers::{choose, LitFrame, Placed};
+    let coarse = &draw.coarse;
+    if scene.lights.is_empty() || coarse.matter.is_empty() {
+        return crate::blockers::SceneShade {
+            radii: core::array::from_fn(|i| coarse.radii.get(i).copied().unwrap_or(0.0)),
+            ..Default::default()
+        };
+    }
+    let place = |frame: u64| {
+        let o = camera.relative(system, Vec3::zero(), frame);
+        let r = frame_rotation(system, frame).map(|c| c.map(f64::from));
+        ([o.x, o.y, o.z], r)
+    };
+    let matter: Vec<Placed> = (coarse.matter.iter())
+        .map(|m| {
+            let (origin, rotation) = place(m.frame_id);
+            Placed {
+                matter: Arc::clone(m),
+                origin,
+                rotation,
+            }
+        })
+        .collect();
+    let mut frames: Vec<u64> = (scene.surfaces.iter().map(|d| d.mesh.key.frame_id))
+        .chain(scene.tiles.iter().map(|d| d.tile.geometry.key.frame_id))
+        .collect();
+    frames.sort_unstable();
+    frames.dedup();
+    let lit: Vec<LitFrame> = frames
+        .into_iter()
+        .map(|frame| {
+            let (origin, rotation) = place(frame);
+            let (c, radius) = coarse.balls.get(&frame).copied().unwrap_or(([0.0; 3], 0.0));
+            let center = core::array::from_fn(|k| {
+                origin[k] + c[0] * rotation[0][k] + c[1] * rotation[1][k] + c[2] * rotation[2][k]
+            });
+            LitFrame {
+                frame_id: frame,
+                center,
+                radius,
+                rotation,
+                lights: (draw.lights_of(frame).iter())
+                    .map(|l| l.position.map(f64::from))
+                    .collect(),
+            }
+        })
+        .collect();
+    let light_frames: Vec<u64> = draw.lights.iter().map(|l| l.frame_id).collect();
+    choose(&matter, &lit, &light_frames, &coarse.radii)
 }
 
 /// The scene as `seen` sees it: frame markers plus the world's drawn

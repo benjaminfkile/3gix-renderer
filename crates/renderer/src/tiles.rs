@@ -198,8 +198,9 @@ pub struct TileShape {
     pub temperature: Vec<f32>,
     /// The base surface's height above the reference ellipsoid per vertex,
     /// meters: what is below the first sheet (`matter-format.md` 13.1).
-    /// Kept only by a tile with sheets ([`TileGeometry::under_sheets`]);
-    /// empty otherwise.
+    /// Kept only by a tile with sheets ([`TileGeometry::under_sheets`])
+    /// and by a tile of level [`crate::reference::LIGHT_LEVEL`] or coarser,
+    /// whose tops hide light ([`Surfaces::coarse_tops`]); empty otherwise.
     pub heights: Vec<f32>,
     /// The parent's height at the even vertices `(2k, 2m)`, `k, m` in
     /// `0 ..= 32`, row major with `m` outer, meters.
@@ -424,6 +425,7 @@ impl TileGeometry {
             f64::from(t.parent_height(k, m))
         });
         let q = TILE_QUADS as i64;
+        let keep_heights = keep_heights || crate::reference::coarse_level(key.level);
         let (heights, parent_heights) = if keep_heights {
             // Exact capacities: a flattened iterator's collect would grow
             // by doubling.
@@ -1387,6 +1389,10 @@ pub struct Surfaces {
     far_albedo: BTreeMap<u64, FarAlbedo>,
 }
 
+/// A level-0 tile's face, its geometry, and its shown sheets
+/// ([`Surfaces::coarse_tops`]).
+type CoarsePart<'a> = (u8, &'a Arc<TileGeometry>, Vec<Arc<Sheet>>);
+
 /// A frame's mean albedo as its level-0 tiles show it
 /// ([`Surfaces::far_albedo`]), kept with the drawn geometry of each face
 /// it came from (`None` for a face with nothing drawn), so it is worked
@@ -1471,6 +1477,74 @@ impl Surfaces {
         let mean = (area > 0.0).then(|| sum.map(|v| v / area));
         self.far_albedo.insert(frame_id, FarAlbedo { faces, mean });
         mean
+    }
+
+    /// The level-0 tiles of `frame_id` that are built ([`CoarsePart`]),
+    /// each with its shown
+    /// sheets, by face.
+    fn coarse_parts(&self, frame_id: u64) -> Vec<CoarsePart<'_>> {
+        let mut parts = Vec::new();
+        for face in 0..SURFACE_FACES {
+            let key = SurfaceKey {
+                frame_id,
+                face,
+                level: 0,
+                x: 0,
+                y: 0,
+            };
+            if let Some(State::Ready(g)) = self.tiles.get(&key) {
+                let sheets = (self.sheets(&key).into_iter())
+                    .filter(|(layer, _)| !self.hidden.contains(layer))
+                    .map(|(_, s)| s)
+                    .collect();
+                parts.push((face, g, sheets));
+            }
+        }
+        parts
+    }
+
+    /// What [`Surfaces::coarse_tops`] of `frame_id` is made of, as the
+    /// addresses of its level-0 tiles' geometries and shown sheets: the
+    /// same list while the tops are the same.
+    pub fn coarse_signature(&self, frame_id: u64) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (face, g, sheets) in self.coarse_parts(frame_id) {
+            out.push(usize::from(face));
+            out.push(Arc::as_ptr(g) as usize);
+            out.extend(sheets.iter().map(|s| Arc::as_ptr(s) as usize));
+        }
+        out
+    }
+
+    /// The tops of `frame_id`'s level-0 tiles that hide light
+    /// (`rendering.md` section 9 item 3, [`crate::blockers`]): per face,
+    /// at each vertex, the highest of the base's height and the top of
+    /// every shown solid and fluid sheet present there; `None` for a face
+    /// whose tile is not built.
+    pub fn coarse_tops(&self, frame_id: u64) -> [Option<Vec<f32>>; 6] {
+        let mut out: [Option<Vec<f32>>; 6] = Default::default();
+        for (face, g, sheets) in self.coarse_parts(frame_id) {
+            if g.heights.len() != VERTEX_COUNT {
+                continue;
+            }
+            let tiles: Vec<&sheet::SheetTile> = (sheets.iter())
+                .filter_map(|s| match s.as_ref() {
+                    Sheet::Tile(t) => Some(t.as_ref()),
+                    Sheet::Empty(_) => None,
+                })
+                .collect();
+            let top = (0..VERTEX_COUNT)
+                .map(|n| {
+                    let (i, j) = ((n % TILE_VERTICES) as i64, (n / TILE_VERTICES) as i64);
+                    let present: Vec<(bool, f32)> = (tiles.iter())
+                        .map(|t| (sheet::present(t.presence[n]), t.top(i, j)))
+                        .collect();
+                    sheet::below(g.heights[n], &present)
+                })
+                .collect();
+            out[usize::from(face)] = Some(top);
+        }
+        out
     }
 
     /// The surface of `frame_id` as its level-0 tiles declare it, once one

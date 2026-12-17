@@ -122,7 +122,7 @@ pub const DISC_ERROR: f64 = 0.015;
 /// True when a tile at `level` shows what hides light: [`LIGHT_LEVEL`] or
 /// coarser.
 #[allow(clippy::absurd_extreme_comparisons)]
-fn coarse_level(level: u8) -> bool {
+pub(crate) fn coarse_level(level: u8) -> bool {
     level <= LIGHT_LEVEL
 }
 
@@ -512,8 +512,9 @@ fn clip_ball(a: V3, d: V3, center: V3, radius: f64) -> Option<(f64, f64)> {
 pub struct Light {
     /// The center, meters, in the scene's coordinates.
     pub position: V3,
-    /// The radius of the ball of its emitting matter, meters (the
-    /// `radius` of `gx_core::emission::Emitter`).
+    /// The radius of the ball of its emitting matter, meters, as the far
+    /// view sizes it ([`crate::farfield::matter_radius`] of its frame's
+    /// depth-0 cell, as the renderer's lights use).
     pub radius: f64,
     /// Radiant intensity per band, watts per steradian, long to short
     /// wavelength.

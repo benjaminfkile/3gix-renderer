@@ -29,15 +29,26 @@ direction `v`, albedo `a`, and roughness `r`:
 
 ```
 L = emission + sum over lights of (a / pi + specular) * E
-E = I / d^2 * max(0, n . l)
+E = (I / d^2) V * max(0, n . l)
 ```
 
 - **Lights.** Point lights from the light escaping each frame's depth-0
   cell (`docs/architecture.md`, step 5):
   radiant intensity `I = band_power / (4 pi)` W/sr per band. `d` and `l` come
   from the light position relative to the camera, computed in `f64` on the
-  CPU and handed to the shader as `f32`. At most eight lights; no shadows in
-  v1.
+  CPU and handed to the shader as `f32`. At most eight lights.
+- **Matter between** (`rendering.md` 9.3, `src/blockers.rs`). `V` is the
+  share of the light's disc (radius: the far view's size of its frame's
+  matter) that the frames' coarse matter leaves seen: the tops of a frame's
+  level-0 surface tiles, or the level set of its depth-0 cell as a signed
+  distance grid. The shader follows the line to the light's center past
+  each frame the CPU chose for the lit frame and light (its own always),
+  and takes the share beside the matter's edge where the clearance over
+  the cone of lines to the disc is least, the edge straight or curved as
+  the clearance's second difference says. All frames' coarse matter is one
+  read-only storage buffer, uploaded again only when a frame's changes. It
+  multiplies the light at surfaces, sheet tops, and below sheets; the
+  tests compare it with the reference (`src/reference.rs`).
 - **Diffuse.** Lambert, `a / pi` per band.
 - **Specular.** GGX microfacet: `D * G * F / (4 (n . l) (n . v))` with
   `alpha = r^2` (at least 0.002 so a perfectly smooth surface stays finite),
