@@ -97,6 +97,7 @@ pub fn matter_step(
                 ..
             } => world.complete_surface(key, outcome, partial),
             FetchEvent::SurfaceBuilt { key, outcome } => world.complete_surface_build(key, outcome),
+            FetchEvent::GasPacked(packed) => world.complete_gas_pack(packed),
             // Loaded once at startup, before the integrator.
             FetchEvent::Registry(_) => {}
             FetchEvent::Layers { build, map } => {
@@ -129,6 +130,7 @@ pub fn matter_step(
         fetcher.set_wanted_surfaces(tiles);
     }
     fetcher.build_surfaces(world.take_surface_builds());
+    fetcher.pack_gas(world.take_gas_packs());
     fetcher.flush();
     laps.lap(world.phases_mut(), crate::clock::Phase::Requests);
     world.record_step((now_seconds() - started) * 1e3);

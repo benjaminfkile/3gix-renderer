@@ -326,7 +326,8 @@ unchanged. With it:
   core library keeps their arrays private). Data shared through an `Arc`
   is counted once, by pointer.
   - `allocator`: `live` and `peak`.
-  - `budget`: the `budget`, the bytes it counts (`held`), whether asking
+  - `budget`: the `budget`, the bytes it counts (`held`: tiles, cells,
+    meshes, and `gas`), whether asking
     ahead is held, the `detail` factor the surface selection scales split
     distances by (1 unless the view's full detail did not fit), whether
     the camera counts as `moving` for it (the limit is the budget while
@@ -359,6 +360,13 @@ unchanged. With it:
   - `meshes`: `count` and `bytes` (positions, vertices, indices by
     capacity) of every held mesh, `shown` and `shown_bytes` for the shown
     selection.
+  - `gas`: the CPU copies of the frames' packed gas (`packed`,
+    `packed_bytes`, `GasGpu::heap_bytes`) and coarse matter (`coarse`,
+    `coarse_bytes`, `CoarseMatter::heap_bytes`), one per frame; both are
+    in `held`. Their GPU copies are in `Gpu::gpu_cache_bytes`, with the
+    gas pass's grids, maps, and targets (`GasPass::bytes`), the share
+    textures of gas in cells (`VolumeLightPass::bytes`), and the storage
+    buffer of the coarse matter.
   - `timings`: `count` and `mean_us` of `TileGeometry::new`, of
     `decode_tile` (which includes its `TileGeometry::new` calls), and of a
     cell section's decode, on the session clock (`performance.now()` in

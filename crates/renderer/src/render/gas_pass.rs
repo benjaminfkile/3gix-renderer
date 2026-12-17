@@ -679,7 +679,9 @@ impl GasPass {
     }
 
     /// Bytes the pass holds on the GPU: the lattice, the copy of the
-    /// picture, each frame's packed gas, and its grid.
+    /// picture, the list of pixels that march, and each frame's packed
+    /// gas, light grids (serving and being made), clearance maps, and
+    /// buffers.
     pub fn bytes(&self) -> u64 {
         let targets = self.lattice.as_ref().map_or(0, LatticeTargets::bytes);
         let behind = self
@@ -693,7 +695,10 @@ impl GasPass {
                     .next
                     .as_ref()
                     .map_or(0, |r| grid_bytes(&r.texture) + map_bytes(&r.map));
-                let map = f.map.as_ref().map_or(0, map_bytes) + 2 * f.dirs.size();
+                let map = f.map.as_ref().map_or(0, map_bytes)
+                    + f.dirs.size()
+                    + f.dirs_next.size()
+                    + f.uniform.size();
                 f.data.size()
                     + 8 * u64::from(v.width)
                         * u64::from(v.height)
