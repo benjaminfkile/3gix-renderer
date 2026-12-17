@@ -120,8 +120,8 @@ struct Model {
     // xyz: camera-relative cell origin, root axes, meters; w: weight.
     offset: vec4<f32>,
     // Camera-relative position of each light as this cell's frame receives
-    // it: from where the emitter was one light-travel time before the
-    // frame is seen (src/seen.rs). w unused.
+    // it: from where its matter was when the light left it (src/seen.rs).
+    // w: the share of the light's intensity the frame receives (light.rs).
     lights: array<vec4<f32>, 8>,
     // Surface tiles (vs_tile): camera distances where the morph toward
     // the parent level begins (x) and is complete (y); z: one more than
@@ -637,7 +637,7 @@ fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
         if ndl <= 0.0 {
             continue;
         }
-        let e = globals.lights[i].intensity.rgb / d2 * ndl * light_visible(i, in.rel) * gas_through(under, i);
+        let e = globals.lights[i].intensity.rgb * model.lights[i].w / d2 * ndl * light_visible(i, in.rel) * gas_through(under, i);
         through += e * exp(-tau / max(ndl, COSINE_FLOOR));
         whole += e;
     }
@@ -730,7 +730,7 @@ fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
             continue;
         }
         let seen = light_visible(i, in.rel) * gas_through(under, i);
-        e += globals.lights[i].intensity.rgb / d2 * ndl * seen * exp(-tau / max(ndl, COSINE_FLOOR));
+        e += globals.lights[i].intensity.rgb * model.lights[i].w / d2 * ndl * seen * exp(-tau / max(ndl, COSINE_FLOOR));
     }
     let color = opacity * in.albedo / PI * e;
     return vec4<f32>(min(color * in.weight * globals.params.x, vec3<f32>(RADIANCE_MAX)), 1.0);
@@ -851,7 +851,7 @@ fn lit_through(
             continue;
         }
         let through = exp(-depth / max(ndl, COSINE_FLOOR));
-        let irradiance = light.intensity.rgb / d2 * ndl * seen * through * gas_through(under, i);
+        let irradiance = light.intensity.rgb * model.lights[i].w / d2 * ndl * seen * through * gas_through(under, i);
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
         let vdh = max(dot(v, h), 0.0);
@@ -905,7 +905,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         if seen <= 0.0 {
             continue;
         }
-        let irradiance = light.intensity.rgb / d2 * ndl * seen * gas_through(under, i);
+        let irradiance = light.intensity.rgb * model.lights[i].w / d2 * ndl * seen * gas_through(under, i);
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
         let vdh = max(dot(v, h), 0.0);

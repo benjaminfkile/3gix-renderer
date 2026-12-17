@@ -94,6 +94,7 @@ fn scene(scale: f32) -> Scene {
         near: 1.0,
         fov_y: 1.4,
         inside: None,
+        light_shares: Default::default(),
         shade: Default::default(),
         gas: Vec::new(),
     }

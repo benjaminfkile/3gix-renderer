@@ -107,8 +107,16 @@ fn solid_blob_is_lit_from_the_side_of_the_hot_blob() {
     // The solid blob is a mesh; the plasma blob is a volume.
     assert_eq!(scene.surfaces.len(), 1);
     assert_eq!(scene.volumes.len(), 1);
-    assert_eq!(scene.lights.len(), 1);
+    // The hot blob's light, and the solid blob's reflection of it, which
+    // only the hot blob's frame receives (`rendering.md` 9.5): the solid
+    // blob is lit by the hot blob's light alone, whole.
+    assert_eq!(scene.lights.len(), 2);
     assert_eq!(scene.lights[0].frame_id, ROOT);
+    let solid = scene.surfaces[0].mesh.key.frame_id;
+    assert_ne!(solid, ROOT);
+    assert_eq!(scene.lights[1].frame_id, solid);
+    assert_eq!(scene.shares_of(solid)[..2], [1.0, 0.0]);
+    assert_eq!(scene.shares_of(ROOT)[..2], [1.0, 1.0]);
 
     let mut headless =
         Headless::new(WIDTH, HEIGHT, None).expect("a wgpu adapter, software is fine");
@@ -118,7 +126,7 @@ fn solid_blob_is_lit_from_the_side_of_the_hot_blob() {
     assert!(first == second, "two renders of the same state differ");
     assert_eq!(stats.meshes, 1);
     assert_eq!(stats.volumes, 1);
-    assert_eq!(stats.lights, 1);
+    assert_eq!(stats.lights, 2, "the light and its reflection");
 
     let hot = disc(
         &scene,
@@ -293,8 +301,19 @@ fn full_scene_draws_soft_glowing_volumes() {
     assert_eq!(scene.volumes[0].grid.key, gas_key());
     assert_eq!(scene.volumes[1].grid.key, hot_key());
     assert!(scene.volumes[0].distance > scene.volumes[1].distance);
-    // Hot blob and gas ball both emit light.
-    assert_eq!(scene.lights.len(), 2);
+    // Hot blob and gas ball both emit light: the first two slots, which
+    // every frame receives whole. The rest are the frames' reflections of
+    // them (`rendering.md` 9.5), never received by the reflecting frame.
+    let emitted: Vec<u64> = scene.lights[..2].iter().map(|l| l.frame_id).collect();
+    assert_eq!(emitted.len(), 2);
+    assert!(emitted.contains(&ROOT) && !emitted.contains(&2));
+    for &frame in scene.light_shares.keys() {
+        assert_eq!(scene.shares_of(frame)[..2], [1.0, 1.0]);
+    }
+    assert!(scene.lights.len() > 2);
+    for (i, l) in scene.lights.iter().enumerate().skip(2) {
+        assert_eq!(scene.shares_of(l.frame_id)[i], 0.0, "own reflection");
+    }
 
     let mut headless =
         Headless::new(WIDTH, HEIGHT, None).expect("a wgpu adapter, software is fine");

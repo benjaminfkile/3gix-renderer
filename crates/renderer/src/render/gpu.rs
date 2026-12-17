@@ -457,13 +457,26 @@ struct BlockerGpu {
 struct ModelGpu {
     columns: [[f32; 4]; 3],
     offset: [f32; 4],
-    /// Camera-relative light positions for this draw's frame.
+    /// Camera-relative light positions for this draw's frame; `w` the
+    /// share of each light's intensity it receives.
     lights: [[f32; 4]; MAX_LIGHTS],
     /// Surface tiles: morph start and end distances, meters.
     morph: [f32; 4],
     /// Per light, the bits of [`SurfaceGlobals::blockers`] its points
     /// test against.
     shade: [[u32; 4]; 2],
+}
+
+/// Per light, its camera-relative position and, in `w`, the share of its
+/// intensity the draw's frame receives (`shaders/surface.wgsl`).
+fn lights_with_shares(
+    positions: [[f32; 3]; MAX_LIGHTS],
+    shares: [f32; MAX_LIGHTS],
+) -> [[f32; 4]; MAX_LIGHTS] {
+    core::array::from_fn(|i| {
+        let p = positions[i];
+        [p[0], p[1], p[2], shares[i]]
+    })
 }
 
 /// One vertex of a surface tile as the GPU reads it (`crate::tiles`).
@@ -2996,7 +3009,7 @@ impl Renderer {
                     [r[2][0], r[2][1], r[2][2], 0.0],
                 ],
                 offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
-                lights: draw.lights.map(|p| [p[0], p[1], p[2], 0.0]),
+                lights: lights_with_shares(draw.lights, scene.shares_of(draw.mesh.key.frame_id)),
                 // Cell meshes under gas take T_l and E_g as tiles do.
                 morph: [
                     0.0,
@@ -3025,7 +3038,10 @@ impl Renderer {
                     [r[2][0], r[2][1], r[2][2], 0.0],
                 ],
                 offset: [draw.offset[0], draw.offset[1], draw.offset[2], draw.weight],
-                lights: draw.lights.map(|p| [p[0], p[1], p[2], 0.0]),
+                lights: lights_with_shares(
+                    draw.lights,
+                    scene.shares_of(draw.tile.geometry.key.frame_id),
+                ),
                 morph: [
                     morph[0],
                     morph[1],

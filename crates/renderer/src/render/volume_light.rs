@@ -366,9 +366,10 @@ impl VolumeLightPass {
             let mut gpu = FrameLightsGpu::zeroed();
             gpu.counts = [lights as u32, n, 0, 0];
             gpu.params = [(cell.grid.edge / f64::from(n)) as f32, 0.0, 0.0, 0.0];
-            for l in 0..lights {
+            let shares = scene.shares_of(frame_id);
+            for (l, share) in shares.into_iter().enumerate().take(lights) {
                 let p = draw.lights[l];
-                let i = scene.lights[l].intensity;
+                let i = scene.lights[l].intensity.map(|v| v * share);
                 gpu.positions[l] = [p[0], p[1], p[2], 0.0];
                 gpu.intensities[l] = [i[0], i[1], i[2], 0.0];
             }

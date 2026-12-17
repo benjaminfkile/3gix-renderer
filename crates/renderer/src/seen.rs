@@ -13,6 +13,10 @@
 //! - Each lit frame is lit by each emitting frame from where the emitter was
 //!   one light-travel time before the lit frame's own retarded time
 //!   ([`gx_core::light::retarded_emitter`]): [`Seen::emitter_shift`].
+//! - The light a frame reflects to a lit frame travelled two legs, both
+//!   retarded: it left the reflecting frame one light time before the lit
+//!   frame is seen ([`Seen::reflector_state`]) and left the emitter one
+//!   light time before that ([`Seen::reflected_shift`]).
 //!
 //! The light of a frame travels from its matter nearest the camera when the
 //! draw loop knows that distance ([`Seen::retarded_near`], from the drawn
@@ -309,6 +313,53 @@ impl<'a> Seen<'a> {
         s
     }
 
+    /// The state of frame `via` when the light it sends to frame `lit` (at
+    /// the lit frame's own retarded time) left it: the first leg of a
+    /// reflected light (`space-model.md` section 6.4). The frame as seen for
+    /// `via == lit` or without light time; `None` for an unknown id.
+    pub fn reflector_state(&self, lit: u64, via: u64) -> Option<SeenFrame> {
+        let (l, v) = (self.frame(lit)?, self.frame(via)?);
+        let Some(history) = self.history else {
+            return Some(*v);
+        };
+        if lit == via {
+            return Some(*v);
+        }
+        let r = retarded_state(l.state.position, l.light.time, history, via);
+        Some(SeenFrame {
+            frame_id: via,
+            state: r.state,
+            light: r.light,
+        })
+    }
+
+    /// How far the light of `emitter` moves for the light that frame `via`
+    /// reflects to frame `lit`, root axes, meters: where the emitter's
+    /// origin was when the light reaching `via` at its first leg's time
+    /// ([`Seen::reflector_state`]) left it, minus where the emitter is
+    /// drawn. Both legs are retarded (`space-model.md` section 6.4). Zero
+    /// without light time, for `via == emitter`, or for an unknown id.
+    pub fn reflected_shift(&self, lit: u64, via: u64, emitter: u64) -> Vec3 {
+        match self.reflector_state(lit, via) {
+            Some(r) => self.shift_from(&r, emitter),
+            None => Vec3::zero(),
+        }
+    }
+
+    /// How far the light of `emitter` moves for matter at `r`'s state and
+    /// time: where it was when the light reaching `r` left it, minus where
+    /// it is drawn. Zero without light time or for `r` the emitter itself.
+    fn shift_from(&self, r: &SeenFrame, emitter: u64) -> Vec3 {
+        let (Some(history), Some(e)) = (self.history, self.frame(emitter)) else {
+            return Vec3::zero();
+        };
+        if r.frame_id == emitter {
+            return Vec3::zero();
+        }
+        let from = retarded_emitter(r.state.position, r.light.time, history, emitter);
+        from.position - e.state.position
+    }
+
     /// The frame whose origin is nearest the crosshair (the view direction)
     /// in angle, among those in front of the camera, with its light time.
     /// Ties go to the lower id. `None` when no frame is in front.
@@ -359,9 +410,18 @@ pub const SHIFT_TOLERANCE: f64 = 1.0 / 65536.0;
 /// A held shift is used again while the times and places it was worked out
 /// from have moved so little that it is within [`SHIFT_TOLERANCE`] of the
 /// distance from the emitter to the lit frame; else it is worked out again.
+///
+/// The same rule holds both legs of a reflected light
+/// ([`EmitterShifts::reflected`]): the reflecting frame's state at the
+/// first leg is used again while its shift holds, and the emitter's shift
+/// for the second leg while it holds against that state.
 #[derive(Debug, Default)]
 pub struct EmitterShifts {
     held: RefCell<BTreeMap<(u64, u64), HeldShift>>,
+    /// First legs: the reflecting frame's solved state, by (lit, via).
+    reflectors: RefCell<BTreeMap<(u64, u64), (HeldShift, SeenFrame)>>,
+    /// Second legs, by (lit, via, emitter).
+    second: RefCell<BTreeMap<(u64, u64, u64), HeldShift>>,
 }
 
 /// One held shift and what it was worked out from.
@@ -399,9 +459,52 @@ impl EmitterShifts {
         shift
     }
 
+    /// [`Seen::reflected_shift`] of `seen`, each leg from what is held
+    /// while that is within [`SHIFT_TOLERANCE`].
+    pub fn reflected(&self, seen: &Seen, lit: u64, via: u64, emitter: u64) -> Vec3 {
+        let (Some(l), Some(v), Some(e)) = (seen.frame(lit), seen.frame(via), seen.frame(emitter))
+        else {
+            return Vec3::zero();
+        };
+        if seen.history.is_none() || via == emitter {
+            return Vec3::zero();
+        }
+        let held = self.reflectors.borrow().get(&(lit, via)).copied();
+        let r = match held {
+            Some((h, r)) if h.holds(l, v) => r,
+            _ => {
+                let r = seen.reflector_state(lit, via).unwrap_or(*v);
+                let h = HeldShift {
+                    shift: r.state.position - v.state.position,
+                    lit: *l,
+                    emitter: *v,
+                };
+                self.reflectors.borrow_mut().insert((lit, via), (h, r));
+                r
+            }
+        };
+        if let Some(h) = self.second.borrow().get(&(lit, via, emitter)) {
+            if h.holds(&r, e) {
+                return h.shift;
+            }
+        }
+        let shift = seen.shift_from(&r, emitter);
+        self.second.borrow_mut().insert(
+            (lit, via, emitter),
+            HeldShift {
+                shift,
+                lit: r,
+                emitter: *e,
+            },
+        );
+        shift
+    }
+
     /// Forgets every held shift.
     pub fn clear(&mut self) {
         self.held.get_mut().clear();
+        self.reflectors.get_mut().clear();
+        self.second.get_mut().clear();
     }
 }
 

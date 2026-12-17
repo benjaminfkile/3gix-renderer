@@ -946,9 +946,12 @@ wanted built for `tiles::BUILT_GRACE_SECONDS` (2 s) goes back to compact.
    boundaries face other matter of the same frame. There is no temperature
    cutoff: an emitter is a light when its light, at its own matter's
    radius, reaches the faintest radiance the exposure pass shows
-   (`light::MIN_LIGHT_RADIANCE`). The eight strongest
-   frame emitters become point lights of radiant intensity
-   `band_power / (4 pi)` per band.
+   (`light::MIN_LIGHT_RADIANCE`). Frame emitters are point lights of
+   radiant intensity `band_power / (4 pi)` per band, and every frame
+   reflects them toward every other (`rendering.md` 9.5); each lit frame
+   receives the eight that deliver the most to it
+   (`light::choose_frame_lights`), and the far sprites the eight strongest
+   emitters.
 6. **Draw set** (`stream::CellCache::draw_set`), with the depth transition
    rule below, and the **far field** (`farfield`): a frame with mass whose
    matter (the ball of the volume its depth-0 cell fills; before that cell

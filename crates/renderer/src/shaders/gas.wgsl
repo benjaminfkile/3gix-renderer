@@ -116,7 +116,8 @@ struct GasGlobals {
     forward: vec4<f32>,
     right: vec4<f32>,
     up: vec4<f32>,
-    // Camera-relative position of each light as the frame receives it.
+    // Camera-relative position of each light as the frame receives it; w:
+    // the share of the light's intensity the frame receives (light.rs).
     lights: array<vec4<f32>, 8>,
     // Per light (four to a vector), the bits of globals.blockers its
     // points test against.
@@ -668,7 +669,7 @@ fn step_gas(p: vec3<f32>, dir: vec3<f32>) -> StepGas {
         let v = seen.x;
         let tau = table_depth(at, to * inverseSqrt(d2));
         let c = dot(-to * inverseSqrt(d2), -dir);
-        e[li] = vec4<f32>(globals.lights[li].intensity.rgb / d2 * exp(-tau) * v, c);
+        e[li] = vec4<f32>(globals.lights[li].intensity.rgb * gas.lights[li].w / d2 * exp(-tau) * v, c);
     }
     let n = gas_data[0];
     var t = vec4<f32>(0.0);
