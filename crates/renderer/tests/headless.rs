@@ -210,10 +210,13 @@ fn a_run_of_frames_times_the_surface_pass_and_no_gas_without_gas() {
         assert_eq!((r.frames, r.added_per_frame_ms()), (0, None));
         return;
     }
-    // Every frame drawn after the reset is read back: the run waits.
-    assert_eq!(r.frames, 8);
+    // Every frame drawn after the reset is read back: the run waits, and
+    // each one's scopes are counted. A frame's own time is not always
+    // usable (`gpu_timer::frame_ticks`: on Metal a readback can hold the
+    // frame before's end), so fewer whole-frame times may be recorded.
+    assert!((1..=8).contains(&r.frames), "{}", r.frames);
     let surface = r.scope(Scope::Surface);
-    assert_eq!(surface.runs, 8);
+    assert_eq!((surface.frames, surface.runs), (8, 8));
     let ms = surface.p50_ms.expect("timed");
     assert!(ms > 0.0 && ms <= r.frame_max_ms.unwrap(), "{ms}");
     for scope in [Scope::Gas, Scope::GasLookups, Scope::VolumeLight] {
