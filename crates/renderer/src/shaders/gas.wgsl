@@ -707,6 +707,11 @@ fn picture_dir(px: vec2<f32>) -> vec4<f32> {
 // radiance the gas added (light), the share let through (tv), and the
 // gas there (its extinction k, and its radiance per extinction j, 0 where
 // there is no gas).
+// Where the line being marched starts, camera-relative, root axes: the
+// camera (zero) for the lines of the view, a point of a surface for the
+// lines of the surface lookup (cs_surface_gas).
+var<private> line_from: vec3<f32>;
+
 struct March {
     t: f32,
     tv: vec3<f32>,
@@ -720,7 +725,7 @@ fn per_extinction(s: StepGas) -> vec3<f32> {
 }
 
 fn march_start(dir: vec3<f32>, t: f32) -> March {
-    let s = step_gas(dir * t, dir);
+    let s = step_gas(line_from + dir * t, dir);
     return March(t, vec3<f32>(1.0), vec3<f32>(0.0), s.k, per_extinction(s));
 }
 
@@ -745,7 +750,7 @@ fn march_step(m: ptr<function, March>, dir: vec3<f32>, t: f32, b: StepGas) {
             var hi = t;
             for (var i = 0u; i < EDGE_HALVINGS; i++) {
                 let mid = 0.5 * (lo + hi);
-                if gas_place(dir * mid).ok == a_in {
+                if gas_place(line_from + dir * mid).ok == a_in {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -753,10 +758,10 @@ fn march_step(m: ptr<function, March>, dir: vec3<f32>, t: f32, b: StepGas) {
             }
             // The gas at the edge, read on its side.
             if a_in {
-                let e = step_gas(dir * lo, dir);
+                let e = step_gas(line_from + dir * lo, dir);
                 step = log_mean(ka, (*m).j, e.k, per_extinction(e), lo - (*m).t);
             } else {
-                let e = step_gas(dir * hi, dir);
+                let e = step_gas(line_from + dir * hi, dir);
                 step = log_mean(e.k, per_extinction(e), b.k, jb, t - hi);
             }
         }
@@ -815,9 +820,9 @@ fn heights_between(face: u32, a: f32, b: f32) -> f32 {
 // the middle's face. Between two stored heights the density is an
 // exponential in height (matter-format.md 14.3), which the steps follow.
 fn heights_crossed(dir: vec3<f32>, t0: f32, t1: f32) -> f32 {
-    let a = surface_place(to_gas_frame(dir * t0), gas.shape.x, gas.shape.y);
-    let m = surface_place(to_gas_frame(dir * (0.5 * (t0 + t1))), gas.shape.x, gas.shape.y);
-    let b = surface_place(to_gas_frame(dir * t1), gas.shape.x, gas.shape.y);
+    let a = surface_place(to_gas_frame(line_from + dir * t0), gas.shape.x, gas.shape.y);
+    let m = surface_place(to_gas_frame(line_from + dir * (0.5 * (t0 + t1))), gas.shape.x, gas.shape.y);
+    let b = surface_place(to_gas_frame(line_from + dir * t1), gas.shape.x, gas.shape.y);
     if !m.ok {
         return 0.0;
     }
@@ -841,7 +846,7 @@ fn march_to(m: ptr<function, March>, dir: vec3<f32>, t: f32) {
     if len <= 0.0 {
         return;
     }
-    let b = step_gas(dir * t, dir);
+    let b = step_gas(line_from + dir * t, dir);
     let ka = (*m).k;
     let kmax = max(max(max(ka.r, ka.g), ka.b), max(max(b.k.r, b.k.g), b.k.b));
     let crossed = heights_crossed(dir, t0, t);
@@ -849,7 +854,7 @@ fn march_to(m: ptr<function, March>, dir: vec3<f32>, t: f32) {
     let n = u32(clamp(ceil(wanted), 1.0, f32(SUB_MAX)));
     for (var i = 1u; i < n; i++) {
         let ti = t0 + len * f32(i) / f32(n);
-        march_step(m, dir, ti, step_gas(dir * ti, dir));
+        march_step(m, dir, ti, step_gas(line_from + dir * ti, dir));
     }
     march_step(m, dir, t, b);
 }
@@ -1123,4 +1128,143 @@ fn cs_march_pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let g = pixel_march(r.xyz, t0, min(span.y, d));
     textureStore(radiance_out, ip, vec4<f32>(back.rgb * g.share + g.light, back.a));
+}
+
+// The surface lookup (render::gas_pass, "Surfaces under gas"), one
+// segment of surface_light per frame with gas, from sl.x on. Header
+// (SL_HEADER values, written by the CPU each frame): the frame's origin
+// relative to the camera (3), the ellipsoid's radii (2). Then, per place
+// of an even grid of SL_T_SIDE per face edge (the coarse tops' own
+// grid), the height of the coarse top h0 and the height h1 above it, and
+// per light the logarithm of the optical depth per band toward the light
+// at h0 and at h1 (SL_T_STRIDE values). Then, per place of an even grid
+// of SL_E_SIDE per face edge, the vector F = integral over the directions
+// w above the ellipsoid's plane of L_g(w) w dw per band, frame axes (9
+// values): E_g = max(0, n . F).
+const SL_HEADER: u32 = 8u;
+const SL_T_SIDE: u32 = 65u;
+const SL_T_STRIDE: u32 = 50u;
+const SL_E_SIDE: u32 = 33u;
+const SL_E_STRIDE: u32 = 9u;
+// The directions of one place's F: SL_RINGS even steps of the cosine to
+// the normal times SL_TURNS around it (one invocation each).
+const SL_RINGS: u32 = 8u;
+const SL_TURNS: u32 = 8u;
+const SL_SLICES: u32 = 32u;
+
+@group(1) @binding(23) var<storage, read_write> surface_light: array<f32>;
+
+// The coarse top at the grid place (face, i, j) of a grid of side per
+// face edge, and the place itself at height h, frame axes.
+fn sl_top(face: u32, g: vec2<f32>) -> f32 {
+    if gas.counts.y == NO_BLOCKER {
+        return gas.shape.w;
+    }
+    let at = Place(true, face, g, 0.0, vec3<f32>(0.0));
+    let top = top_at(globals.blockers[gas.counts.y], at);
+    return select(gas.shape.w, top.x, top.y > 0.5);
+}
+
+fn sl_rel(q: vec3<f32>) -> vec3<f32> {
+    return gas.origin.xyz + q.x * gas.ax.xyz + q.y * gas.ay.xyz + q.z * gas.az.xyz;
+}
+
+// The height above the coarse top h0 at which the lookup's second
+// optical depth is held: an eighth of the gas above the top.
+fn sl_rise(h0: f32) -> f32 {
+    return max((gas.shape.z - h0) / 8.0, 1.0);
+}
+
+// The first value of this frame's segment of surface_light (gas.depth.z).
+fn sl_first() -> u32 {
+    return u32(gas.depth.z);
+}
+
+// The optical depths toward each light at one place of the T grid.
+@compute @workgroup_size(8, 8, 1)
+fn cs_surface_depth(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SL_T_SIDE || id.y >= 6u * SL_T_SIDE {
+        return;
+    }
+    let face = id.y / SL_T_SIDE;
+    let j = id.y % SL_T_SIDE;
+    let g = vec2<f32>(f32(id.x), f32(j)) * (64.0 / f32(SL_T_SIDE - 1u));
+    let st = g / 32.0 - vec2<f32>(1.0);
+    let h0 = sl_top(face, g);
+    let h1 = h0 + sl_rise(h0);
+    let base = sl_first() + SL_HEADER + (face * SL_T_SIDE * SL_T_SIDE + j * SL_T_SIDE + id.x) * SL_T_STRIDE;
+    surface_light[base] = h0;
+    surface_light[base + 1u] = h1;
+    for (var k = 0u; k < 2u; k++) {
+        let h = select(h0, h1, k == 1u);
+        let fp = face_point(face, st.x, st.y, h);
+        let at = Place(true, face, g, h, fp[1]);
+        let rel = sl_rel(fp[0]);
+        for (var li = 0u; li < 8u; li++) {
+            var lg = vec3<f32>(log(TAU_MAX));
+            if li < gas.counts.x {
+                let to = gas.lights[li].xyz - rel;
+                let tau = table_depth(at, to * inverseSqrt(max(dot(to, to), 1.0e-30)));
+                lg = log(tau + vec3<f32>(TAU_FLOOR));
+            }
+            let o = base + 2u + li * 6u + k * 3u;
+            surface_light[o] = lg.x;
+            surface_light[o + 1u] = lg.y;
+            surface_light[o + 2u] = lg.z;
+        }
+    }
+}
+
+var<workgroup> sl_flux: array<mat3x3<f32>, 64>;
+
+// F at one place of the E grid (one workgroup), each invocation marching
+// one direction w from the place at its coarse top out of the ball around
+// the gas (render::gas_pass, "Surfaces under gas"): directions spaced
+// evenly in the cosine to the ellipsoid's normal (even in solid angle)
+// and around it, so F = (2 pi / count) sum of L_g(w) w.
+@compute @workgroup_size(64, 1, 1)
+fn cs_surface_gas(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) k: u32) {
+    let point = wg.x;
+    let face = point / (SL_E_SIDE * SL_E_SIDE);
+    let ij = point % (SL_E_SIDE * SL_E_SIDE);
+    let g = vec2<f32>(f32(ij % SL_E_SIDE), f32(ij / SL_E_SIDE)) * (64.0 / f32(SL_E_SIDE - 1u));
+    let st = g / 32.0 - vec2<f32>(1.0);
+    let h0 = sl_top(face, g);
+    let fp = face_point(face, st.x, st.y, h0);
+    let n = fp[1];
+    let e = across_dir(n);
+    let up = (f32(k / SL_TURNS) + 0.5) / f32(SL_RINGS);
+    let side = sqrt(max(1.0 - up * up, 0.0));
+    let phi = 6.28318530718 * (f32(k % SL_TURNS) + 0.5) / f32(SL_TURNS);
+    let wf = e[0] * (side * cos(phi)) + e[1] * (side * sin(phi)) + n * up;
+    let w = wf.x * gas.ax.xyz + wf.y * gas.ay.xyz + wf.z * gas.az.xyz;
+    line_from = sl_rel(fp[0]);
+    let len = max(ball_span(line_from, w).y, 0.0);
+    var light = vec3<f32>(0.0);
+    if len > 0.0 {
+        var m = march_start(w, 0.0);
+        for (var i = 1u; i <= SL_SLICES; i++) {
+            if max(max(m.tv.r, m.tv.g), m.tv.b) <= TV_DONE {
+                break;
+            }
+            let x = f32(i) / f32(SL_SLICES);
+            march_to(&m, w, len * x * x);
+        }
+        light = min(m.light, vec3<f32>(RADIANCE_MAX));
+    }
+    sl_flux[k] = mat3x3<f32>(wf * light.r, wf * light.g, wf * light.b);
+    workgroupBarrier();
+    if k == 0u {
+        var sum = mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+        for (var i = 0u; i < SL_RINGS * SL_TURNS; i++) {
+            sum += sl_flux[i];
+        }
+        let weight = 6.28318530718 / f32(SL_RINGS * SL_TURNS);
+        let base = sl_first() + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE + point * SL_E_STRIDE;
+        for (var b = 0u; b < 3u; b++) {
+            surface_light[base + b * 3u] = sum[b].x * weight;
+            surface_light[base + b * 3u + 1u] = sum[b].y * weight;
+            surface_light[base + b * 3u + 2u] = sum[b].z * weight;
+        }
+    }
 }

@@ -124,7 +124,9 @@ struct Model {
     // frame is seen (src/seen.rs). w unused.
     lights: array<vec4<f32>, 8>,
     // Surface tiles (vs_tile): camera distances where the morph toward
-    // the parent level begins (x) and is complete (y); zw unused.
+    // the parent level begins (x) and is complete (y); z: one more than
+    // the first value of the frame's segment of surface_light, 0 when the
+    // frame has no shown gas; w unused.
     morph: vec4<f32>,
     // Per light (four to a vector), the bits of globals.blockers its
     // points test against (src/blockers.rs).
@@ -137,6 +139,10 @@ struct Model {
 @group(1) @binding(0) var<uniform> model: Model;
 // The frames' coarse matter, one after another (src/blockers.rs).
 @group(0) @binding(2) var<storage, read> blocker_data: array<f32>;
+// The surface lookup of the frames with gas (render::gas_pass, "Surfaces
+// under gas"; its layout at cs_surface_gas in shaders/gas.wgsl): a draw
+// whose frame has gas finds its segment at model.morph.z - 1.
+@group(0) @binding(3) var<storage, read> surface_light: array<f32>;
 
 // A sheet mesh's rhythms at the time the view shows (src/rhythm.rs,
 // rendering.md section 7 item 12): the offsets of its top, meters, at the
@@ -615,8 +621,11 @@ fn view_reflectance(mirror: f32, ndv: f32) -> f32 {
 // crosses the sheet, each light along its own path.
 fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
     let tau = in.extinction * max(in.thickness, 0.0);
-    var through = vec3<f32>(0.0);
-    var whole = vec3<f32>(0.0);
+    // The gas's light crosses along the normal.
+    let under = under_gas(in.rel);
+    let eg = gas_irradiance(under, n);
+    var through = eg * exp(-tau);
+    var whole = eg;
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
         let to_light = model.lights[i].xyz - in.rel;
@@ -628,7 +637,7 @@ fn light_transmittance(in: SheetOut, n: vec3<f32>) -> vec3<f32> {
         if ndl <= 0.0 {
             continue;
         }
-        let e = globals.lights[i].intensity.rgb / d2 * ndl * light_visible(i, in.rel);
+        let e = globals.lights[i].intensity.rgb / d2 * ndl * light_visible(i, in.rel) * gas_through(under, i);
         through += e * exp(-tau / max(ndl, COSINE_FLOOR));
         whole += e;
     }
@@ -707,7 +716,8 @@ fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
     // The optical depth along the normal from the lights' side to its
     // underside: the sheets above, then the sheet itself.
     let tau = in.depth_above + in.extinction * max(in.thickness, 0.0);
-    var e = vec3<f32>(0.0);
+    let under = under_gas(in.rel);
+    var e = gas_irradiance(under, n) * exp(-tau);
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
         let to_light = model.lights[i].xyz - in.rel;
@@ -719,7 +729,7 @@ fn fs_sheet_overhead(in: SheetOut) -> @location(0) vec4<f32> {
         if ndl <= 0.0 {
             continue;
         }
-        let seen = light_visible(i, in.rel);
+        let seen = light_visible(i, in.rel) * gas_through(under, i);
         e += globals.lights[i].intensity.rgb / d2 * ndl * seen * exp(-tau / max(ndl, COSINE_FLOOR));
     }
     let color = opacity * in.albedo / PI * e;
@@ -819,7 +829,10 @@ fn lit_through(
     let k = 0.5 * alpha;
     let ndv = max(dot(n, v), 1.0e-4);
     let gv = ndv / (ndv * (1.0 - k) + k);
-    var color = vec3<f32>(0.0);
+    // The gas's light, along the normal through the optical depth above
+    // (rendering.md section 9 item 4 with section 7 item 10).
+    let under = under_gas(rel);
+    var color = diffuse / PI * gas_irradiance(under, n) * exp(-depth);
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
         let light = globals.lights[i];
@@ -838,7 +851,7 @@ fn lit_through(
             continue;
         }
         let through = exp(-depth / max(ndl, COSINE_FLOOR));
-        let irradiance = light.intensity.rgb / d2 * ndl * seen * through;
+        let irradiance = light.intensity.rgb / d2 * ndl * seen * through * gas_through(under, i);
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
         let vdh = max(dot(v, h), 0.0);
@@ -873,6 +886,8 @@ fn shade(in: VsOut) -> vec4<f32> {
     let ndv = max(dot(n, v), 1.0e-4);
     let gv = ndv / (ndv * (1.0 - k) + k);
     var color = in.emission;
+    let under = under_gas(in.rel);
+    color += in.albedo / PI * gas_irradiance(under, n);
     let count = min(globals.counts.x, MAX_LIGHTS);
     for (var i = 0u; i < count; i++) {
         let light = globals.lights[i];
@@ -890,7 +905,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         if seen <= 0.0 {
             continue;
         }
-        let irradiance = light.intensity.rgb / d2 * ndl * seen;
+        let irradiance = light.intensity.rgb / d2 * ndl * seen * gas_through(under, i);
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
         let vdh = max(dot(v, h), 0.0);
@@ -907,4 +922,97 @@ fn shade(in: VsOut) -> vec4<f32> {
 // V of light i at rel for this draw's frame.
 fn light_visible(i: u32, rel: vec3<f32>) -> f32 {
     return visible(rel, model.lights[i].xyz, globals.lights[i].position.w, model.shade[i / 4u][i % 4u]);
+}
+
+// The surface lookup (render::gas_pass, "Surfaces under gas"; layout at
+// cs_surface_gas in shaders/gas.wgsl). SL_* as there.
+const SL_HEADER: u32 = 8u;
+const SL_T_SIDE: u32 = 65u;
+const SL_T_STRIDE: u32 = 50u;
+const SL_E_SIDE: u32 = 33u;
+const SL_E_STRIDE: u32 = 9u;
+
+// Where a point lies in its frame's surface lookup: ok false when the
+// frame has no shown gas.
+struct UnderGas {
+    ok: bool,
+    first: u32,
+    face: u32,
+    g: vec2<f32>,
+    h: f32,
+    // The point's normal is turned into frame axes by the model's columns.
+};
+
+fn under_gas(rel: vec3<f32>) -> UnderGas {
+    var out = UnderGas(false, 0u, 0u, vec2<f32>(0.0), 0.0);
+    let at = u32(model.morph.z);
+    if at == 0u {
+        return out;
+    }
+    let first = at - 1u;
+    let d = rel - vec3<f32>(surface_light[first], surface_light[first + 1u], surface_light[first + 2u]);
+    let q = vec3<f32>(dot(model.c0.xyz, d), dot(model.c1.xyz, d), dot(model.c2.xyz, d));
+    let place = surface_place(q, surface_light[first + 3u], surface_light[first + 4u]);
+    if !place.ok {
+        return out;
+    }
+    return UnderGas(true, first, place.face, place.g, place.h);
+}
+
+// The grid cell around g on a grid of side per face edge: its lowest
+// vertex and the fractions across it.
+fn sl_cell(g: vec2<f32>, side: u32) -> vec4<f32> {
+    let x = g * (f32(side - 1u) / 64.0);
+    let x0 = clamp(floor(x), vec2<f32>(0.0), vec2<f32>(f32(side - 2u)));
+    return vec4<f32>(x0, x - x0);
+}
+
+// T_l of light i at the point: the optical depth toward it bilinear in
+// its logarithm between the four places around the point, and
+// exponential in height between the coarse top h0 and h1 above it (a
+// point below the top taken as on it).
+fn gas_through(u: UnderGas, i: u32) -> vec3<f32> {
+    if !u.ok {
+        return vec3<f32>(1.0);
+    }
+    let c = sl_cell(u.g, SL_T_SIDE);
+    var lg = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let ij = vec2<u32>(c.xy) + vec2<u32>(k % 2u, k / 2u);
+        let base = u.first + SL_HEADER + (u.face * SL_T_SIDE * SL_T_SIDE + ij.y * SL_T_SIDE + ij.x) * SL_T_STRIDE;
+        let h0 = surface_light[base];
+        let h1 = surface_light[base + 1u];
+        let o = base + 2u + i * 6u;
+        let l0 = vec3<f32>(surface_light[o], surface_light[o + 1u], surface_light[o + 2u]);
+        let l1 = vec3<f32>(surface_light[o + 3u], surface_light[o + 4u], surface_light[o + 5u]);
+        let f = clamp((u.h - h0) / max(h1 - h0, 1.0e-30), 0.0, 4.0);
+        let wx = select(1.0 - c.z, c.z, k % 2u == 1u);
+        let wy = select(1.0 - c.w, c.w, k / 2u == 1u);
+        lg += (l0 + (l1 - l0) * f) * (wx * wy);
+    }
+    return exp(-exp(lg));
+}
+
+// E_g at the point for the unit normal n (root axes): max(0, n . F) with
+// F bilinear between the four places around the point (at their coarse
+// tops: a point above the top takes the value at it).
+fn gas_irradiance(u: UnderGas, n: vec3<f32>) -> vec3<f32> {
+    if !u.ok {
+        return vec3<f32>(0.0);
+    }
+    let nf = vec3<f32>(dot(model.c0.xyz, n), dot(model.c1.xyz, n), dot(model.c2.xyz, n));
+    let c = sl_cell(u.g, SL_E_SIDE);
+    var e = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let ij = vec2<u32>(c.xy) + vec2<u32>(k % 2u, k / 2u);
+        let base = u.first + SL_HEADER + 6u * SL_T_SIDE * SL_T_SIDE * SL_T_STRIDE
+            + (u.face * SL_E_SIDE * SL_E_SIDE + ij.y * SL_E_SIDE + ij.x) * SL_E_STRIDE;
+        let wx = select(1.0 - c.z, c.z, k % 2u == 1u);
+        let wy = select(1.0 - c.w, c.w, k / 2u == 1u);
+        for (var b = 0u; b < 3u; b++) {
+            let f = vec3<f32>(surface_light[base + b * 3u], surface_light[base + b * 3u + 1u], surface_light[base + b * 3u + 2u]);
+            e[b] += dot(nf, f) * (wx * wy);
+        }
+    }
+    return max(e, vec3<f32>(0.0));
 }
