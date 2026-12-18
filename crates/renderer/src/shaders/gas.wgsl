@@ -144,7 +144,8 @@ struct GasGlobals {
     // Light scattered more than once (the table of M, cs_more_table): x 1
     // when the table is made and M is drawn, 0 otherwise; y the first
     // value of the part made this frame; z the lowest stored height of the
-    // gas, meters.
+    // gas, meters; w the first place of the optical depth table made this
+    // frame (cs_depth_table).
     more: vec4<f32>,
 };
 
@@ -362,7 +363,9 @@ fn face_across(face: u32, n: vec3<f32>) -> mat2x3<f32> {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn cs_depth_table(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cs_depth_table(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // gas.more.w: the first place of the part made this frame.
+    let id = vec3<u32>(gid.xy, gid.z + u32(gas.more.w));
     if id.x >= DT_AROUND * DT_COS || id.y >= DT_HEIGHTS || id.z >= 6u * DT_PLACES * DT_PLACES {
         return;
     }

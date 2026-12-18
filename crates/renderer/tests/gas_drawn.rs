@@ -1185,32 +1185,86 @@ fn the_table_of_light_scattered_more_than_once_is_timed() {
     );
 }
 
-/// The GPU time near the surface looking level at 1280 x 720 and at
-/// 1920 x 1080, with M, once everything made a part a frame is made: how
-/// the cost scales with the picture.
+/// The GPU time near the surface looking level and looking down at
+/// 1280 x 720 and at 2880 x 1479 (a large window), with M, once everything
+/// made a part a frame is made: the whole frame's 95th percentile with
+/// the gas and without it, the medians of the gas and surface scopes
+/// (`render::gpu_timer`), and the share of the picture's pixels that
+/// march their own line.
 #[test]
 fn the_gpu_time_at_two_picture_sizes_is_measured() {
+    let near = [-(RADIUS + 2.0e3), 0.0, 0.0];
+    let light = norm([0.5, 1.0, 0.3]);
+    for (name, forward) in [
+        ("near, level", [0.0, 1.0, 0.0]),
+        ("near, down", [0.6, 1.0, 0.0]),
+    ] {
+        let view = View {
+            center: near,
+            forward,
+            light,
+        };
+        for (w, h) in [(1280u32, 720u32), (2880, 1479)] {
+            let mut rows = Vec::new();
+            for with_gas in [true, false] {
+                let d = build(&ball(), &view, with_gas);
+                let mut gpu = Headless::new(w, h, None).expect("a GPU adapter");
+                settled(&mut gpu, &d.scene);
+                let r = gpu.time_frames(&d.scene, renderer::render::gpu::Exposure::default(), 30);
+                let marched = if with_gas {
+                    gpu.read_marched_pixels().unwrap()
+                } else {
+                    0
+                };
+                rows.push((
+                    r.frame_p95_ms,
+                    r.scope(renderer::render::gpu_timer::Scope::Gas).p50_ms,
+                    r.scope(renderer::render::gpu_timer::Scope::Surface).p50_ms,
+                    marched,
+                ));
+            }
+            eprintln!(
+                "{w}x{h} {name}: GPU p95 with gas {:?} ms, without {:?} ms; scopes with gas: gas {:?} ms, surface {:?} ms (without gas: surface {:?} ms); pixels marched {} ({:.4} of the picture)",
+                rows[0].0,
+                rows[1].0,
+                rows[0].1,
+                rows[0].2,
+                rows[1].2,
+                rows[0].3,
+                f64::from(rows[0].3) / f64::from(w * h)
+            );
+        }
+    }
+}
+
+/// A change of the frame's gas (a new pack, as when gas tiles arrive)
+/// after everything is made: the GPU time of the frames around it (the
+/// longest of the 6 renders after it and the median before), at
+/// 1280 x 720 near the surface looking level. Nothing made over several
+/// frames may be made whole in one.
+#[test]
+fn a_change_of_gas_is_timed() {
     let view = View {
         center: [-(RADIUS + 2.0e3), 0.0, 0.0],
         forward: [0.0, 1.0, 0.0],
         light: norm([0.5, 1.0, 0.3]),
     };
-    for (w, h) in [(1280, 720), (1920, 1080)] {
-        let mut times = Vec::new();
-        for with_gas in [true, false] {
-            let d = build(&ball(), &view, with_gas);
-            let mut gpu = Headless::new(w, h, None).expect("a GPU adapter");
-            settled(&mut gpu, &d.scene);
-            for _ in 0..STEADY_RENDERS {
-                gpu.render(&d.scene, None).unwrap();
-            }
-            times.push(gpu.frame_times().gpu_p95_ms);
-        }
-        eprintln!(
-            "{w}x{h} near, level: GPU p95 with gas {:?} ms, without {:?} ms",
-            times[0], times[1]
-        );
-    }
+    let d = build(&ball(), &view, true);
+    let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+    settled(&mut gpu, &d.scene);
+    let before = gpu.time_frames(&d.scene, renderer::render::gpu::Exposure::default(), 10);
+    // The same gas packed again: a new pack to the pass.
+    let mut changed = build(&ball(), &view, true);
+    changed.scene.gas[0].gas = Arc::new((*d.scene.gas[0].gas).clone());
+    let after = gpu.time_frames(
+        &changed.scene,
+        renderer::render::gpu::Exposure::default(),
+        6,
+    );
+    eprintln!(
+        "1280x720 near, level: a change of gas: frames before p50 {:?} ms; the longest of the 6 after {:?} ms",
+        before.frame_p50_ms, after.frame_max_ms
+    );
 }
 
 /// The first render of a frame with gas makes its optical depth table and

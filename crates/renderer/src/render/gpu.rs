@@ -2334,6 +2334,18 @@ impl Renderer {
         self.surface_gas_terms = [f32::from(u8::from(light)), f32::from(u8::from(gas))];
     }
 
+    /// For the tests: the list of pixels the gas pass's last frame marched
+    /// along their own lines ([`super::gas_pass::GasPass::marching_list`]).
+    pub fn gas_marching_list(&self) -> Option<&wgpu::Buffer> {
+        self.gas.marching_list()
+    }
+
+    /// For a measurement only, not for drawing: the gas pass's lattice cell
+    /// times `scale` ([`super::gas_pass::GasPass::lattice_scale`]).
+    pub fn set_lattice_scale(&mut self, scale: f64) {
+        self.gas.lattice_scale = scale;
+    }
+
     /// For the tests: frame `frame`'s table of light scattered more than
     /// once, once complete ([`super::gas_pass::GasPass::more_table`]).
     pub fn more_table(&self, frame: u64) -> Option<&wgpu::Texture> {

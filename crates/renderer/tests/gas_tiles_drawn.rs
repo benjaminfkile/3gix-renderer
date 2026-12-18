@@ -1583,25 +1583,137 @@ fn the_gas_light_with_m_matches_the_reference() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The GPU time over the streamed tiles from the side turned from the
-/// light at 1280 x 720 and at 1920 x 1080, with M, once everything made a
-/// part a frame is made: how the cost scales with the picture.
+/// The GPU time over the streamed tiles looking level with the light ahead
+/// and from the side turned from the light, at 1280 x 720 and at
+/// 2880 x 1479 (a large window), with M, once everything made a part a
+/// frame is made: the whole frame's 95th percentile with the gas and
+/// without it, the medians of the gas and surface scopes
+/// (`render::gpu_timer`), and the share of the picture's pixels that march
+/// their own line.
 #[test]
 fn the_gpu_time_at_two_picture_sizes_is_measured() {
+    use renderer::render::gpu_timer::Scope;
+    let s = stream(&[SHEET]);
+    let mesh = s.mesh.as_ref().expect("made by stream");
+    for place in ["level, light ahead", "the side turned"] {
+        let (name, view, _) = (views(&s).into_iter())
+            .find(|(n, _, _)| n.starts_with(place))
+            .expect("the view");
+        for (w, h) in [(1280u32, 720u32), (2880, 1479)] {
+            let mut rows = Vec::new();
+            for with_gas in [true, false] {
+                let d = build(&s, mesh, &view, with_gas);
+                let mut gpu = Headless::new(w, h, None).expect("a GPU adapter");
+                settled(&mut gpu, &d.scene);
+                let r = gpu.time_frames(&d.scene, Exposure::default(), 30);
+                let marched = if with_gas {
+                    gpu.read_marched_pixels().unwrap()
+                } else {
+                    0
+                };
+                rows.push((
+                    r.frame_p95_ms,
+                    r.scope(Scope::Gas).p50_ms,
+                    r.scope(Scope::Surface).p50_ms,
+                    marched,
+                ));
+            }
+            eprintln!(
+                "{w}x{h} streamed {name}: GPU p95 with gas {:?} ms, without {:?} ms; scopes with gas: gas {:?} ms, surface {:?} ms (without gas: surface {:?} ms); pixels marched {} ({:.4} of the picture)",
+                rows[0].0,
+                rows[1].0,
+                rows[0].1,
+                rows[0].2,
+                rows[1].2,
+                rows[0].3,
+                f64::from(rows[0].3) / f64::from(w * h)
+            );
+        }
+    }
+}
+
+/// The pixels that march their own line from the side turned from the
+/// light at 1280 x 720 (with M), printed: a measurement for
+/// `render::gas_pass` ("The lattice"). Run with `--ignored`.
+#[test]
+#[ignore]
+fn the_pixels_marched_from_the_side_turned_are_counted() {
     let s = stream(&[SHEET]);
     let mesh = s.mesh.as_ref().expect("made by stream");
     let (_, view, _) = (views(&s).into_iter())
         .find(|(n, _, _)| n.starts_with("the side turned"))
         .expect("the view");
-    for (w, h) in [(1280, 720), (1920, 1080)] {
-        let mut times = Vec::new();
-        for with_gas in [true, false] {
-            let d = build(&s, mesh, &view, with_gas);
+    let d = build(&s, mesh, &view, true);
+    let mut gpu = Headless::new(1280, 720, None).expect("a GPU adapter");
+    settled(&mut gpu, &d.scene);
+    gpu.render(&d.scene, None).unwrap();
+    let n = gpu.read_marched_pixels().unwrap();
+    eprintln!(
+        "side turned, 1280x720: {n} pixels marched ({:.4})",
+        f64::from(n) / (1280.0 * 720.0)
+    );
+}
+
+/// A measurement for a question, not a drawing rule: at 2880 x 1479, the
+/// lattice's cell held to the angle a 1280 x 720 picture's cell covers
+/// (times 1479 / 720, `Headless::set_lattice_scale`), with M: the GPU time
+/// (the whole frame's 95th percentile and the gas and surface scopes'
+/// medians) beside the cell the rule gives, and the picture's difference
+/// from the picture at that cell, on the scale the gas pictures are judged
+/// on (a pixel's difference over the larger of its value and 0.2 of the
+/// brightest, every 8th pixel each way). Run with `--ignored`.
+#[test]
+#[ignore]
+fn a_lattice_held_to_a_smaller_picture_is_measured() {
+    use renderer::render::gpu_timer::Scope;
+    let s = stream(&[SHEET]);
+    let mesh = s.mesh.as_ref().expect("made by stream");
+    let (w, h) = (2880u32, 1479u32);
+    for place in ["level, light ahead", "the side turned"] {
+        let (name, view, _) = (views(&s).into_iter())
+            .find(|(n, _, _)| n.starts_with(place))
+            .expect("the view");
+        let d = build(&s, mesh, &view, true);
+        let mut pictures = Vec::new();
+        for scale in [1.0, f64::from(h) / 720.0] {
             let mut gpu = Headless::new(w, h, None).expect("a GPU adapter");
+            gpu.set_lattice_scale(scale);
             settled(&mut gpu, &d.scene);
-            let r = gpu.time_frames(&d.scene, Exposure::default(), 30);
-            times.push(r.frame_p95_ms);
+            let r = gpu.time_frames(&d.scene, Exposure::default(), 20);
+            gpu.render(&d.scene, None).unwrap();
+            let marched = gpu.read_marched_pixels().unwrap();
+            eprintln!(
+                "{w}x{h} streamed {name}, cell times {scale:.3}: GPU p95 {:?} ms; scopes gas {:?} ms, surface {:?} ms; pixels marched {marched}",
+                r.frame_p95_ms,
+                r.scope(Scope::Gas).p50_ms,
+                r.scope(Scope::Surface).p50_ms
+            );
+            pictures.push(gpu.read_radiance().unwrap());
         }
-        eprintln!("{w}x{h} streamed the side turned from the light: GPU p95 with gas {:?} ms, without {:?} ms", times[0], times[1]);
+        let mut brightest = 0.0f64;
+        for j in (4..h).step_by(8) {
+            for i in (4..w).step_by(8) {
+                for k in 0..BANDS {
+                    brightest = brightest.max(f64::from(pictures[0].pixel(i, j)[k]));
+                }
+            }
+        }
+        let mut worst = 0.0f64;
+        let mut beyond = 0usize;
+        let mut count = 0usize;
+        for j in (4..h).step_by(8) {
+            for i in (4..w).step_by(8) {
+                let (a, b) = (pictures[0].pixel(i, j), pictures[1].pixel(i, j));
+                let mut off = 0.0f64;
+                for k in 0..BANDS {
+                    let base = f64::from(a[k]).max(0.2 * brightest).max(1.0e-30);
+                    off = off.max((f64::from(b[k]) - f64::from(a[k])).abs() / base);
+                }
+                worst = worst.max(off);
+                beyond += usize::from(off > TOLERANCE);
+                count += 1;
+            }
+        }
+        eprintln!("{w}x{h} streamed {name}: the held cell's picture against the rule's: largest {worst:.4}, {beyond} of {count} pixels beyond {TOLERANCE}");
     }
 }

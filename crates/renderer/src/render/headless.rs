@@ -185,6 +185,52 @@ impl Headless {
         self.renderer.set_surface_gas_terms(light, gas);
     }
 
+    /// For the tests: how many pixels the gas pass's last frame marched
+    /// along their own lines (module docs of `render::gas_pass`, "The
+    /// lattice"); 0 when it drew none.
+    pub fn read_marched_pixels(&self) -> Result<u32> {
+        let Some(list) = self.renderer.gas_marching_list() else {
+            return Ok(0);
+        };
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback of the marched pixels"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback of the marched pixels"),
+            });
+        encoder.copy_buffer_to_buffer(list, 0, &buffer, 0, 16);
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| anyhow!("waiting for the GPU: {e}"))?;
+        rx.recv()
+            .context("readback callback dropped")?
+            .map_err(|e| anyhow!("mapping the readback buffer: {e}"))?;
+        let n = {
+            let data = buffer
+                .get_mapped_range(..)
+                .map_err(|e| anyhow!("reading the readback buffer: {e:?}"))?;
+            u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+        };
+        buffer.unmap();
+        Ok(n)
+    }
+
+    /// For a measurement only: the gas pass's lattice cell times `scale`
+    /// ([`crate::render::gpu::Renderer::set_lattice_scale`]).
+    pub fn set_lattice_scale(&mut self, scale: f64) {
+        self.renderer.set_lattice_scale(scale);
+    }
+
     /// For the tests: frame `frame`'s table of light scattered more than
     /// once as the GPU made it, `M` per band at each value in the order of
     /// `crate::multiple::Table::index`; `None` until it is complete.
